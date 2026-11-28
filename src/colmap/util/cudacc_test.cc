@@ -13,11 +13,14 @@ namespace {
 
 TEST(CudaSafeCall, Success) {
   EXPECT_NO_THROW(CudaSafeCall(cudaSuccess, "probe.cc", 42));
+  EXPECT_NO_THROW(
+      internal::CudaSafeCallWithLocation(cudaSuccess, "probe.cc", 42));
 }
 
 TEST(CudaSafeCall, InsufficientDriver) {
   try {
-    CudaSafeCall(cudaErrorInsufficientDriver, "probe.cc", 42);
+    internal::CudaSafeCallWithLocation(
+        cudaErrorInsufficientDriver, "probe.cc", 42);
     FAIL() << "Expected a runtime error";
   } catch (const std::invalid_argument& error) {
     const std::string message = error.what();

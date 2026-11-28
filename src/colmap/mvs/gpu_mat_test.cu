@@ -13,6 +13,30 @@
 namespace colmap {
 namespace mvs {
 
+TEST(GpuMat, CopyHostRoundTrip) {
+  int num_devices = 0;
+  const auto status = cudaGetDeviceCount(&num_devices);
+  if (status == cudaErrorNoDevice || status == cudaErrorInsufficientDriver ||
+      (status == cudaSuccess && num_devices == 0)) {
+    GTEST_SKIP() << "CUDA device unavailable: " << cudaGetErrorString(status);
+  }
+  ASSERT_EQ(status, cudaSuccess) << cudaGetErrorString(status);
+  ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+
+  constexpr size_t kWidth = 17;
+  constexpr size_t kHeight = 9;
+  constexpr size_t kDepth = 2;
+  std::vector<int> input(kWidth * kHeight * kDepth);
+  for (size_t i = 0; i < input.size(); ++i) {
+    input[i] = static_cast<int>(i);
+  }
+  GpuMat<int> device(kWidth, kHeight, kDepth);
+  device.CopyToDevice(input.data(), kWidth * sizeof(int));
+  std::vector<int> output(input.size());
+  device.CopyToHost(output.data(), kWidth * sizeof(int));
+  EXPECT_EQ(output, input);
+}
+
 TEST(GpuMat, FillWithVector) {
   GpuMat<float> array(100, 100, 2);
   const std::vector<float> vector = {1.0f, 2.0f};
