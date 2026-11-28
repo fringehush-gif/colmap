@@ -1,10 +1,16 @@
 name: COLMAP (Mac)
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', inputs.source_sha) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact source commit; full lowercase forty-hex SHA
+        required: true
+        type: string
   push:
     branches:
       - main
@@ -19,6 +25,7 @@ env:
 
 jobs:
   build:
+    if: github.event_name != 'workflow_dispatch'
     name: ${{ matrix.config.os }} ${{ matrix.config.arch }} ${{ matrix.config.cmakeBuildType }}
     runs-on: ${{ matrix.config.os }}
     permissions:
@@ -122,3 +129,158 @@ jobs:
           key: ${{ steps.cache-compiler.outputs.key }}
           path: ${{ env.COMPILER_CACHE_DIR }}
           cache-hit: ${{ steps.cache-compiler.outputs.cache-hit }}
+
+  headless-integration:
+    name: Headless factories and relocated SDK
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      GLOG_logtostderr: "1"
+      GLOG_v: "2"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: controls
+          sparse-checkout: .github/ci/headless-sdk
+          persist-credentials: false
+
+      - name: Validate manual input
+        env:
+          EXPECTED_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "source_sha must be a full lowercase forty-hex commit" >&2
+            exit 1
+          }
+          [[ "$ORT_DISABLE_TELEMETRY" == "1" ]]
+          mkdir -p "$RUNNER_TEMP/headless-results"
+
+      - uses: actions/checkout@v7
+        with:
+          path: source
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+
+      - name: Verify selected source
+        env:
+          EXPECTED_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          python3 controls/.github/ci/headless-sdk/validate.py source source \
+            | tee "$RUNNER_TEMP/headless-results/source.json"
+
+      - name: Setup headless dependencies
+        run: |
+          brew install cmake ninja boost eigen openimageio curl metis glog \
+            ceres-solver sqlite3 libomp
+          brew link --force libomp
+          brew list --versions > "$RUNNER_TEMP/headless-results/brew-versions.txt"
+
+      - name: Build selected source and private consumer
+        id: build
+        run: |
+          cmake -S controls/.github/ci/headless-sdk -B build -GNinja \
+            -DCOLMAP_SOURCE="$GITHUB_WORKSPACE/source" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdk-before" \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix libomp)" \
+            -DGUI_ENABLED=OFF -DOPENGL_ENABLED=OFF -DCUDA_ENABLED=OFF -DHIP_ENABLED=OFF \
+            -DONNX_ENABLED=ON -DFETCH_ONNX=ON -DMVS_ENABLED=OFF -DCGAL_ENABLED=OFF \
+            -DTESTS_ENABLED=OFF -DIPO_ENABLED=OFF \
+            2>&1 | tee "$RUNNER_TEMP/headless-results/configure.log"
+          cmake --build build --parallel 3 \
+            2>&1 | tee "$RUNNER_TEMP/headless-results/build.log"
+          cp build/CMakeCache.txt "$RUNNER_TEMP/headless-results/source-CMakeCache.txt"
+
+      - name: Fetch pinned provider fixture
+        id: provider-model
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          curl --fail --location --output "$RUNNER_TEMP/add.onnx" \
+            https://raw.githubusercontent.com/onnx/onnx/v1.20.1/onnx/backend/test/data/node/test_add/model.onnx
+          echo "93cf0438706cddabf683adc8b13c8a17c4b8b12d8bccb1b041268e1f4dff0a2d  $RUNNER_TEMP/add.onnx" | shasum -a 256 --check
+
+      - name: Execute direct CoreML CPUOnly witness
+        id: provider
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.provider-model.outcome == 'success' }}
+        run: |
+          DYLD_PRINT_LIBRARIES=1 build/headless_probe provider "$RUNNER_TEMP/add.onnx" \
+            "$RUNNER_TEMP/headless-results/coreml-profile" \
+            2>&1 | tee "$RUNNER_TEMP/headless-results/provider.log"
+
+      - name: Require actual CoreML kernel assignment
+        if: ${{ !cancelled() && steps.provider.outcome == 'success' }}
+        run: |
+          python3 controls/.github/ci/headless-sdk/validate.py profile \
+            "$RUNNER_TEMP/headless-results" \
+            | tee "$RUNNER_TEMP/headless-results/provider-assignment.json"
+
+      - name: Fetch pinned factory models
+        id: models
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          curl --fail --location --output "$RUNNER_TEMP/aliked.onnx" \
+            https://github.com/colmap/colmap/releases/download/3.13.0/aliked-n16rot.onnx
+          curl --fail --location --output "$RUNNER_TEMP/lightglue.onnx" \
+            https://github.com/colmap/colmap/releases/download/3.13.0/aliked-lightglue.onnx
+          echo "39c423d0a6f03d39ec89d3d1d61853765c2fb6a8b8381376c703e5758778a547  $RUNNER_TEMP/aliked.onnx" | shasum -a 256 --check
+          echo "b9a5de7204648b18a8cf5dcac819f9d30de1a5961ef03756803c8b86c2dceb8d  $RUNNER_TEMP/lightglue.onnx" | shasum -a 256 --check
+
+      - name: Execute GUI-off generic ALIKED and LightGlue factories
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.models.outcome == 'success' }}
+        run: |
+          DYLD_PRINT_LIBRARIES=1 build/headless_probe factories \
+            "$RUNNER_TEMP/aliked.onnx" "$RUNNER_TEMP/lightglue.onnx" \
+            2>&1 | tee "$RUNNER_TEMP/headless-results/factories.log"
+
+      - name: Install SDK
+        id: install
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          cmake --install build 2>&1 | tee "$RUNNER_TEMP/headless-results/install.log"
+          cp build/install_manifest.txt "$RUNNER_TEMP/headless-results/install-manifest.txt"
+
+      - name: Relocate SDK and hide original paths
+        id: relocate
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          mv "$RUNNER_TEMP/sdk-before" "$RUNNER_TEMP/sdk relocated"
+          mv source hidden-source
+          mv build hidden-build
+          test ! -e source && test ! -e build && test ! -e "$RUNNER_TEMP/sdk-before"
+
+      - name: Configure and link only against relocated installed SDK
+        id: consumer
+        if: ${{ !cancelled() && steps.relocate.outcome == 'success' }}
+        run: |
+          cmake -S controls/.github/ci/headless-sdk -B consumer-build -GNinja \
+            -DCOLMAP_SDK="$RUNNER_TEMP/sdk relocated" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix libomp)" \
+            2>&1 | tee "$RUNNER_TEMP/headless-results/consumer-configure.log"
+          cmake --build consumer-build --parallel 2 \
+            2>&1 | tee "$RUNNER_TEMP/headless-results/consumer-build.log"
+          cp consumer-build/CMakeCache.txt "$RUNNER_TEMP/headless-results/consumer-CMakeCache.txt"
+
+      - name: Run downstream SDK ABI smoke
+        if: ${{ !cancelled() && steps.consumer.outcome == 'success' }}
+        run: |
+          otool -L consumer-build/headless_probe > "$RUNNER_TEMP/headless-results/consumer-libraries.txt"
+          DYLD_PRINT_LIBRARIES=1 consumer-build/headless_probe sdk \
+            2>&1 | tee "$RUNNER_TEMP/headless-results/installed-sdk.log"
+
+      - name: Retain independent gate evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: headless-sdk-${{ inputs.source_sha }}
+          path: ${{ runner.temp }}/headless-results
+          retention-days: 7
+
