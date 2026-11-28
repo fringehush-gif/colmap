@@ -18,7 +18,7 @@ else()
 endif()
 
 add_executable(headless_probe consumer.cc)
-target_link_libraries(headless_probe PRIVATE ${colmap_target} onnxruntime::onnxruntime)
+target_link_libraries(headless_probe PRIVATE ${colmap_target})
 if(DEFINED COLMAP_SOURCE)
   target_include_directories(headless_probe PRIVATE "${COLMAP_SOURCE}/src")
 endif()
