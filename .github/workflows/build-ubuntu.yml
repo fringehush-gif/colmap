@@ -11,6 +11,11 @@ on:
         description: Full commit SHA to qualify without changing its branch
         required: true
         type: string
+      onnx_enabled:
+        description: Include ONNX in this explicitly selected build configuration
+        required: true
+        default: true
+        type: boolean
   push:
     branches:
       - main
@@ -31,6 +36,7 @@ jobs:
       contents: read
       actions: write
     strategy:
+      fail-fast: ${{ github.event_name != 'workflow_dispatch' }}
       matrix:
         config: [
           {
@@ -271,6 +277,7 @@ jobs:
             -DTESTS_ENABLED=ON \
             -DWERROR_ENABLED=ON \
             -DCUDA_ENABLED=${{ matrix.config.cudaEnabled }} \
+            -DONNX_ENABLED=${{ github.event_name != 'workflow_dispatch' || inputs.onnx_enabled }} \
             -DCASPAR_ENABLED=${{ matrix.config.casparEnabled }} \
             -DGUI_ENABLED=${{ matrix.config.guiEnabled }} \
             -DASAN_ENABLED=${{ matrix.config.asanEnabled }} \
