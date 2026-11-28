@@ -1,10 +1,16 @@
 name: COLMAP (Ubuntu)
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || inputs.source_sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full commit SHA to qualify without changing its branch
+        required: true
+        type: string
   push:
     branches:
       - main
@@ -120,6 +126,19 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Verify requested source
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          EXPECTED_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_SHA"
+          test "$ORT_DISABLE_TELEMETRY" = "1"
+          git rev-parse HEAD 'HEAD^{tree}'
 
       - name: Check code format
         if: matrix.config.checkCodeFormat
