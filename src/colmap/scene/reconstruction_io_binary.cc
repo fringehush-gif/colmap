@@ -33,27 +33,33 @@ void FlushAndCloseBinaryFile(std::ofstream& file,
       << "Failed to write binary file: " << path;
 }
 
-// Batch the many small fields in images.bin and points3D.bin without retaining
-// a whole model in memory. Flush explicitly to publish trailing bytes and honor
-// the stream's error policy.
-class BufferedLittleEndianWriter {
+// Caller-owned streams still observe the original individual writes.
+class StreamLittleEndianWriter {
  public:
-  explicit BufferedLittleEndianWriter(std::ostream& stream)
-      : stream_(stream),
-        is_little_endian_(IsLittleEndian()),
-        // A failed write sets badbit. With failbit-only exceptions, a later
-        // field's sentry may be the operation that throws. Keep those logical
-        // write boundaries for this exception policy.
-        buffer_writes_(
-            (stream.exceptions() & (std::ios::failbit | std::ios::badbit)) !=
-            std::ios::failbit) {}
+  explicit StreamLittleEndianWriter(std::ostream& stream) : stream_(stream) {}
 
   template <typename T>
   void Write(const T value) {
-    if (!buffer_writes_) {
-      WriteBinaryLittleEndian<T>(&stream_, value);
-      return;
-    }
+    WriteBinaryLittleEndian<T>(&stream_, value);
+  }
+
+  void WriteNullTerminatedString(const std::string& value) {
+    const std::string name = value + '\0';
+    stream_.write(name.c_str(), name.size());
+  }
+
+ private:
+  std::ostream& stream_;
+};
+
+// Batch the fields of an owned file with bounded scratch space.
+class BufferedLittleEndianWriter {
+ public:
+  explicit BufferedLittleEndianWriter(std::ofstream& file)
+      : file_(file), is_little_endian_(IsLittleEndian()) {}
+
+  template <typename T>
+  void Write(const T value) {
     if (buffer_.size() - size_ < sizeof(T)) {
       Flush();
     }
@@ -63,18 +69,13 @@ class BufferedLittleEndianWriter {
   }
 
   void WriteNullTerminatedString(const std::string& value) {
-    if (!buffer_writes_) {
-      const std::string terminated = value + '\0';
-      stream_.write(terminated.data(), terminated.size());
-      return;
-    }
     WriteBytes(value.data(), value.size());
     Write<uint8_t>(0);
   }
 
   void Flush() {
     if (size_ > 0) {
-      stream_.write(buffer_.data(), size_);
+      file_.write(buffer_.data(), size_);
       size_ = 0;
     }
   }
@@ -93,9 +94,8 @@ class BufferedLittleEndianWriter {
     }
   }
 
-  std::ostream& stream_;
+  std::ofstream& file_;
   const bool is_little_endian_;
-  const bool buffer_writes_;
   std::array<char, 32768> buffer_;
   size_t size_ = 0;
 };
@@ -466,83 +466,99 @@ void WriteFramesBinary(const Reconstruction& reconstruction,
   FlushAndCloseBinaryFile(file, path);
 }
 
-void WriteImagesBinary(const Reconstruction& reconstruction,
-                       std::ostream& stream) {
-  THROW_CHECK(stream.good());
-  BufferedLittleEndianWriter writer(stream);
+namespace {
 
-  writer.Write<uint64_t>(reconstruction.NumRegImages());
+template <typename Writer>
+void WriteImagesBinaryFields(const Reconstruction& reconstruction,
+                             Writer& writer) {
+  writer.template Write<uint64_t>(reconstruction.NumRegImages());
 
   for (const image_t image_id : reconstruction.RegImageIds()) {
     const Image& image = reconstruction.Image(image_id);
 
-    writer.Write<image_t>(image_id);
+    writer.template Write<image_t>(image_id);
 
     const Rigid3d& cam_from_world = image.CamFromWorld();
-    writer.Write<double>(cam_from_world.rotation().w());
-    writer.Write<double>(cam_from_world.rotation().x());
-    writer.Write<double>(cam_from_world.rotation().y());
-    writer.Write<double>(cam_from_world.rotation().z());
-    writer.Write<double>(cam_from_world.translation().x());
-    writer.Write<double>(cam_from_world.translation().y());
-    writer.Write<double>(cam_from_world.translation().z());
+    writer.template Write<double>(cam_from_world.rotation().w());
+    writer.template Write<double>(cam_from_world.rotation().x());
+    writer.template Write<double>(cam_from_world.rotation().y());
+    writer.template Write<double>(cam_from_world.rotation().z());
+    writer.template Write<double>(cam_from_world.translation().x());
+    writer.template Write<double>(cam_from_world.translation().y());
+    writer.template Write<double>(cam_from_world.translation().z());
 
-    writer.Write<camera_t>(image.CameraId());
+    writer.template Write<camera_t>(image.CameraId());
 
     writer.WriteNullTerminatedString(image.Name());
 
-    writer.Write<uint64_t>(image.NumPoints2D());
+    writer.template Write<uint64_t>(image.NumPoints2D());
     for (const Point2D& point2D : image.Points2D()) {
-      writer.Write<double>(point2D.xy(0));
-      writer.Write<double>(point2D.xy(1));
-      writer.Write<point3D_t>(point2D.point3D_id);
+      writer.template Write<double>(point2D.xy(0));
+      writer.template Write<double>(point2D.xy(1));
+      writer.template Write<point3D_t>(point2D.point3D_id);
     }
   }
-  writer.Flush();
+}
+
+template <typename Writer>
+void WritePoints3DBinaryFields(const Reconstruction& reconstruction,
+                               Writer& writer) {
+  writer.template Write<uint64_t>(reconstruction.NumPoints3D());
+
+  for (const point3D_t point3D_id :
+       ExtractSortedIds(reconstruction.Points3D())) {
+    const Point3D& point3D = reconstruction.Point3D(point3D_id);
+
+    writer.template Write<point3D_t>(point3D_id);
+    writer.template Write<double>(point3D.xyz(0));
+    writer.template Write<double>(point3D.xyz(1));
+    writer.template Write<double>(point3D.xyz(2));
+    writer.template Write<uint8_t>(point3D.color(0));
+    writer.template Write<uint8_t>(point3D.color(1));
+    writer.template Write<uint8_t>(point3D.color(2));
+    writer.template Write<double>(point3D.error);
+
+    writer.template Write<uint64_t>(point3D.track.Length());
+    for (const TrackElement& track_el : point3D.track.Elements()) {
+      writer.template Write<image_t>(track_el.image_id);
+      writer.template Write<point2D_t>(track_el.point2D_idx);
+    }
+  }
+}
+
+}  // namespace
+
+void WriteImagesBinary(const Reconstruction& reconstruction,
+                       std::ostream& stream) {
+  THROW_CHECK(stream.good());
+  StreamLittleEndianWriter writer(stream);
+  WriteImagesBinaryFields(reconstruction, writer);
 }
 
 void WriteImagesBinary(const Reconstruction& reconstruction,
                        const std::filesystem::path& path) {
   std::ofstream file(path, std::ios::trunc | std::ios::binary);
   THROW_CHECK_FILE_OPEN(file, path);
-  WriteImagesBinary(reconstruction, file);
+  BufferedLittleEndianWriter writer(file);
+  WriteImagesBinaryFields(reconstruction, writer);
+  writer.Flush();
   FlushAndCloseBinaryFile(file, path);
 }
 
 void WritePoints3DBinary(const Reconstruction& reconstruction,
                          std::ostream& stream) {
   THROW_CHECK(stream.good());
-  BufferedLittleEndianWriter writer(stream);
-
-  writer.Write<uint64_t>(reconstruction.NumPoints3D());
-
-  for (const point3D_t point3D_id :
-       ExtractSortedIds(reconstruction.Points3D())) {
-    const Point3D& point3D = reconstruction.Point3D(point3D_id);
-
-    writer.Write<point3D_t>(point3D_id);
-    writer.Write<double>(point3D.xyz(0));
-    writer.Write<double>(point3D.xyz(1));
-    writer.Write<double>(point3D.xyz(2));
-    writer.Write<uint8_t>(point3D.color(0));
-    writer.Write<uint8_t>(point3D.color(1));
-    writer.Write<uint8_t>(point3D.color(2));
-    writer.Write<double>(point3D.error);
-
-    writer.Write<uint64_t>(point3D.track.Length());
-    for (const TrackElement& track_el : point3D.track.Elements()) {
-      writer.Write<image_t>(track_el.image_id);
-      writer.Write<point2D_t>(track_el.point2D_idx);
-    }
-  }
-  writer.Flush();
+  StreamLittleEndianWriter writer(stream);
+  WritePoints3DBinaryFields(reconstruction, writer);
 }
 
 void WritePoints3DBinary(const Reconstruction& reconstruction,
                          const std::filesystem::path& path) {
   std::ofstream file(path, std::ios::trunc | std::ios::binary);
   THROW_CHECK_FILE_OPEN(file, path);
-  WritePoints3DBinary(reconstruction, file);
+  BufferedLittleEndianWriter writer(file);
+  WritePoints3DBinaryFields(reconstruction, writer);
+  writer.Flush();
   FlushAndCloseBinaryFile(file, path);
 }
 
