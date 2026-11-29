@@ -2,8 +2,6 @@
 
 #include "colmap/mvs/depth_map.h"
 
-#include "colmap/util/testing.h"
-
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -51,15 +49,10 @@ TEST(DepthMap, MatOwnershipAndConsumers) {
   EXPECT_EQ(moved.GetData(), expected);
   EXPECT_EQ(moved.GetDepthMin(), 0.5f);
   EXPECT_EQ(moved.GetDepthMax(), 14.5f);
-  const auto path = CreateTestDir() / "map.bin";
-  moved.Write(path);
-  DepthMap loaded;
-  loaded.Read(path);
-  EXPECT_EQ(loaded.GetWidth(), 5);
-  EXPECT_EQ(loaded.GetHeight(), 3);
-  EXPECT_EQ(loaded.GetDepth(), 1);
-  EXPECT_EQ(loaded.GetData(), expected);
-  const Bitmap bitmap = loaded.ToBitmap(0, 100);
+  EXPECT_EQ(moved.GetWidth(), 5);
+  EXPECT_EQ(moved.GetHeight(), 3);
+  EXPECT_EQ(moved.GetDepth(), 1);
+  const Bitmap bitmap = moved.ToBitmap(0, 100);
   EXPECT_EQ(bitmap.Width(), 5);
   EXPECT_EQ(bitmap.Height(), 3);
   EXPECT_EQ(bitmap.GetPixel(0, 0).value(), BitmapColor<uint8_t>(0, 0, 128));

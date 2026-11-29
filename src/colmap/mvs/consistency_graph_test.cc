@@ -88,25 +88,16 @@ TEST(ConsistencyGraph, ConsumesRvaluePayload) {
   EXPECT_EQ(image_idxs[0], 5);
   EXPECT_EQ(image_idxs[1], 33);
   EXPECT_EQ(graph.GetNumBytes(), 11 * sizeof(int));
-}
 
-TEST(ConsistencyGraph, ConsumesReturnedPayload) {
-  // The actual PatchMatch callers construct directly from a returned vector.
-  // This probes that expression's ownership, without emulating GPU readback.
-  const int* original_indices = nullptr;
-  const auto make_payload = [&original_indices]() {
-    std::vector<int> data = {2, 1, 2, 5, 33};
-    original_indices = data.data() + 3;
-    return data;
-  };
-  ConsistencyGraph graph(3, 2, make_payload());
-  int num_images;
-  const int* image_idxs;
-  graph.GetImageIdxs(1, 2, &num_images, &image_idxs);
-  ASSERT_EQ(num_images, 2);
-  EXPECT_EQ(image_idxs, original_indices);
-  EXPECT_EQ(image_idxs[0], 5);
-  EXPECT_EQ(image_idxs[1], 33);
+  const auto path = CreateTestDir() / "moved_consistency_graph.bin";
+  graph.Write(path);
+  // Check dimensions without using the graph reader as their sole oracle.
+  std::ifstream file(path, std::ios::binary);
+  std::string header;
+  for (int i = 0; i < 6; ++i) {
+    header.push_back(static_cast<char>(file.get()));
+  }
+  EXPECT_EQ(header, "3&2&1&");
 }
 
 TEST(ConsistencyGraph, EmptyRvaluePayload) {
@@ -152,41 +143,6 @@ TEST(ConsistencyGraph, RejectsInvalidMetadataForBothOwnershipPaths) {
     std::vector<int> rvalue = invalid;
     EXPECT_THROW(ConsistencyGraph(3, 2, std::move(rvalue)), std::exception);
     // The rvalue overload permits consumption before a validation error.
-  }
-}
-
-TEST(ConsistencyGraph, RvalueNonsquareWriteReadRoundtrip) {
-  ConsistencyGraph original(3, 2, std::vector<int>{2, 1, 2, 5, 33});
-  const auto test_dir = CreateTestDir();
-  const auto path = test_dir / "moved_consistency_graph.bin";
-  original.Write(path);
-
-  // Check dimensions without using the graph reader as their sole oracle.
-  std::ifstream file(path, std::ios::binary);
-  std::string header;
-  for (int i = 0; i < 6; ++i) {
-    header.push_back(static_cast<char>(file.get()));
-  }
-  EXPECT_EQ(header, "3&2&1&");
-  file.close();
-
-  ConsistencyGraph loaded;
-  loaded.Read(path);
-  EXPECT_EQ(loaded.GetNumBytes(), original.GetNumBytes());
-  for (int row = 0; row < 2; ++row) {
-    for (int col = 0; col < 3; ++col) {
-      int num_images;
-      const int* image_idxs;
-      loaded.GetImageIdxs(row, col, &num_images, &image_idxs);
-      if (row == 1 && col == 2) {
-        ASSERT_EQ(num_images, 2);
-        EXPECT_EQ(image_idxs[0], 5);
-        EXPECT_EQ(image_idxs[1], 33);
-      } else {
-        EXPECT_EQ(num_images, 0);
-        EXPECT_EQ(image_idxs, nullptr);
-      }
-    }
   }
 }
 

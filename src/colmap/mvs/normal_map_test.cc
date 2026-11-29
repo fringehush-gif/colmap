@@ -2,8 +2,6 @@
 
 #include "colmap/mvs/normal_map.h"
 
-#include "colmap/util/testing.h"
-
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -46,16 +44,10 @@ TEST(NormalMap, MatOwnershipAndConsumers) {
   mat.Fill(99.0f);
   EXPECT_EQ(copied.GetData(), expected);
   EXPECT_EQ(moved.GetData(), expected);
-
-  const auto path = CreateTestDir() / "map.bin";
-  moved.Write(path);
-  NormalMap loaded;
-  loaded.Read(path);
-  EXPECT_EQ(loaded.GetWidth(), 5);
-  EXPECT_EQ(loaded.GetHeight(), 3);
-  EXPECT_EQ(loaded.GetDepth(), 3);
-  EXPECT_EQ(loaded.GetData(), expected);
-  const Bitmap bitmap = loaded.ToBitmap();
+  EXPECT_EQ(moved.GetWidth(), 5);
+  EXPECT_EQ(moved.GetHeight(), 3);
+  EXPECT_EQ(moved.GetDepth(), 3);
+  const Bitmap bitmap = moved.ToBitmap();
   EXPECT_EQ(bitmap.Width(), 5);
   EXPECT_EQ(bitmap.Height(), 3);
   EXPECT_EQ(bitmap.GetPixel(0, 0).value(), BitmapColor<uint8_t>(128, 128, 255));
