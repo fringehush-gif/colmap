@@ -806,7 +806,7 @@ TEST(MeshTextureMapping, GlobalColorCorrectionMatchesAnalyticSeam) {
 TEST(MeshTextureMapping, GlobalColorCorrectionInteriorAndRepeatedSeams) {
   // Two tessellated sheets meet along one edge. Internal seam vertices have
   // two observations of the same region pair; the endpoints have only one.
-  constexpr size_t kSide = 4;
+  static constexpr size_t kSide = 4;
   PlyMesh mesh;
   for (size_t region = 0; region < 2; ++region) {
     const auto vertex = [region](const size_t x, const size_t y) {
