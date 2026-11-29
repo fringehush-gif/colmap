@@ -2,6 +2,11 @@
 
 #include "colmap/mvs/normal_map.h"
 
+#include "colmap/util/testing.h"
+
+#include <stdexcept>
+
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 namespace colmap {
@@ -20,6 +25,36 @@ TEST(NormalMap, NonEmpty) {
   EXPECT_EQ(normal_map.GetWidth(), 1);
   EXPECT_EQ(normal_map.GetHeight(), 2);
   EXPECT_EQ(normal_map.GetDepth(), 3);
+}
+
+TEST(NormalMap, ReadPreservesStateAndRetries) {
+  const auto path = CreateTestDir() / "normal_map.bin";
+  NormalMap actual(2, 3);
+  actual.Fill(-0.25f);
+  const NormalMap previous = actual;
+  EXPECT_THROW(actual.Read(path), std::invalid_argument);
+
+  Mat<float> wrong_channels(4, 6, 2);
+  wrong_channels.Fill(0.5f);
+  wrong_channels.Write(path);
+  EXPECT_THAT([&] { actual.Read(path); },
+              testing::ThrowsMessage<std::invalid_argument>(
+                  testing::HasSubstr("mat.GetDepth() == 3")));
+  EXPECT_EQ(actual.GetWidth(), previous.GetWidth());
+  EXPECT_EQ(actual.GetHeight(), previous.GetHeight());
+  EXPECT_EQ(actual.GetDepth(), previous.GetDepth());
+  EXPECT_EQ(actual.GetData(), previous.GetData());
+
+  NormalMap replacement(4, 6);
+  for (size_t i = 0; i < replacement.GetData().size(); ++i) {
+    replacement.GetPtr()[i] = static_cast<float>(i) / 16.0f;
+  }
+  replacement.Write(path);
+  ASSERT_NO_THROW(actual.Read(path));
+  EXPECT_EQ(actual.GetWidth(), replacement.GetWidth());
+  EXPECT_EQ(actual.GetHeight(), replacement.GetHeight());
+  EXPECT_EQ(actual.GetDepth(), 3);
+  EXPECT_EQ(actual.GetData(), replacement.GetData());
 }
 
 TEST(NormalMap, Rescale) {

@@ -161,6 +161,45 @@ TEST_P(ParameterizedWorkspaceTests, FailedLoadIsNotCached) {
   }
 }
 
+TEST_P(ParameterizedWorkspaceTests, WrongMapChannelsAreRetried) {
+  for (const size_t channels : {1, 3}) {
+    SCOPED_TRACE(channels);
+    auto options = GetOptions();
+    options.num_threads = 1;
+    auto workspace = GetParam()(options);
+    const auto path = channels == 1 ? workspace->GetDepthMapPath(0)
+                                    : workspace->GetNormalMapPath(0);
+    const auto read = [&]() -> const Mat<float>& {
+      if (channels == 1) {
+        return workspace->GetDepthMap(0);
+      }
+      return workspace->GetNormalMap(0);
+    };
+    Mat<float> wrong_channels(10, 5, 2);
+    wrong_channels.Write(path);
+    EXPECT_THAT(
+        [&] {
+          workspace->Load({image_name_});
+          read();
+        },
+        testing::ThrowsMessage<std::exception>(
+            testing::AllOf(testing::HasSubstr(path.filename().string()),
+                           testing::HasSubstr("mat.GetDepth() =="))));
+
+    Mat<float> replacement(10, 5, channels);
+    for (size_t i = 0; i < replacement.GetData().size(); ++i) {
+      replacement.GetPtr()[i] = static_cast<float>(i) / 16.0f;
+    }
+    replacement.Write(path);
+    ASSERT_NO_THROW(workspace->Load({image_name_}));
+    const auto& actual = read();
+    EXPECT_EQ(actual.GetWidth(), replacement.GetWidth());
+    EXPECT_EQ(actual.GetHeight(), replacement.GetHeight());
+    EXPECT_EQ(actual.GetDepth(), channels);
+    EXPECT_EQ(actual.GetData(), replacement.GetData());
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(WorkspaceTests,
                          ParameterizedWorkspaceTests,
                          ::testing::Values(

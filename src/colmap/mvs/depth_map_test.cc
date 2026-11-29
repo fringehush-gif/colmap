@@ -2,6 +2,11 @@
 
 #include "colmap/mvs/depth_map.h"
 
+#include "colmap/util/testing.h"
+
+#include <stdexcept>
+
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 namespace colmap {
@@ -24,6 +29,40 @@ TEST(DepthMap, NonEmpty) {
   EXPECT_EQ(depth_map.GetDepth(), 1);
   EXPECT_EQ(depth_map.GetDepthMin(), 0);
   EXPECT_EQ(depth_map.GetDepthMax(), 1);
+}
+
+TEST(DepthMap, ReadPreservesStateAndRetries) {
+  const auto path = CreateTestDir() / "depth_map.bin";
+  DepthMap actual(2, 3, 0.25f, 100.0f);
+  actual.Fill(7.0f);
+  const DepthMap previous = actual;
+  EXPECT_THROW(actual.Read(path), std::invalid_argument);
+
+  Mat<float> wrong_channels(4, 6, 2);
+  wrong_channels.Fill(0.5f);
+  wrong_channels.Write(path);
+  EXPECT_THAT([&] { actual.Read(path); },
+              testing::ThrowsMessage<std::invalid_argument>(
+                  testing::HasSubstr("mat.GetDepth() == 1")));
+  EXPECT_EQ(actual.GetWidth(), previous.GetWidth());
+  EXPECT_EQ(actual.GetHeight(), previous.GetHeight());
+  EXPECT_EQ(actual.GetDepth(), previous.GetDepth());
+  EXPECT_EQ(actual.GetData(), previous.GetData());
+  EXPECT_EQ(actual.GetDepthMin(), previous.GetDepthMin());
+  EXPECT_EQ(actual.GetDepthMax(), previous.GetDepthMax());
+
+  DepthMap replacement(4, 6, 1, 3);
+  for (size_t i = 0; i < replacement.GetData().size(); ++i) {
+    replacement.GetPtr()[i] = static_cast<float>(i) / 16.0f;
+  }
+  replacement.Write(path);
+  ASSERT_NO_THROW(actual.Read(path));
+  EXPECT_EQ(actual.GetWidth(), replacement.GetWidth());
+  EXPECT_EQ(actual.GetHeight(), replacement.GetHeight());
+  EXPECT_EQ(actual.GetDepth(), 1);
+  EXPECT_EQ(actual.GetData(), replacement.GetData());
+  EXPECT_EQ(actual.GetDepthMin(), previous.GetDepthMin());
+  EXPECT_EQ(actual.GetDepthMax(), previous.GetDepthMax());
 }
 
 TEST(DepthMap, Rescale) {
