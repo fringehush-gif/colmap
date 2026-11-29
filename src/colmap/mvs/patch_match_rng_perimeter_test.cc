@@ -12,12 +12,12 @@ namespace colmap {
 namespace mvs {
 
 TEST(PatchMatchRngPerimeter, CoordinateAndSweepRoundTrip) {
-  for (const auto [width, height] : {std::pair<size_t, size_t>{1, 1},
-                                     {1, 5},
-                                     {5, 1},
-                                     {2, 2},
-                                     {3, 5},
-                                     {5, 3}}) {
+  for (const auto& [width, height] : {std::pair<size_t, size_t>{1, 1},
+                                      {1, 5},
+                                      {5, 1},
+                                      {2, 2},
+                                      {3, 5},
+                                      {5, 3}}) {
     SCOPED_TRACE(::testing::Message() << width << "x" << height);
     const PatchMatchRngPerimeter layout{width, height};
     std::vector<bool> seen(layout.Count(), false);
