@@ -13,9 +13,23 @@
 #include "colmap/util/hash_containers.h"
 #include "colmap/util/types.h"
 
+#include <filesystem>
 #include <fstream>
 
 namespace colmap {
+
+namespace {
+
+void FlushAndCloseBinaryFile(std::ofstream& file,
+                             const std::filesystem::path& path) {
+  file.flush();
+  const bool flushed = file.good();
+  file.close();
+  THROW_CHECK(flushed && file.good())
+      << "Failed to write binary file: " << path;
+}
+
+}  // namespace
 
 void ReadRigsBinary(Reconstruction& reconstruction, std::istream& stream) {
   THROW_CHECK(stream.good());
@@ -308,6 +322,7 @@ void WriteRigsBinary(const Reconstruction& reconstruction,
   std::ofstream file(path, std::ios::trunc | std::ios::binary);
   THROW_CHECK_FILE_OPEN(file, path);
   WriteRigsBinary(reconstruction, file);
+  FlushAndCloseBinaryFile(file, path);
 }
 
 void WriteCamerasBinary(const Reconstruction& reconstruction,
@@ -333,6 +348,7 @@ void WriteCamerasBinary(const Reconstruction& reconstruction,
   std::ofstream file(path, std::ios::trunc | std::ios::binary);
   THROW_CHECK_FILE_OPEN(file, path);
   WriteCamerasBinary(reconstruction, file);
+  FlushAndCloseBinaryFile(file, path);
 }
 
 void WriteFramesBinary(const Reconstruction& reconstruction,
@@ -376,6 +392,7 @@ void WriteFramesBinary(const Reconstruction& reconstruction,
   std::ofstream file(path, std::ios::trunc | std::ios::binary);
   THROW_CHECK_FILE_OPEN(file, path);
   WriteFramesBinary(reconstruction, file);
+  FlushAndCloseBinaryFile(file, path);
 }
 
 void WriteImagesBinary(const Reconstruction& reconstruction,
@@ -417,6 +434,7 @@ void WriteImagesBinary(const Reconstruction& reconstruction,
   std::ofstream file(path, std::ios::trunc | std::ios::binary);
   THROW_CHECK_FILE_OPEN(file, path);
   WriteImagesBinary(reconstruction, file);
+  FlushAndCloseBinaryFile(file, path);
 }
 
 void WritePoints3DBinary(const Reconstruction& reconstruction,
@@ -451,6 +469,7 @@ void WritePoints3DBinary(const Reconstruction& reconstruction,
   std::ofstream file(path, std::ios::trunc | std::ios::binary);
   THROW_CHECK_FILE_OPEN(file, path);
   WritePoints3DBinary(reconstruction, file);
+  FlushAndCloseBinaryFile(file, path);
 }
 
 }  // namespace colmap

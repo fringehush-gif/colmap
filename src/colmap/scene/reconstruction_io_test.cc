@@ -378,6 +378,45 @@ INSTANTIATE_TEST_SUITE_P(
         []() { return std::make_unique<ReaderWriterTextFileStream>(); },
         []() { return std::make_unique<ReaderWriterBinaryFileStream>(); }));
 
+TEST(BinaryFileIO, ReportsWriteFailure) {
+#if defined(__linux__)
+  // Verify the device is available and rejects even a buffered header write.
+  std::ofstream full("/dev/full", std::ios::binary);
+  if (!full.is_open()) {
+    GTEST_SKIP() << "/dev/full is unavailable";
+  }
+  full.put('\0');
+  full.flush();
+  ASSERT_TRUE(full.fail());
+  full.close();
+
+  Reconstruction reconstruction;
+  for (const bool populated : {false, true}) {
+    SCOPED_TRACE(populated);
+    if (populated) {
+      SyntheticDatasetOptions options;
+      options.num_rigs = 1;
+      options.num_cameras_per_rig = 2;
+      options.num_frames_per_rig = 2;
+      options.num_points3D = 10;
+      SynthesizeDataset(options, &reconstruction);
+    }
+    EXPECT_THROW(WriteRigsBinary(reconstruction, "/dev/full"),
+                 std::invalid_argument);
+    EXPECT_THROW(WriteCamerasBinary(reconstruction, "/dev/full"),
+                 std::invalid_argument);
+    EXPECT_THROW(WriteFramesBinary(reconstruction, "/dev/full"),
+                 std::invalid_argument);
+    EXPECT_THROW(WriteImagesBinary(reconstruction, "/dev/full"),
+                 std::invalid_argument);
+    EXPECT_THROW(WritePoints3DBinary(reconstruction, "/dev/full"),
+                 std::invalid_argument);
+  }
+#else
+  GTEST_SKIP() << "/dev/full failure injection requires Linux";
+#endif
+}
+
 TEST(ExportNVM, Nominal) {
   Reconstruction reconstruction;
   SyntheticDatasetOptions synthetic_dataset_options;
