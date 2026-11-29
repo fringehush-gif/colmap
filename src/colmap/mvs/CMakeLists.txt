@@ -297,7 +297,7 @@ if(CUDA_ENABLED OR HIP_ENABLED)
     COLMAP_ADD_TEST(
         NAME packed_consistency_mask_test
         SRCS packed_consistency_mask_test.cu
-        LINK_LIBS colmap_util_cuda
+        LINK_LIBS colmap_mvs_cuda
     )
     if(HIP_ENABLED)
         set_source_files_properties(packed_consistency_mask_test.cu PROPERTIES LANGUAGE HIP)
