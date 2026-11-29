@@ -19,12 +19,13 @@ TEST(PatchMatchCuda, ReferenceCameraIsOwnedByEachLaunch) {
     GTEST_SKIP() << "No CUDA or HIP device available";
   }
 
-  constexpr int kSize = 64;
+  // Exercise the cooperative CUDA sweep with a partial block and sample batch.
+  constexpr int kSize = 65;
   const float R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
   std::vector<Image> images;
   std::vector<DepthMap> depths;
   std::vector<NormalMap> normals;
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < 4; ++i) {
     const float K[9] = {i == 2 ? 95.0f : 60.0f,
                         0,
                         i == 2 ? 25.0f : 32.0f,
@@ -58,14 +59,15 @@ TEST(PatchMatchCuda, ReferenceCameraIsOwnedByEachLaunch) {
   options.gpu_index = "0";
   options.depth_min = 1.0f;
   options.depth_max = 4.0f;
-  options.window_radius = 1;
+  options.window_radius = 5;
+  options.window_step = 1;
   options.sigma_spatial = 1.0f;
-  options.num_samples = 3;
+  options.num_samples = 17;
   options.num_iterations = 1;
   options.filter = false;
   PatchMatch::Problem problem;
   problem.ref_image_idx = 0;
-  problem.src_image_idxs = {1};
+  problem.src_image_idxs = {1, 3};
   problem.images = &images;
   problem.depth_maps = &depths;
   problem.normal_maps = &normals;
