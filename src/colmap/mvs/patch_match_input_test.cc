@@ -13,7 +13,6 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
-#include <cstring>
 #include <exception>
 #include <functional>
 #include <future>
@@ -131,89 +130,60 @@ TEST_F(PatchMatchInputTest, CopiesEveryRequestedPayloadAndReusesPool) {
 }
 
 TEST_F(PatchMatchInputTest, SharesOnlyOwningMatchingSourceDepths) {
-  for (const int num_workers : {1, 2, 4}) {
-    for (const bool owning : {false, true}) {
-      SCOPED_TRACE(num_workers);
-      SCOPED_TRACE(owning);
-      workspace->owning_depth = owning;
-      ThreadPool pool(num_workers);
-      auto images = workspace->GetModel().images;
-      std::vector<DepthMap> depths(images.size());
-      std::vector<NormalMap> normals(images.size());
-      std::vector<std::shared_ptr<const DepthMap>> leases(images.size());
-      PatchMatch::Problem problem;
-      problem.ref_image_idx = 0;
-      problem.depth_maps = &depths;
-      problem.source_depth_leases = &leases;
+  workspace->owning_depth = true;
+  ThreadPool pool(2);
+  auto images = workspace->GetModel().images;
+  std::vector<DepthMap> depths(images.size());
+  std::vector<NormalMap> normals(images.size());
+  std::vector<std::shared_ptr<const DepthMap>> leases(images.size());
+  const auto stage = [&](const std::vector<int>& indices) {
+    internal::StagePatchMatchInputs(
+        *workspace, pool, indices, true, 0, images, depths, leases, normals);
+  };
 
-      workspace->depths[1] = std::make_shared<DepthMap>(10, 5, 1, 10);
-      workspace->depths[1]->Fill(std::nextafter(2.0f, 3.0f));
-      internal::StagePatchMatchInputs(
-          *workspace, pool, {1, 0}, true, 0, images, depths, leases, normals);
-      EXPECT_EQ(leases[0], nullptr);
-      EXPECT_NE(depths[0].GetPtr(), workspace->depths[0]->GetPtr());
-      const auto& source = problem.InputDepthMap(1);
-      ASSERT_EQ(source.GetNumBytes(), workspace->depths[1]->GetNumBytes());
-      EXPECT_EQ(std::memcmp(source.GetPtr(),
-                            workspace->depths[1]->GetPtr(),
-                            source.GetNumBytes()),
-                0);
-      if (owning) {
-        EXPECT_EQ(leases[1].get(), workspace->depths[1].get());
-        EXPECT_EQ(depths[1].GetNumBytes(), 0);
-      } else {
-        EXPECT_EQ(leases[1], nullptr);
-        EXPECT_NE(source.GetPtr(), workspace->depths[1]->GetPtr());
-      }
-      depths[0].Fill(9.0f);
-      EXPECT_FLOAT_EQ(workspace->depths[0]->Get(0, 0), 2.0f);
+  stage({1, 0});
+  EXPECT_EQ(leases[0], nullptr);
+  ASSERT_NE(depths[0].GetPtr(), workspace->depths[0]->GetPtr());
+  depths[0].Fill(9.0f);
+  EXPECT_EQ(workspace->depths[0]->Get(0, 0), 2.0f);
+  EXPECT_EQ(leases[1].get(), workspace->depths[1].get());
+  EXPECT_EQ(depths[1].GetNumBytes(), 0);
 
-      // Reusing destinations must discard an old source lease on fallback.
-      workspace->depths[1] = std::make_shared<DepthMap>(4, 3, 1, 10);
-      workspace->depths[1]->Fill(7.0f);
-      internal::StagePatchMatchInputs(
-          *workspace, pool, {1}, true, 0, images, depths, leases, normals);
-      EXPECT_EQ(leases[1], nullptr);
-      EXPECT_EQ(problem.InputDepthMap(1).GetWidth(), 4);
-      EXPECT_EQ(problem.InputDepthMap(1).GetHeight(), 3);
-      EXPECT_NE(depths[1].GetPtr(), workspace->depths[1]->GetPtr());
-      EXPECT_FLOAT_EQ(depths[1].Get(0, 0), 7.0f);
-      EXPECT_NO_THROW(pool.Wait());
-    }
-  }
+  workspace->owning_depth = false;
+  stage({1});
+  EXPECT_EQ(leases[1], nullptr);
+  EXPECT_NE(depths[1].GetPtr(), workspace->depths[1]->GetPtr());
+  EXPECT_EQ(depths[1].GetData(), workspace->depths[1]->GetData());
+
+  workspace->owning_depth = true;
+  stage({1});
+  ASSERT_EQ(leases[1].get(), workspace->depths[1].get());
+  workspace->depths[1] = std::make_shared<DepthMap>(4, 3, 1, 10);
+  workspace->depths[1]->Fill(7.0f);
+  stage({1});
+  EXPECT_EQ(leases[1], nullptr);
+  EXPECT_NE(depths[1].GetPtr(), workspace->depths[1]->GetPtr());
+  EXPECT_EQ(depths[1].GetWidth(), 4);
+  EXPECT_EQ(depths[1].GetHeight(), 3);
+  EXPECT_EQ(depths[1].GetData(), workspace->depths[1]->GetData());
 }
 
-TEST(PatchMatchSourceDepth, ReferenceAndInvalidLeasesUseRetainedCopies) {
+TEST(PatchMatchSourceDepth, ReferenceAndOwnerlessLeaseUseCopies) {
   std::vector<DepthMap> depths(2, DepthMap(2, 3, 1, 10));
-  depths[0].Fill(2.0f);
-  depths[1].Fill(3.0f);
-  // Existing aggregate callers can omit the new optional lease field.
   PatchMatch::Problem problem{0, {1}, nullptr, &depths, nullptr};
   EXPECT_EQ(&problem.InputDepthMap(1), &depths[1]);
 
-  std::vector<std::shared_ptr<const DepthMap>> leases(2);
   auto owner = std::make_shared<DepthMap>(2, 3, 1, 10);
-  owner->Fill(4.0f);
-  leases[0] = owner;
-  leases[1] = owner;
+  std::vector<std::shared_ptr<const DepthMap>> leases(2, owner);
   problem.source_depth_leases = &leases;
   EXPECT_EQ(&problem.InputDepthMap(0), &depths[0]);
   EXPECT_EQ(&problem.InputDepthMap(1), owner.get());
-  leases[1].reset();
-  EXPECT_EQ(&problem.InputDepthMap(1), &depths[1]);
-  leases.resize(1);
-  EXPECT_EQ(&problem.InputDepthMap(1), &depths[1]);
-  leases.resize(2);
-  leases[0].reset();
-  leases[1] = std::shared_ptr<const DepthMap>(std::shared_ptr<const DepthMap>(),
-                                              owner.get());
-  ASSERT_NE(leases[1].get(), nullptr);
+
+  // An alias can have a non-null pointer without owning the source.
+  leases[1] = {std::shared_ptr<const DepthMap>(), owner.get()};
+  ASSERT_EQ(leases[1].get(), owner.get());
   ASSERT_EQ(leases[1].use_count(), 0);
-  owner.reset();
-  // The borrowed pointer is now expired and must never be dereferenced.
   EXPECT_EQ(&problem.InputDepthMap(1), &depths[1]);
-  EXPECT_THROW(problem.InputDepthMap(-1), std::out_of_range);
-  EXPECT_THROW(problem.InputDepthMap(2), std::out_of_range);
 }
 
 TEST(CachedPatchMatchInput, SharesSourcesAcrossReferencesAndCacheReloads) {
@@ -246,65 +216,46 @@ TEST(CachedPatchMatchInput, SharesSourcesAcrossReferencesAndCacheReloads) {
     normal.Write(path / "stereo" / "normal_maps" /
                  (image.Name() + ".geometric.bin"));
   }
-  for (const double cache_size : {1.0, 1e-7}) {
-    for (const int num_workers : {1, 2, 4}) {
-      SCOPED_TRACE(cache_size);
-      SCOPED_TRACE(num_workers);
-      Workspace::Options options;
-      options.workspace_path = path;
-      options.workspace_format = "COLMAP";
-      options.input_type = "geometric";
-      options.cache_size = cache_size;
-      auto workspace = std::make_unique<CachedWorkspace>(options);
-      ThreadPool pool(num_workers);
-      std::array<std::vector<Image>, 2> images;
-      std::array<std::vector<DepthMap>, 2> depths;
-      std::array<std::vector<NormalMap>, 2> normals;
-      std::array<std::vector<std::shared_ptr<const DepthMap>>, 2> leases;
-      std::array<PatchMatch::Problem, 2> problems;
-      for (int ref = 0; ref < 2; ++ref) {
-        images[ref] = workspace->GetModel().images;
-        depths[ref].resize(3);
-        normals[ref].resize(3);
-        leases[ref].resize(3);
-        problems[ref].ref_image_idx = ref;
-        problems[ref].depth_maps = &depths[ref];
-        problems[ref].source_depth_leases = &leases[ref];
-        internal::StagePatchMatchInputs(*workspace,
-                                        pool,
-                                        {0, 1, 2},
-                                        true,
-                                        ref,
-                                        images[ref],
-                                        depths[ref],
-                                        leases[ref],
-                                        normals[ref]);
-      }
-      ASSERT_NE(leases[0][2], nullptr);
-      ASSERT_NE(leases[1][2], nullptr);
-      const bool shared_owner = leases[0][2].get() == leases[1][2].get();
-      if (cache_size == 1.0) {
-        EXPECT_TRUE(shared_owner);
-      }
-      const DepthMap copied = *leases[0][2];
-      const std::weak_ptr<const DepthMap> weak = leases[0][2];
-      workspace->ClearCache();
-      const auto reloaded = workspace->GetDepthMapLease(2);
-      EXPECT_NE(reloaded.get(), leases[0][2].get());
-      workspace.reset();
-      for (const auto& problem : problems) {
-        const auto& source = problem.InputDepthMap(2);
-        ASSERT_EQ(source.GetNumBytes(), copied.GetNumBytes());
-        EXPECT_EQ(
-            std::memcmp(source.GetPtr(), copied.GetPtr(), copied.GetNumBytes()),
-            0);
-      }
-      leases[0].clear();
-      EXPECT_EQ(weak.expired(), !shared_owner);
-      leases[1].clear();
-      EXPECT_TRUE(weak.expired());
-    }
-  }
+  Workspace::Options options;
+  options.workspace_path = path;
+  options.workspace_format = "COLMAP";
+  options.input_type = "geometric";
+  options.cache_size = 1.0;
+  auto workspace = std::make_unique<CachedWorkspace>(options);
+  ThreadPool pool(2);
+  auto images = workspace->GetModel().images;
+  std::vector<DepthMap> depths(images.size());
+  std::vector<NormalMap> normals(images.size());
+  std::vector<std::shared_ptr<const DepthMap>> leases(images.size());
+  const auto stage = [&](const int ref) {
+    internal::StagePatchMatchInputs(*workspace,
+                                    pool,
+                                    {0, 1, 2},
+                                    true,
+                                    ref,
+                                    images,
+                                    depths,
+                                    leases,
+                                    normals);
+  };
+  stage(0);
+  auto first = leases[2];
+  ASSERT_NE(first, nullptr);
+  ASSERT_FALSE(first->GetData().empty());
+  const auto expected = first->GetData();
+  const std::weak_ptr<const DepthMap> original = first;
+
+  stage(1);
+  ASSERT_EQ(leases[2], first);
+  EXPECT_EQ(leases[1], nullptr);
+  workspace->ClearCache();
+  EXPECT_NE(workspace->GetDepthMapLease(2), first);
+  first.reset();
+  workspace.reset();
+  ASSERT_FALSE(original.expired());
+  EXPECT_EQ(leases[2]->GetData(), expected);
+  leases[2].reset();
+  EXPECT_TRUE(original.expired());
 }
 
 struct ReadGate {

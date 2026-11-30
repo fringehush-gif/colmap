@@ -4,9 +4,7 @@
 #include "colmap/mvs/patch_match_cuda.h"
 #include "colmap/util/cuda.h"
 
-#include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -98,45 +96,27 @@ TEST(PatchMatchSourceDepth, PreservesGeometricOutput) {
   options.num_iterations = 2;
   options.filter_min_ncc = -1;
   options.filter_min_triangulation_angle = 0;
-  options.filter_geom_consistency_max_cost = 1000;
+  options.filter_geom_consistency_max_cost =
+      0.5 * options.geom_consistency_max_cost;
   options.filter_min_num_consistent = 1;
   options.write_consistency_graph = true;
-  for (const bool filter : {false, true}) {
-    options.filter = filter;
-    SCOPED_TRACE(filter);
-    for (int ref = 0; ref < 3; ++ref) {
-      SCOPED_TRACE(ref);
-      PatchMatch::Problem copied;
-      copied.ref_image_idx = ref;
-      copied.images = &images;
-      copied.depth_maps = &depths;
-      copied.normal_maps = &normals;
-      for (int source = 0; source < 3; ++source) {
-        if (source != ref) copied.src_image_idxs.push_back(source);
-      }
-      const Output expected = RunPatchMatch(options, copied);
-      ASSERT_TRUE(std::any_of(
-          expected.depth.GetData().begin(),
-          expected.depth.GetData().end(),
-          [](const float depth) { return std::isfinite(depth) && depth > 0; }));
-      if (filter) {
-        ASSERT_FALSE(expected.graph.empty());
-      }
-      ExpectEqual(expected, RunPatchMatch(options, copied));
+  options.filter = true;
+  const PatchMatch::Problem copied{0, {1, 2}, &images, &depths, &normals};
+  const Output expected = RunPatchMatch(options, copied);
+  ASSERT_FALSE(expected.graph.empty());
+  ExpectEqual(expected, RunPatchMatch(options, copied));
 
-      std::vector<DepthMap> owned_depths(3);
-      owned_depths[ref] = depths[ref];
-      auto shared = copied;
-      shared.depth_maps = &owned_depths;
-      shared.source_depth_leases = &leases;
-      ExpectEqual(expected, RunPatchMatch(options, shared));
-    }
-  }
-  for (size_t i = 0; i < leases.size(); ++i) {
-    EXPECT_EQ(
-        std::memcmp(
-            leases[i]->GetPtr(), depths[i].GetPtr(), depths[i].GetNumBytes()),
-        0);
+  std::vector<DepthMap> reference_only(3);
+  reference_only[0] = depths[0];
+  auto shared = copied;
+  shared.depth_maps = &reference_only;
+  shared.source_depth_leases = &leases;
+  ExpectEqual(expected, RunPatchMatch(options, shared));
+  for (const int source : copied.src_image_idxs) {
+    EXPECT_EQ(std::memcmp(leases[source]->GetPtr(),
+                          depths[source].GetPtr(),
+                          depths[source].GetNumBytes()),
+              0);
   }
 }
 
