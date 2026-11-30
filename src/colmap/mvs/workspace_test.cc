@@ -243,18 +243,15 @@ TEST(CachedWorkspaceLease, SurvivesConcurrentEvictionAndClear) {
   clearer.get();
   workspace.ClearCache();
 
-  // Copies after eviction and clearing must still read the retained owners.
-  const Bitmap bitmap_copy = *bitmap;
-  const DepthMap depth_copy = *depth;
-  const NormalMap normal_copy = *normal;
-  EXPECT_EQ(bitmap_copy.Width(), 10);
-  EXPECT_EQ(bitmap_copy.Height(), 5);
-  ASSERT_EQ(bitmap_copy.RowMajorData().size(), 150);
-  EXPECT_THAT(bitmap_copy.RowMajorData(), testing::Each(1));
-  ASSERT_EQ(depth_copy.GetData().size(), 50);
-  EXPECT_THAT(depth_copy.GetData(), testing::Each(2.0f));
-  ASSERT_EQ(normal_copy.GetData().size(), 150);
-  EXPECT_THAT(normal_copy.GetData(), testing::Each(2.0f));
+  // The leases still provide their data after eviction and clearing.
+  EXPECT_EQ(bitmap->Width(), 10);
+  EXPECT_EQ(bitmap->Height(), 5);
+  ASSERT_EQ(bitmap->RowMajorData().size(), 150);
+  EXPECT_THAT(bitmap->RowMajorData(), testing::Each(1));
+  ASSERT_EQ(depth->GetData().size(), 50);
+  EXPECT_THAT(depth->GetData(), testing::Each(2.0f));
+  ASSERT_EQ(normal->GetData().size(), 150);
+  EXPECT_THAT(normal->GetData(), testing::Each(2.0f));
 }
 
 }  // namespace
