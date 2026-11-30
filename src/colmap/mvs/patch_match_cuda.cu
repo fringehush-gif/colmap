@@ -1355,6 +1355,10 @@ __device__ inline void EvaluateCooperativeSample(
   const int lane = threadIdx.x;
   const int source = data.sources[slot][lane];
   if (source < 0) return;
+  // Only the first slot for a source evaluates its costs.
+  for (int prev_slot = 0; prev_slot < slot; ++prev_slot) {
+    if (data.sources[prev_slot][lane] == source) return;
+  }
   pcc_computer.src_image_idx = source;
   for (int i = 0; i < kCooperativeNumCosts; ++i) {
     const auto& hypothesis = data.hypotheses[lane][i];
@@ -1552,12 +1556,20 @@ __global__ void SweepFromTopToBottomCooperative(
       if (owner && valid) {
         // Separate photo and geometric additions preserve scalar sample order.
         for (int slot = 0; slot < sample_count; ++slot) {
-          if (data.sources[slot][lane] < 0) continue;
+          const int source = data.sources[slot][lane];
+          if (source < 0) continue;
+          int cost_slot = slot;
+          for (int prev_slot = 0; prev_slot < slot; ++prev_slot) {
+            if (data.sources[prev_slot][lane] == source) {
+              cost_slot = prev_slot;
+              break;
+            }
+          }
           for (int i = 0; i < kCooperativeNumCosts; ++i) {
-            costs[i] += data.photo_costs[slot][i][lane];
+            costs[i] += data.photo_costs[cost_slot][i][lane];
             if constexpr (kGeomConsistencyTerm) {
               costs[i] += options.geom_consistency_regularizer *
-                          data.geom_costs[slot][i][lane];
+                          data.geom_costs[cost_slot][i][lane];
             }
           }
         }
