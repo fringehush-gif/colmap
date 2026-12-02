@@ -84,7 +84,7 @@ void PatchMatch::Check() const {
 
     if (options_.geom_consistency) {
       THROW_CHECK_LT(image_idx, problem_.depth_maps->size()) << image_idx;
-      const DepthMap& depth_map = problem_.depth_maps->at(image_idx);
+      const DepthMap& depth_map = problem_.InputDepthMap(image_idx);
       THROW_CHECK_EQ(image.GetWidth(), depth_map.GetWidth()) << image_idx;
       THROW_CHECK_EQ(image.GetHeight(), depth_map.GetHeight()) << image_idx;
     }
@@ -410,14 +410,17 @@ void PatchMatchController::ProcessProblem(const PatchMatchOptions& options,
 
   std::vector<Image> images = model.images;
   std::vector<DepthMap> depth_maps;
+  std::vector<std::shared_ptr<const DepthMap>> source_depth_leases;
   std::vector<NormalMap> normal_maps;
   if (options.geom_consistency) {
     depth_maps.resize(model.images.size());
+    source_depth_leases.resize(model.images.size());
     normal_maps.resize(model.images.size());
   }
 
   problem.images = &images;
   problem.depth_maps = &depth_maps;
+  problem.source_depth_leases = &source_depth_leases;
   problem.normal_maps = &normal_maps;
 
   {
@@ -472,7 +475,15 @@ void PatchMatchController::ProcessProblem(const PatchMatchOptions& options,
     const auto read_input = [&](const int image_idx) {
       images.at(image_idx).SetBitmap(*workspace_->GetBitmapLease(image_idx));
       if (options.geom_consistency) {
-        depth_maps.at(image_idx) = *workspace_->GetDepthMapLease(image_idx);
+        const auto depth_lease = workspace_->GetDepthMapLease(image_idx);
+        const auto& image = images.at(image_idx);
+        if (image_idx != problem.ref_image_idx &&
+            depth_lease->GetWidth() == image.GetWidth() &&
+            depth_lease->GetHeight() == image.GetHeight()) {
+          source_depth_leases.at(image_idx) = depth_lease;
+        } else {
+          depth_maps.at(image_idx) = *depth_lease;
+        }
         if (image_idx == problem.ref_image_idx) {
           normal_maps.at(image_idx) = *workspace_->GetNormalMapLease(image_idx);
         }
