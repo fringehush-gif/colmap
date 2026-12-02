@@ -18,6 +18,9 @@
 #include "colmap/util/cuda.h"
 #endif
 
+#include "thirdparty/VLFeat/covdet.h"
+
+#include <cstdlib>
 #include <functional>
 #include <set>
 #include <utility>
@@ -156,6 +159,57 @@ TEST_P(SiftCpuExtractionTest, Nominal) {
   ValidateKeypoints(keypoints, bitmap);
   EXPECT_EQ(descriptors.data.rows(), p.expected_keypoints);
   ValidateDescriptorNorms(descriptors);
+}
+
+#if GTEST_HAS_DEATH_TEST
+int num_covariant_allocation_attempts = 0;
+void* RefuseCovariantScaleSpaceAllocation(size_t count, size_t size) {
+  // Allow the detector itself, then refuse its Gaussian scale space.
+  if (++num_covariant_allocation_attempts == 1) {
+    return std::calloc(count, size);
+  }
+  return nullptr;
+}
+
+void RunCovariantAllocationRefusalChild() {
+  FeatureExtractionOptions options(FeatureExtractorType::SIFT);
+  options.num_threads = 1;
+  options.use_gpu = false;
+  options.sift->force_covariant_extractor = true;
+  auto extractor = CreateSiftFeatureExtractor(options);
+  if (!extractor) std::_Exit(1);
+  const Bitmap bitmap = CreateImageWithSquare(64);
+  FeatureKeypoints keypoints;
+  FeatureDescriptors descriptors;
+
+  // Refuse the Gaussian scale-space allocation only in this isolated child.
+  vl_set_alloc_func(std::malloc,
+                    std::realloc,
+                    RefuseCovariantScaleSpaceAllocation,
+                    std::free);
+  const bool extracted = extractor->Extract(bitmap, &keypoints, &descriptors);
+  vl_set_alloc_func(std::malloc, std::realloc, std::calloc, std::free);
+  if (extracted || num_covariant_allocation_attempts != 2 ||
+      !keypoints.empty()) {
+    std::_Exit(2);
+  }
+  if (!extractor->Extract(bitmap, &keypoints, &descriptors) ||
+      keypoints.empty() || descriptors.data.rows() != keypoints.size()) {
+    std::_Exit(3);
+  }
+  extractor.reset();
+  std::_Exit(0);
+}
+#endif
+
+TEST(SiftCPUFeatureExtractorDeathTest, AllocationFailureAllowsRetry) {
+#if GTEST_HAS_DEATH_TEST
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      RunCovariantAllocationRefusalChild(), ::testing::ExitedWithCode(0), "");
+#else
+  GTEST_SKIP() << "Allocator injection requires an isolated child process";
+#endif
 }
 
 INSTANTIATE_TEST_SUITE_P(
