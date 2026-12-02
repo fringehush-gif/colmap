@@ -364,7 +364,11 @@ void RunRawSiftAllocationRefusalChild() {
 TEST(SiftCPUPreparedRawDescriptorDeathTest,
      AllocationRefusalDoesNotPoisonReuse) {
 #if GTEST_HAS_DEATH_TEST
+#ifdef GTEST_FLAG_SET
   GTEST_FLAG_SET(death_test_style, "threadsafe");
+#else
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+#endif
   EXPECT_EXIT(
       RunRawSiftAllocationRefusalChild(), ::testing::ExitedWithCode(0), "");
 #else
