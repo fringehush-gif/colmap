@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 #include <OpenImageIO/color.h>
 #include <OpenImageIO/imagebufalgo.h>
@@ -152,6 +153,17 @@ bool IsEquivalentColorSpace(const std::string_view& colorspace1,
 
 }  // namespace
 
+// Pixel access, pitch and interpolation still use signed int offsets. Keep
+// every stored raster in that domain; widening allocation alone is unsafe.
+bool Bitmap::IsValidSize(const int width,
+                         const int height,
+                         const int channels) {
+  return width >= 0 && height >= 0 && (channels == 1 || channels == 3) &&
+         width <= std::numeric_limits<int>::max() / channels &&
+         (width == 0 ||
+          height <= std::numeric_limits<int>::max() / (width * channels));
+}
+
 Bitmap::Bitmap()
     : width_(0), height_(0), channels_(0), linear_colorspace_(false) {
   EnsureOpenImageIOInitialized();
@@ -161,6 +173,7 @@ Bitmap::Bitmap(const int width,
                const int height,
                const bool as_rgb,
                const bool linear_colorspace) {
+  THROW_CHECK(Bitmap::IsValidSize(width, height, as_rgb ? 3 : 1));
   EnsureOpenImageIOInitialized();
   width_ = width;
   height_ = height;
@@ -445,6 +458,15 @@ bool Bitmap::Read(const std::filesystem::path& path,
     return false;
   }
 
+  if (image_spec.width <= 0 || image_spec.height <= 0 ||
+      image_spec.depth != 1 || image_spec.deep ||
+      !Bitmap::IsValidSize(image_spec.width, image_spec.height, channels) ||
+      !Bitmap::IsValidSize(
+          image_spec.width, image_spec.height, as_rgb ? 3 : 1)) {
+    VLOG(3) << "Unsupported bitmap storage layout or dimensions";
+    return false;
+  }
+
   // Decode into locals so that failures leave the bitmap unchanged.
   std::vector<uint8_t> data(static_cast<size_t>(image_spec.width) *
                             image_spec.height * channels);
@@ -577,6 +599,7 @@ void Bitmap::SetImageData(int width, int height, std::vector<uint8_t>&& data) {
 void Bitmap::Rescale(const int new_width,
                      const int new_height,
                      RescaleFilter filter) {
+  THROW_CHECK(Bitmap::IsValidSize(new_width, new_height, channels_));
   const OIIO::ImageBuf buf(
       OIIO::ImageSpec(width_, height_, channels_, OIIO::TypeDesc::UINT8),
       data_.data());
@@ -716,6 +739,7 @@ Bitmap Bitmap::CloneAsRGB() const {
     return Clone();
   } else {
     THROW_CHECK_EQ(channels_, 1);
+    THROW_CHECK(Bitmap::IsValidSize(width_, height_, 3));
     Bitmap cloned;
     cloned.width_ = width_;
     cloned.height_ = height_;
