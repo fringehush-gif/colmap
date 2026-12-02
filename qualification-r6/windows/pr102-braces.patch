@@ -1,0 +1,15 @@
+diff --git a/src/colmap/feature/sift_test.cc b/src/colmap/feature/sift_test.cc
+index 5d0a1bf3..f1257520 100644
+--- a/src/colmap/feature/sift_test.cc
++++ b/src/colmap/feature/sift_test.cc
+@@ -540,7 +540,9 @@ TEST(SiftCPUPreparedExtraction, UnitScaleDspMatchesCovariant) {
+     FeatureDescriptors expected, actual;
+     ASSERT_TRUE(ordinary->Extract(bitmap, &expected_keypoints, &expected));
+     ASSERT_FALSE(expected_keypoints.empty());
+-    if (max_features == 1) EXPECT_EQ(expected_keypoints.size(), 1);
++    if (max_features == 1) {
++      EXPECT_EQ(expected_keypoints.size(), 1);
++    }
+     ASSERT_TRUE(pooled->Extract(bitmap, &actual_keypoints, &actual));
+     EXPECT_EQ(actual_keypoints, expected_keypoints);
+     EXPECT_EQ(actual.type, expected.type);

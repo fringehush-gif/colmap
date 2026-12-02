@@ -1,0 +1,18 @@
+{
+  "archive": "https://github.com/colmap/colmap/releases/download/3.11.1/south-building.zip",
+  "selection": "P1180145.JPG and P1180144.JPG, minimum/maximum retained historical feature density among the first eight photos; selected before Windows measurement",
+  "photos": [
+    {
+      "member": "south-building/images/P1180144.JPG",
+      "bytes": 1811680,
+      "zip_crc32_verified": "f800853e",
+      "sha256": "9b160183250da6bac0c025a3635508c544c9aaa85cecc56da20dbbeef0eb9f63"
+    },
+    {
+      "member": "south-building/images/P1180145.JPG",
+      "bytes": 1814823,
+      "zip_crc32_verified": "e9d7cc17",
+      "sha256": "8dbe80258e34e7d676cc25c4ae6f14374640456b5197d289663e075a80dd785b"
+    }
+  ]
+}

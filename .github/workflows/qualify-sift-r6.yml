@@ -1,0 +1,67 @@
+name: SIFT native Windows qualification R6
+
+on:
+  push:
+    branches: [codex/qualify-sift-windows-r6-20261202]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sift-native-windows-r6
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: github.repository == 'fringehush-gif/colmap'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: '4.4.4'
+          ninjaVersion: '1.13.2'
+      - name: Prepare pinned native dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/shell/enter_vs_dev_shell.ps1
+          $VCPKG_BINARY_SOURCES = "clear;x-azblob,https://colmap.blob.core.windows.net/github-actions-cache,sp=r&st=2024-12-10T17:29:32Z&se=2030-12-31T01:29:32Z&spr=https&sv=2022-11-02&sr=c&sig=bWydkilTMjRn3LHKTxLgdWrFpV4h%2Finzoe9QCOcPpYQ%3D,read"
+          "VCPKG_BINARY_SOURCES=$VCPKG_BINARY_SOURCES" | Out-File -Encoding utf8 -Append $env:GITHUB_ENV
+          $baseline = (Get-Content -Raw vcpkg-configuration.json | ConvertFrom-Json).'default-registry'.baseline
+          git clone https://github.com/microsoft/vcpkg
+          git -C vcpkg checkout $baseline
+          ./vcpkg/bootstrap-vcpkg.bat
+          New-Item -ItemType Directory -Force qualification-results
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors | ConvertTo-Json | Out-File -Encoding utf8 qualification-results/cpu.json
+          [System.Environment]::OSVersion.VersionString | Out-File -Encoding utf8 qualification-results/os.txt
+      - name: Build and test independent source arms
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/shell/enter_vs_dev_shell.ps1
+          python qualification-r6/windows/qualify.py build
+      - name: Compare ordered outputs and extraction time
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/shell/enter_vs_dev_shell.ps1
+          python qualification-r6/windows/qualify.py measure
+      - name: Retain evidence including failed attempts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sift-native-windows-r6
+          retention-days: 14
+          path: |
+            qualification-results/
+            !qualification-results/bin/**/*.dll
+            build-*/CMakeFiles/CMakeConfigureLog.yaml
+            build-*/Testing/Temporary/
