@@ -91,7 +91,7 @@ def test_bitmap_from_array_noncontiguous(as_rgb: bool, as_buffer: bool) -> None:
     source = np.arange(np.prod(shape), dtype=np.uint8).reshape(shape)
     view = source[::2, ::-1]
     assert not view.flags.c_contiguous
-    array_like = memoryview(view) if as_buffer else view
+    array_like = view.data if as_buffer else view
     bitmap = pycolmap.Bitmap.from_array(array_like)
     np.testing.assert_array_equal(bitmap.to_array(), view)
 
@@ -113,9 +113,11 @@ def test_bitmap_from_array_sequence() -> None:
 
 @pytest.mark.parametrize("as_buffer", [False, True])
 @pytest.mark.parametrize("dtype", [np.int16, np.float32, object])
-def test_bitmap_from_array_rejects_unsafe_dtype(dtype, as_buffer: bool) -> None:
-    source = np.zeros((3, 5), dtype=dtype)
-    array_like = memoryview(source) if as_buffer else source
+def test_bitmap_from_array_rejects_unsafe_dtype(
+    dtype: type, as_buffer: bool
+) -> None:
+    source: np.ndarray = np.zeros((3, 5), dtype=dtype)
+    array_like = source.data if as_buffer else source
     with pytest.raises(TypeError):
         pycolmap.Bitmap.from_array(array_like)
 
@@ -275,8 +277,8 @@ def test_bitmap_thumbnail_noop() -> None:
     ],
 )
 def test_bitmap_from_array_rejects_oversized_buffer_before_copy(
-    shape, error, as_buffer
-):
+    shape: tuple[int, ...], error: str, as_buffer: bool
+) -> None:
     if np.dtype(np.intc).itemsize != 4 or np.dtype(np.intp).itemsize <= 4:
         pytest.skip("requires 32-bit C++ int and wider NumPy dimensions")
     # Every virtual pixel refers to the same allocated byte. Unlike fabricated
@@ -285,7 +287,7 @@ def test_bitmap_from_array_rejects_oversized_buffer_before_copy(
     view = np.broadcast_to(backing, shape)
     assert all(stride == 0 for stride in view.strides)
     assert np.shares_memory(backing, view)
-    source = memoryview(view) if as_buffer else view
+    source = view.data if as_buffer else view
     with pytest.raises(RuntimeError, match=error):
         pycolmap.Bitmap.from_array(source)
     assert backing.item() == 71
@@ -293,7 +295,9 @@ def test_bitmap_from_array_rejects_oversized_buffer_before_copy(
 
 @pytest.mark.parametrize("width,height", [(0, 0), (0, 4), (4, 0)])
 @pytest.mark.parametrize("as_rgb", [False, True])
-def test_bitmap_to_array_empty_dimensions(width, height, as_rgb):
+def test_bitmap_to_array_empty_dimensions(
+    width: int, height: int, as_rgb: bool
+) -> None:
     bitmap = pycolmap.Bitmap(width=width, height=height, as_rgb=as_rgb)
     array = bitmap.to_array()
     expected_shape = (height, width, 3) if as_rgb else (height, width)
