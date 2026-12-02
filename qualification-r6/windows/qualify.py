@@ -75,7 +75,9 @@ def build():
             f.write('\nadd_executable(r6_extract r6-extract.cc)\n'
                     'target_link_libraries(r6_extract PRIVATE colmap_feature colmap_sensor colmap_util)\n'
                     'add_executable(r6_dense_oracle r6-dense_oracle.cc)\n'
-                    'target_link_libraries(r6_dense_oracle PRIVATE colmap_vlfeat)\n')
+                    'target_link_libraries(r6_dense_oracle PRIVATE colmap_vlfeat)\n'
+                    'set_target_properties(colmap_feature_sift_test r6_extract r6_dense_oracle\n'
+                    '    PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${R6_RUNTIME_OUTPUT_DIRECTORY}")\n')
         configure = ["cmake", "-S", source, "-B", build_dir, "-GNinja",
                      "-DCMAKE_MAKE_PROGRAM=ninja", "-DCMAKE_BUILD_TYPE=Release",
                      "-DTESTS_ENABLED=ON", "-DBUILD_SHARED_LIBS=OFF",
@@ -83,7 +85,7 @@ def build():
                      "-DCMAKE_TOOLCHAIN_FILE=" + str(ROOT / "vcpkg/scripts/buildsystems/vcpkg.cmake"),
                      "-DVCPKG_TARGET_TRIPLET=x64-windows-release", "-DVCPKG_USE_LEGACY_APPLOCAL=ON",
                      "-DVCPKG_INSTALLED_DIR=" + str(ROOT / "vcpkg_installed"),
-                     "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=" + str(OUT / "bin" / arm)]
+                     "-DR6_RUNTIME_OUTPUT_DIRECTORY=" + str(OUT / "bin" / arm)]
         configure += ["-D" + feature + "_ENABLED=OFF" for feature in
                       ("CUDA", "HIP", "GUI", "OPENGL", "CGAL", "MVS", "ONNX", "CASPAR", "DOWNLOAD")]
         run(arm + "-configure", configure, timeout=5400)
