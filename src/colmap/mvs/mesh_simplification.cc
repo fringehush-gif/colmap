@@ -238,11 +238,34 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
 
   const size_t num_vertices = mesh.vertices.size();
   std::vector<VertexData> vertex_data(num_vertices);
+  Eigen::Vector3d min_position =
+      Eigen::Vector3d::Constant(std::numeric_limits<double>::infinity());
+  Eigen::Vector3d max_position = -min_position;
   for (size_t i = 0; i < num_vertices; ++i) {
     vertex_data[i].position = Eigen::Vector3d(
         mesh.vertices[i].x, mesh.vertices[i].y, mesh.vertices[i].z);
+    min_position = min_position.cwiseMin(vertex_data[i].position);
+    max_position = max_position.cwiseMax(vertex_data[i].position);
     vertex_data[i].color = Eigen::Vector3f(
         mesh.vertices[i].r, mesh.vertices[i].g, mesh.vertices[i].b);
+  }
+
+  // Avoid cancellation in quadrics for meshes far from the origin. Shift only
+  // axes whose coordinates are within a factor of two, so subtraction is exact.
+  Eigen::Vector3d origin = Eigen::Vector3d::Zero();
+  for (int axis = 0; axis < 3; ++axis) {
+    if (min_position[axis] > 0 &&
+        max_position[axis] <= 2 * min_position[axis]) {
+      origin[axis] = min_position[axis];
+    } else if (max_position[axis] < 0 &&
+               min_position[axis] >= 2 * max_position[axis]) {
+      origin[axis] = max_position[axis];
+    }
+  }
+  if ((origin.array() != 0.0).any()) {
+    for (auto& vertex : vertex_data) {
+      vertex.position -= origin;
+    }
   }
 
   // Build mutable face index array.
@@ -531,11 +554,12 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
       if (old_to_new[f[j]] == kUnmapped) {
         old_to_new[f[j]] = result.vertices.size();
         const auto& vd = vertex_data[f[j]];
+        const Eigen::Vector3d position = vd.position + origin;
         const Eigen::Vector3f clamped_color =
             vd.color.array().round().max(0.0f).min(255.0f);
-        result.vertices.emplace_back(static_cast<float>(vd.position.x()),
-                                     static_cast<float>(vd.position.y()),
-                                     static_cast<float>(vd.position.z()),
+        result.vertices.emplace_back(static_cast<float>(position.x()),
+                                     static_cast<float>(position.y()),
+                                     static_cast<float>(position.z()),
                                      static_cast<uint8_t>(clamped_color.x()),
                                      static_cast<uint8_t>(clamped_color.y()),
                                      static_cast<uint8_t>(clamped_color.z()));

@@ -161,6 +161,32 @@ TEST(SimplifyMesh, PreservesColorsAtRatioOne) {
   }
 }
 
+TEST(SimplifyMesh, ErrorThresholdForOffsetMesh) {
+  MeshSimplificationOptions options;
+  options.target_face_ratio = 0.5;
+  options.max_error = 0.04;
+  options.num_threads = 1;
+
+  for (const float t : {-5000000.0f, 0.0f, 5000000.0f}) {
+    PlyMesh mesh;
+    mesh.vertices = {{t + 0.5f, t, t},
+                     {t, t, t},
+                     {t + 0.5f, t + 0.5f, t},
+                     {t + 0.5f, t, t + 0.5f}};
+    mesh.faces = {{0, 1, 2}, {0, 3, 1}, {1, 3, 2}, {0, 2, 3}};
+
+    const auto result = SimplifyMesh(mesh, options);
+    // Every first collapse costs at least 0.05, independently of translation.
+    EXPECT_EQ(result.faces.size(), mesh.faces.size());
+    ASSERT_EQ(result.vertices.size(), mesh.vertices.size());
+    for (size_t i = 0; i < mesh.vertices.size(); ++i) {
+      EXPECT_EQ(result.vertices[i].x, mesh.vertices[i].x);
+      EXPECT_EQ(result.vertices[i].y, mesh.vertices[i].y);
+      EXPECT_EQ(result.vertices[i].z, mesh.vertices[i].z);
+    }
+  }
+}
+
 TEST(SimplifyMesh, OutputMeshIsValid) {
   const auto mesh = CreateGridMesh(10);
 
