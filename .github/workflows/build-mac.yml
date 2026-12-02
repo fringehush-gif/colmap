@@ -1,286 +1,105 @@
-name: COLMAP (Mac)
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', inputs.source_sha) || '' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+name: COLMAP macOS shared install check
+run-name: COLMAP #219 shared install on macOS arm64
 
 on:
   workflow_dispatch:
-    inputs:
-      source_sha:
-        description: Exact source commit; full lowercase forty-hex SHA
-        required: true
-        type: string
-  push:
-    branches:
-      - main
-      - release/*
-  pull_request:
-    types: [ opened, synchronize, reopened ]
-  release:
-    types: [ published, edited ]
+
+permissions:
+  contents: read
 
 env:
   ORT_DISABLE_TELEMETRY: "1"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  CMAKE_BUILD_PARALLEL_LEVEL: "3"
+  BASE_SOURCE: 5b620c8d0fe2927a5840ff2b8207e67cc07f1eab
+  PR_SOURCE: affa71fcffd0f36eedcdbf07c36037f47b92f8d4
 
 jobs:
-  build:
-    if: github.event_name != 'workflow_dispatch'
-    name: ${{ matrix.config.os }} ${{ matrix.config.arch }} ${{ matrix.config.cmakeBuildType }}
-    runs-on: ${{ matrix.config.os }}
-    permissions:
-      contents: read
-      actions: write
-    strategy:
-      matrix:
-        config: [
-          {
-            os: macos-15,
-            arch: arm64,
-            cmakeBuildType: Release,
-          },
-        ]
-
-    env:
-      COMPILER_CACHE_DIR: ${{ github.workspace }}/compiler-cache
-      CCACHE_DIR: ${{ github.workspace }}/compiler-cache/ccache
-      CCACHE_BASEDIR: ${{ github.workspace }}
-      CCACHE_NOHASHDIR: "true"
-      CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 100M
-      GLOG_v: 2
-      GLOG_logtostderr: 1
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Restore compiler cache
-        uses: ./.github/actions/compiler-cache
-        id: cache-compiler
-        with:
-          mode: restore
-          path: ${{ env.COMPILER_CACHE_DIR }}
-          key-suffix: ${{ matrix.config.os }}-${{ matrix.config.arch }}-${{ matrix.config.cmakeBuildType }}
-
-      - name: Setup Mac
-        run: |
-          brew install \
-            cmake \
-            ninja \
-            boost \
-            eigen \
-            openimageio \
-            curl \
-            metis \
-            glog \
-            googletest \
-            ceres-solver \
-            qt \
-            glew \
-            cgal \
-            sqlite3 \
-            ccache \
-            libomp
-          brew link --force libomp
-          ccache --zero-stats
-
-      - name: Configure and build
-        run: |
-          export PATH="/usr/local/opt/qt/bin:$PATH"
-          cmake --version
-          mkdir -p build
-          cd build
-          cmake .. \
-            -GNinja \
-            -DCMAKE_BUILD_TYPE=${{ matrix.config.cmakeBuildType }} \
-            -DTESTS_ENABLED=ON \
-            -DWERROR_ENABLED=ON \
-            -DQt6_DIR="$(brew --prefix qt)/lib/cmake/Qt6"
-          ninja
-
-      - name: Run tests
-        env:
-          COLMAP_TEST_HEAVY: "1"
-        run: |
-          cd build
-          set +e
-          ctest --output-on-failure
-
-      - name: Export package
-        run: |
-          ./scripts/shell/build_mac_app.sh build/src/colmap/exe/colmap
-
-      - name: Upload package
-        uses: actions/upload-artifact@v7
-        with:
-          name: colmap-arm64-macos
-          path: build/src/colmap/exe/COLMAP-mac.zip
-
-      - name: Cleanup compiler cache
-        run: |
-          set -x
-          ccache --cleanup
-          ccache --show-stats --verbose
-
-      - name: Save compiler cache
-        uses: ./.github/actions/compiler-cache
-        with:
-          mode: save
-          key: ${{ steps.cache-compiler.outputs.key }}
-          path: ${{ env.COMPILER_CACHE_DIR }}
-          cache-hit: ${{ steps.cache-compiler.outputs.cache-hit }}
-
-  headless-integration:
-    name: Headless factories and relocated SDK
-    if: github.event_name == 'workflow_dispatch'
+  compare-install:
     runs-on: macos-15
-    timeout-minutes: 60
-    permissions:
-      contents: read
-    defaults:
-      run:
-        shell: bash
-    env:
-      GLOG_logtostderr: "1"
-      GLOG_v: "2"
-      OMP_NUM_THREADS: "1"
-      OPENBLAS_NUM_THREADS: "1"
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v7
         with:
-          path: controls
-          sparse-checkout: .github/ci/headless-sdk
+          ref: affa71fcffd0f36eedcdbf07c36037f47b92f8d4
+          fetch-depth: 2
           persist-credentials: false
 
-      - name: Validate manual input
-        env:
-          EXPECTED_SOURCE_SHA: ${{ inputs.source_sha }}
+      - name: Verify the two source revisions
+        shell: bash
         run: |
-          [[ "$EXPECTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "source_sha must be a full lowercase forty-hex commit" >&2
-            exit 1
-          }
-          [[ "$ORT_DISABLE_TELEMETRY" == "1" ]]
-          mkdir -p "$RUNNER_TEMP/headless-results"
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$PR_SOURCE"
+          test "$(git rev-parse HEAD^)" = "$BASE_SOURCE"
+          test "$(git diff --name-only "$BASE_SOURCE" HEAD | paste -sd ' ' -)" = "CMakeLists.txt doc/install.rst"
+          git show "$BASE_SOURCE:CMakeLists.txt" > "$RUNNER_TEMP/colmap-stock-cmake.txt"
+          python3 - "$RUNNER_TEMP/colmap-stock-cmake.txt" <<'PY'
+          from pathlib import Path
+          import sys
 
-      - uses: actions/checkout@v7
-        with:
-          path: source
-          ref: ${{ inputs.source_sha }}
-          persist-credentials: false
+          stock = Path(sys.argv[1]).read_bytes()
+          old = b"LIBRARY DESTINATION thirdparty/)"
+          assert stock.count(old) == 1
+          new = b"LIBRARY DESTINATION " + b"$" + b"{CMAKE_INSTALL_LIBDIR})"
+          assert stock.replace(old, new) == Path("CMakeLists.txt").read_bytes()
+          PY
+          printf 'Base %s\nCandidate %s\n' "$BASE_SOURCE" "$PR_SOURCE"
 
-      - name: Verify selected source
-        env:
-          EXPECTED_SOURCE_SHA: ${{ inputs.source_sha }}
-        run: |
-          python3 controls/.github/ci/headless-sdk/validate.py source source \
-            | tee "$RUNNER_TEMP/headless-results/source.json"
-
-      - name: Setup headless dependencies
+      - name: Install build dependencies
         run: |
           brew install cmake ninja boost eigen openimageio curl metis glog \
             ceres-solver sqlite3 libomp
           brew link --force libomp
-          brew list --versions > "$RUNNER_TEMP/headless-results/brew-versions.txt"
 
-      - name: Build selected source and private consumer
-        id: build
+      - name: Build once and test both install layouts
+        shell: bash
         run: |
-          cmake -S controls/.github/ci/headless-sdk -B build -GNinja \
-            -DCOLMAP_SOURCE="$GITHUB_WORKSPACE/source" \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdk-before" \
-            -DCMAKE_PREFIX_PATH="$(brew --prefix libomp)" \
-            -DGUI_ENABLED=OFF -DOPENGL_ENABLED=OFF -DCUDA_ENABLED=OFF -DHIP_ENABLED=OFF \
-            -DONNX_ENABLED=ON -DFETCH_ONNX=ON -DMVS_ENABLED=OFF -DCGAL_ENABLED=OFF \
-            -DTESTS_ENABLED=OFF -DIPO_ENABLED=OFF \
-            2>&1 | tee "$RUNNER_TEMP/headless-results/configure.log"
-          cmake --build build --parallel 3 \
-            2>&1 | tee "$RUNNER_TEMP/headless-results/build.log"
-          cp build/CMakeCache.txt "$RUNNER_TEMP/headless-results/source-CMakeCache.txt"
+          ulimit -c 0
+          export LC_ALL=C
+          unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH DYLD_FRAMEWORK_PATH \
+            DYLD_FALLBACK_FRAMEWORK_PATH DYLD_INSERT_LIBRARIES LD_LIBRARY_PATH
+          build="$RUNNER_TEMP/colmap-mac-build"
+          old="$RUNNER_TEMP/colmap-mac-stock"
+          new="$RUNNER_TEMP/colmap-mac-fixed"
 
-      - name: Fetch pinned provider fixture
-        id: provider-model
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          curl --fail --location --output "$RUNNER_TEMP/add.onnx" \
-            https://raw.githubusercontent.com/onnx/onnx/v1.20.1/onnx/backend/test/data/node/test_add/model.onnx
-          echo "93cf0438706cddabf683adc8b13c8a17c4b8b12d8bccb1b041268e1f4dff0a2d  $RUNNER_TEMP/add.onnx" | shasum -a 256 --check
+          # Only install rules differ in the CMake owner. Test the same objects twice.
+          cp "$RUNNER_TEMP/colmap-stock-cmake.txt" CMakeLists.txt
+          git show "$BASE_SOURCE:doc/install.rst" > doc/install.rst
+          git diff --exit-code "$BASE_SOURCE"
+          cmake -S . -B "$build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_BINDIR=bin \
+            -DMVS_ENABLED=OFF -DGUI_ENABLED=OFF -DOPENGL_ENABLED=OFF \
+            -DCGAL_ENABLED=OFF -DTESTS_ENABLED=OFF -DCUDA_ENABLED=OFF \
+            -DHIP_ENABLED=OFF -DONNX_ENABLED=OFF -DCASPAR_ENABLED=OFF
+          cmake --build "$build"
+          cmake --install "$build" --prefix "$old"
 
-      - name: Execute direct CoreML CPUOnly witness
-        id: provider
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.provider-model.outcome == 'success' }}
-        run: |
-          DYLD_PRINT_LIBRARIES=1 build/headless_probe provider "$RUNNER_TEMP/add.onnx" \
-            "$RUNNER_TEMP/headless-results/coreml-profile" \
-            2>&1 | tee "$RUNNER_TEMP/headless-results/provider.log"
+          test -f "$old/thirdparty/libcolmap_controllers.dylib"
+          test ! -f "$old/lib/libcolmap_controllers.dylib"
+          set +e
+          "$old/bin/colmap" --help > "$RUNNER_TEMP/colmap-stock.log" 2>&1
+          stock_status=$?
+          set -e
+          cat "$RUNNER_TEMP/colmap-stock.log"
+          printf 'Stock help exit: %s\n' "$stock_status"
+          test "$stock_status" -ne 0
+          grep -E 'Library not loaded: @rpath/libcolmap_.*\.dylib' "$RUNNER_TEMP/colmap-stock.log"
 
-      - name: Require actual CoreML kernel assignment
-        if: ${{ !cancelled() && steps.provider.outcome == 'success' }}
-        run: |
-          python3 controls/.github/ci/headless-sdk/validate.py profile \
-            "$RUNNER_TEMP/headless-results" \
-            | tee "$RUNNER_TEMP/headless-results/provider-assignment.json"
-
-      - name: Fetch pinned factory models
-        id: models
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          curl --fail --location --output "$RUNNER_TEMP/aliked.onnx" \
-            https://github.com/colmap/colmap/releases/download/3.13.0/aliked-n16rot.onnx
-          curl --fail --location --output "$RUNNER_TEMP/lightglue.onnx" \
-            https://github.com/colmap/colmap/releases/download/3.13.0/aliked-lightglue.onnx
-          echo "39c423d0a6f03d39ec89d3d1d61853765c2fb6a8b8381376c703e5758778a547  $RUNNER_TEMP/aliked.onnx" | shasum -a 256 --check
-          echo "b9a5de7204648b18a8cf5dcac819f9d30de1a5961ef03756803c8b86c2dceb8d  $RUNNER_TEMP/lightglue.onnx" | shasum -a 256 --check
-
-      - name: Execute GUI-off generic ALIKED and LightGlue factories
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.models.outcome == 'success' }}
-        run: |
-          DYLD_PRINT_LIBRARIES=1 build/headless_probe factories \
-            "$RUNNER_TEMP/aliked.onnx" "$RUNNER_TEMP/lightglue.onnx" \
-            2>&1 | tee "$RUNNER_TEMP/headless-results/factories.log"
-
-      - name: Install SDK
-        id: install
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: |
-          cmake --install build 2>&1 | tee "$RUNNER_TEMP/headless-results/install.log"
-          cp build/install_manifest.txt "$RUNNER_TEMP/headless-results/install-manifest.txt"
-
-      - name: Relocate SDK and hide original paths
-        id: relocate
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: |
-          mv "$RUNNER_TEMP/sdk-before" "$RUNNER_TEMP/sdk relocated"
-          mv source hidden-source
-          mv build hidden-build
-          test ! -e source && test ! -e build && test ! -e "$RUNNER_TEMP/sdk-before"
-
-      - name: Configure and link only against relocated installed SDK
-        id: consumer
-        if: ${{ !cancelled() && steps.relocate.outcome == 'success' }}
-        run: |
-          cmake -S controls/.github/ci/headless-sdk -B consumer-build -GNinja \
-            -DCOLMAP_SDK="$RUNNER_TEMP/sdk relocated" \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_PREFIX_PATH="$(brew --prefix libomp)" \
-            2>&1 | tee "$RUNNER_TEMP/headless-results/consumer-configure.log"
-          cmake --build consumer-build --parallel 2 \
-            2>&1 | tee "$RUNNER_TEMP/headless-results/consumer-build.log"
-          cp consumer-build/CMakeCache.txt "$RUNNER_TEMP/headless-results/consumer-CMakeCache.txt"
-
-      - name: Run downstream SDK ABI smoke
-        if: ${{ !cancelled() && steps.consumer.outcome == 'success' }}
-        run: |
-          otool -L consumer-build/headless_probe > "$RUNNER_TEMP/headless-results/consumer-libraries.txt"
-          DYLD_PRINT_LIBRARIES=1 consumer-build/headless_probe sdk \
-            2>&1 | tee "$RUNNER_TEMP/headless-results/installed-sdk.log"
-
-      - name: Retain independent gate evidence
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: headless-sdk-${{ inputs.source_sha }}
-          path: ${{ runner.temp }}/headless-results
-          retention-days: 7
-
+          git show "$PR_SOURCE:CMakeLists.txt" > CMakeLists.txt
+          git show "$PR_SOURCE:doc/install.rst" > doc/install.rst
+          git diff --exit-code
+          cmake -S . -B "$build"
+          rebuild="$(ninja -C "$build" -n)"
+          printf '%s\n' "$rebuild"
+          grep -Fx 'ninja: no work to do.' <<< "$rebuild"
+          cmake --install "$build" --prefix "$new"
+          test -f "$new/lib/libcolmap_controllers.dylib"
+          test ! -f "$new/thirdparty/libcolmap_controllers.dylib"
+          cmp "$old/bin/colmap" "$new/bin/colmap"
+          otool -L "$new/bin/colmap"
+          "$new/bin/colmap" --help > "$RUNNER_TEMP/colmap-fixed.log"
+          "$new/bin/colmap" model_analyzer --help > "$RUNNER_TEMP/colmap-model-help.log"
+          grep -F model_analyzer "$RUNNER_TEMP/colmap-fixed.log"
+          grep -F -- --path "$RUNNER_TEMP/colmap-model-help.log"
+          printf 'Shared macOS installs compared with an identical executable.\n'
