@@ -194,7 +194,8 @@ void RunCovariantAllocationRefusalChild() {
     std::_Exit(2);
   }
   if (!extractor->Extract(bitmap, &keypoints, &descriptors) ||
-      keypoints.empty() || descriptors.data.rows() != keypoints.size()) {
+      keypoints.empty() ||
+      static_cast<size_t>(descriptors.data.rows()) != keypoints.size()) {
     std::_Exit(3);
   }
   extractor.reset();
@@ -204,7 +205,11 @@ void RunCovariantAllocationRefusalChild() {
 
 TEST(SiftCPUFeatureExtractorDeathTest, AllocationFailureAllowsRetry) {
 #if GTEST_HAS_DEATH_TEST
+#ifdef GTEST_FLAG_SET
   GTEST_FLAG_SET(death_test_style, "threadsafe");
+#else
+  ::testing::GTEST_FLAG(death_test_style) = "threadsafe";
+#endif
   EXPECT_EXIT(
       RunCovariantAllocationRefusalChild(), ::testing::ExitedWithCode(0), "");
 #else
