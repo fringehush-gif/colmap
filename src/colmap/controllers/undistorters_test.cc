@@ -7,6 +7,7 @@
 #include "colmap/util/file.h"
 #include "colmap/util/string.h"
 #include "colmap/util/testing.h"
+#include "colmap/util/threading.h"
 
 #include <filesystem>
 #include <fstream>
@@ -425,6 +426,29 @@ TEST(StandaloneImageUndistorter, NestedImagePaths) {
     undistorter.Run();
     EXPECT_TRUE(ExistsFile(output_path / image_name));
   }
+}
+
+TEST(StandaloneImageUndistorter, ReportsOutputFailure) {
+  const auto temp_dir = CreateTestDir();
+  const auto image_path = temp_dir / "images";
+  const auto output_path = temp_dir / "output";
+  CreateDirIfNotExists(image_path);
+  const Reconstruction reconstruction =
+      CreateSyntheticReconstructionWithBitmaps(image_path);
+
+  StandaloneImageUndistorter::Options options;
+  options.num_threads = 2;
+  for (const auto& [_, image] : reconstruction.Images()) {
+    options.image_names_and_cameras.emplace_back(image.Name(),
+                                                 *image.CameraPtr());
+    CreateDirIfNotExists(output_path / image.Name(), /*recursive=*/true);
+  }
+  StandaloneImageUndistorter undistorter(
+      options, UndistortCameraOptions(), image_path, output_path);
+  EXPECT_THAT([&]() { undistorter.Run(); },
+              testing::ThrowsMessage<AggregateException>(
+                  testing::AllOf(testing::HasSubstr("Failed to write"),
+                                 testing::HasSubstr(output_path.string()))));
 }
 
 TEST(StandaloneImageUndistorter, TargetCamera) {

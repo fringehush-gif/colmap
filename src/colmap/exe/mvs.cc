@@ -179,7 +179,8 @@ int RunMeshTexturer(int argc, char** argv) {
   const std::filesystem::path texture_filename = "texture.png";
   const std::filesystem::path texture_path = output_path / texture_filename;
   LOG(INFO) << "Writing texture atlas to " << texture_path << "...";
-  result.texture_atlas.Write(texture_path);
+  THROW_CHECK(result.texture_atlas.Write(texture_path))
+      << "Failed to write " << texture_path;
 
   PlyTexturedMesh textured_mesh;
   textured_mesh.mesh = mesh;

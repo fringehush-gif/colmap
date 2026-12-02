@@ -511,6 +511,8 @@ class FaissVisualIndex : public VisualIndex {
       file.write(reinterpret_cast<const char*>(&embedding_dim), sizeof(int));
       const int feature_type = static_cast<int>(feature_type_);
       file.write(reinterpret_cast<const char*>(&feature_type), sizeof(int));
+      file.close();
+      THROW_CHECK(file.good()) << "Failed to write " << path;
     }
 
     // Write the visual words search index.
@@ -524,7 +526,7 @@ class FaissVisualIndex : public VisualIndex {
 #endif
       THROW_CHECK_NOTNULL(fout);
       faiss::write_index(index_.get(), fout);
-      fclose(fout);
+      THROW_CHECK_EQ(fclose(fout), 0) << "Failed to write " << path;
     }
 
     // Write the inverted index.
@@ -533,6 +535,8 @@ class FaissVisualIndex : public VisualIndex {
       std::ofstream file(path, std::ios::binary | std::ios::app);
       THROW_CHECK_FILE_OPEN(file, path);
       inverted_index_.Write(&file);
+      file.close();
+      THROW_CHECK(file.good()) << "Failed to write " << path;
     }
   }
 
