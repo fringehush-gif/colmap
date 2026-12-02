@@ -5,6 +5,8 @@
 #include "colmap/math/random_eigen.h"
 #include "colmap/sensor/bitmap.h"
 
+#include <cmath>
+
 #include <gtest/gtest.h>
 
 namespace colmap {
@@ -27,6 +29,20 @@ TEST(L2NormalizeFeatureDescriptors, Nominal) {
   for (Eigen::MatrixXf::Index r = 0; r < descriptors.rows(); ++r) {
     EXPECT_NEAR(descriptors.row(r).norm(), 1, 1e-6);
   }
+}
+
+TEST(L2NormalizeFeatureDescriptors, ZeroRows) {
+  FeatureDescriptorsFloatData descriptors =
+      FeatureDescriptorsFloatData::Zero(3, 128);
+  descriptors.row(1).setOnes();
+
+  L2NormalizeFeatureDescriptors(&descriptors);
+
+  EXPECT_TRUE(descriptors.allFinite());
+  EXPECT_TRUE(descriptors.row(0).isZero(0.0f));
+  EXPECT_TRUE(descriptors.row(2).isZero(0.0f));
+  EXPECT_TRUE(descriptors.row(1).isApprox(
+      FeatureDescriptorsFloatData::Constant(1, 128, 1.0f / std::sqrt(128.0f))));
 }
 
 TEST(L1RootNormalizeFeatureDescriptors, Nominal) {
