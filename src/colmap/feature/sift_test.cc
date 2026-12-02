@@ -18,12 +18,62 @@
 #include "colmap/util/cuda.h"
 #endif
 
+#include "thirdparty/VLFeat/sift.h"
+
+#include <array>
+#include <cfenv>
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <set>
 #include <utility>
 
 namespace colmap {
 namespace {
+
+class ScopedSiftRoundingMode {
+ public:
+  ScopedSiftRoundingMode() : original_(std::fegetround()) {}
+  ~ScopedSiftRoundingMode() { std::fesetround(original_); }
+
+ private:
+  const int original_;
+};
+
+TEST(SiftCPU, OtherFilterConstructionPreservesOrientations) {
+  const ScopedSiftRoundingMode restore_rounding;
+  ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+  std::array<vl_sift_pix, 64 * 64> image;
+  uint32_t state = 1;
+  for (int y = 0; y < 64; ++y) {
+    for (int x = 0; x < 64; ++x) {
+      state = 1664525u * state + 1013904223u;
+      image[y * 64 + x] = ((x / 8 + y / 8) % 2) * 96 + ((state >> 24) & 127);
+    }
+  }
+  std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> filter(
+      vl_sift_new(64, 64, 1, 3, 0), &vl_sift_delete);
+  ASSERT_NE(filter, nullptr);
+  ASSERT_EQ(vl_sift_process_first_octave(filter.get(), image.data()),
+            VL_ERR_OK);
+  VlSiftKeypoint keypoint;
+  vl_sift_keypoint_init(filter.get(), &keypoint, 8.25, 8.4, 2.5);
+  std::array<double, 4> before{}, after{};
+  const int count = vl_sift_calc_keypoint_orientations(
+      filter.get(), before.data(), &keypoint);
+  ASSERT_GT(count, 0);
+  if (std::fesetround(FE_DOWNWARD) != 0) {
+    GTEST_SKIP() << "Downward rounding unavailable";
+  }
+  std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> other(
+      vl_sift_new(16, 16, 1, 3, 0), &vl_sift_delete);
+  ASSERT_NE(other, nullptr);
+  ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+  EXPECT_EQ(
+      vl_sift_calc_keypoint_orientations(filter.get(), after.data(), &keypoint),
+      count);
+  EXPECT_EQ(before, after);
+}
 
 Bitmap CreateImageWithSquare(const int size) {
   Bitmap bitmap(size, size, false);
