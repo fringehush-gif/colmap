@@ -18,12 +18,391 @@
 #include "colmap/util/cuda.h"
 #endif
 
+#include "thirdparty/VLFeat/covdet.h"
+#include "thirdparty/VLFeat/sift.h"
+
+#include <algorithm>
+#include <array>
+#include <cfenv>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
+#include <limits>
+#include <memory>
 #include <set>
 #include <utility>
 
 namespace colmap {
 namespace {
+
+class ScopedSiftRoundingMode {
+ public:
+  ScopedSiftRoundingMode() : original_(std::fegetround()) {}
+  ~ScopedSiftRoundingMode() { std::fesetround(original_); }
+
+ private:
+  const int original_;
+};
+
+TEST(SiftCPU, OtherFilterConstructionPreservesOrientations) {
+  const ScopedSiftRoundingMode restore_rounding;
+  ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+  std::array<vl_sift_pix, 64 * 64> image;
+  uint32_t state = 1;
+  for (int y = 0; y < 64; ++y) {
+    for (int x = 0; x < 64; ++x) {
+      state = 1664525u * state + 1013904223u;
+      image[y * 64 + x] = ((x / 8 + y / 8) % 2) * 96 + ((state >> 24) & 127);
+    }
+  }
+  std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> filter(
+      vl_sift_new(64, 64, 1, 3, 0), &vl_sift_delete);
+  ASSERT_NE(filter, nullptr);
+  ASSERT_EQ(vl_sift_process_first_octave(filter.get(), image.data()),
+            VL_ERR_OK);
+  VlSiftKeypoint keypoint;
+  vl_sift_keypoint_init(filter.get(), &keypoint, 8.25, 8.4, 2.5);
+  std::array<double, 4> before{}, after{};
+  const int count = vl_sift_calc_keypoint_orientations(
+      filter.get(), before.data(), &keypoint);
+  ASSERT_GT(count, 0);
+  if (std::fesetround(FE_DOWNWARD) != 0) {
+    GTEST_SKIP() << "Downward rounding unavailable";
+  }
+  std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> other(
+      vl_sift_new(16, 16, 1, 3, 0), &vl_sift_delete);
+  ASSERT_NE(other, nullptr);
+  ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+  EXPECT_EQ(
+      vl_sift_calc_keypoint_orientations(filter.get(), after.data(), &keypoint),
+      count);
+  EXPECT_EQ(before, after);
+}
+
+struct RawSiftGeometryCase {
+  int width;
+  int height;
+  double x;
+  double y;
+  double sigma;
+  double angle;
+};
+
+using RawSiftGeometryPtr =
+    std::unique_ptr<VlSiftRawDescriptorGeometry,
+                    decltype(&vl_sift_delete_raw_descriptor_geometry)>;
+
+RawSiftGeometryPtr PrepareRawSiftGeometry(VlSiftFilt* filter,
+                                          const RawSiftGeometryCase& geometry) {
+  return RawSiftGeometryPtr(vl_sift_prepare_raw_descriptor(filter,
+                                                           geometry.width,
+                                                           geometry.height,
+                                                           geometry.x,
+                                                           geometry.y,
+                                                           geometry.sigma,
+                                                           geometry.angle),
+                            &vl_sift_delete_raw_descriptor_geometry);
+}
+
+std::vector<vl_sift_pix> CreateRawSiftGradient(int width,
+                                               int height,
+                                               int phase = 0) {
+  std::vector<vl_sift_pix> gradient(2 * width * height);
+  for (size_t i = 0; i < gradient.size() / 2; ++i) {
+    gradient[2 * i] =
+        0.1f + static_cast<float>((17 * i + 13 * phase) % 101) / 101;
+    gradient[2 * i + 1] = static_cast<float>((29 * i + 97 * phase) % 1009) *
+                          static_cast<float>(2 * M_PI) / 1009;
+  }
+  return gradient;
+}
+
+std::array<vl_sift_pix, 128> ExpectPreparedRawSiftMatchesOrdinary(
+    VlSiftFilt* filter,
+    const RawSiftGeometryCase& geometry,
+    const VlSiftRawDescriptorGeometry* prepared,
+    const std::vector<vl_sift_pix>& gradient) {
+  std::array<vl_sift_pix, 128> ordinary;
+  std::array<vl_sift_pix, 128> actual;
+  ordinary.fill(13.25f);
+  actual.fill(17.75f);
+  vl_sift_calc_raw_descriptor(filter,
+                              gradient.data(),
+                              ordinary.data(),
+                              geometry.width,
+                              geometry.height,
+                              geometry.x,
+                              geometry.y,
+                              geometry.sigma,
+                              geometry.angle);
+  vl_sift_calc_raw_descriptor_prepared(
+      filter, prepared, gradient.data(), actual.data());
+  // Exact output bits are the parity contract, including signed zero.
+  // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison)
+  EXPECT_EQ(std::memcmp(actual.data(),
+                        ordinary.data(),
+                        ordinary.size() * sizeof(ordinary[0])),
+            0);
+  return ordinary;
+}
+
+TEST(SiftCPUPreparedRawDescriptor, OrdinaryImpulseAndZeroHaveExpectedLayout) {
+  const ScopedSiftRoundingMode restore_rounding;
+  ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+  std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> filter(
+      vl_sift_new(16, 16, 1, 3, 0), &vl_sift_delete);
+  ASSERT_NE(filter, nullptr);
+  const RawSiftGeometryCase geometry{31, 31, 15, 15, 2, 0};
+  const auto prepared = PrepareRawSiftGeometry(filter.get(), geometry);
+  ASSERT_NE(prepared, nullptr);
+  std::vector<vl_sift_pix> gradient(2 * 31 * 31, 0);
+  gradient[2 * (15 * 31 + 15)] = 1;
+  const auto descriptor = ExpectPreparedRawSiftMatchesOrdinary(
+      filter.get(), geometry, prepared.get(), gradient);
+  // One centered, zero-angle impulse contributes to four spatial cells in
+  // orientation bin zero; this anchor does not share the geometry helper.
+  for (size_t i = 0; i < descriptor.size(); ++i) {
+    SCOPED_TRACE(i);
+    if (i == 40 || i == 48 || i == 72 || i == 80) {
+      EXPECT_NEAR(descriptor[i], 0.5f, 1e-5f);
+    } else {
+      EXPECT_EQ(descriptor[i], 0);
+    }
+  }
+  std::fill(gradient.begin(), gradient.end(), 0);
+  EXPECT_EQ(ExpectPreparedRawSiftMatchesOrdinary(
+                filter.get(), geometry, prepared.get(), gradient),
+            (std::array<vl_sift_pix, 128>{}));
+}
+
+TEST(SiftCPUPreparedRawDescriptor, ShapesScalesAndClippedBordersMatchOrdinary) {
+  const ScopedSiftRoundingMode restore_rounding;
+  ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+  std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> filter(
+      vl_sift_new(16, 16, 1, 3, 0), &vl_sift_delete);
+  ASSERT_NE(filter, nullptr);
+  for (const auto& geometry :
+       {RawSiftGeometryCase{31, 31, 15, 15, 2, 0},
+        RawSiftGeometryCase{23, 19, 7.25, 8.1, 0.2, 0.7},
+        RawSiftGeometryCase{23, 19, 0, 0, 2, -1.4},
+        RawSiftGeometryCase{23, 19, 22, 17, 7.5, 0.7},
+        RawSiftGeometryCase{2, 2, 0.37, 0, 0.2, 0},
+        RawSiftGeometryCase{31, 31, 15.5, 14.25, 7.5, 0.37}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << geometry.width << "x" << geometry.height
+                 << " center=" << geometry.x << "," << geometry.y
+                 << " sigma=" << geometry.sigma);
+    const auto prepared = PrepareRawSiftGeometry(filter.get(), geometry);
+    ASSERT_NE(prepared, nullptr);
+    const auto descriptor = ExpectPreparedRawSiftMatchesOrdinary(
+        filter.get(),
+        geometry,
+        prepared.get(),
+        CreateRawSiftGradient(geometry.width, geometry.height));
+    EXPECT_GT(*std::max_element(descriptor.begin(), descriptor.end()), 0);
+    for (const float value : descriptor) {
+      EXPECT_TRUE(std::isfinite(value));
+      EXPECT_GE(value, 0);
+      EXPECT_LE(value, 1);
+    }
+  }
+}
+
+TEST(SiftCPUPreparedRawDescriptor,
+     ReusedGeometryAcceptsDifferentGradientBatches) {
+  std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> filter(
+      vl_sift_new(16, 16, 1, 3, 0), &vl_sift_delete);
+  ASSERT_NE(filter, nullptr);
+  const RawSiftGeometryCase geometry{31, 31, 15, 15, 2, 0};
+  const auto prepared = PrepareRawSiftGeometry(filter.get(), geometry);
+  ASSERT_NE(prepared, nullptr);
+  const auto first = ExpectPreparedRawSiftMatchesOrdinary(
+      filter.get(), geometry, prepared.get(), CreateRawSiftGradient(31, 31));
+  // Reuse the same spatial geometry with different gradient patches.
+  for (int phase : {1, 2}) {
+    EXPECT_NE(ExpectPreparedRawSiftMatchesOrdinary(
+                  filter.get(),
+                  geometry,
+                  prepared.get(),
+                  CreateRawSiftGradient(31, 31, phase)),
+              first);
+  }
+}
+
+TEST(SiftCPUPreparedRawDescriptor,
+     FilterChangesFallBackAndThresholdRemainsLive) {
+  const ScopedSiftRoundingMode restore_rounding;
+  ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+  std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> filter(
+      vl_sift_new(16, 16, 1, 3, 0), &vl_sift_delete);
+  ASSERT_NE(filter, nullptr);
+  const RawSiftGeometryCase geometry{31, 31, 15, 15, 2, 0};
+  const auto prepared = PrepareRawSiftGeometry(filter.get(), geometry);
+  ASSERT_NE(prepared, nullptr);
+  const auto gradient = CreateRawSiftGradient(31, 31);
+  const auto original = ExpectPreparedRawSiftMatchesOrdinary(
+      filter.get(), geometry, prepared.get(), gradient);
+  const double magnification = vl_sift_get_magnif(filter.get());
+  vl_sift_set_magnif(filter.get(), 2);
+  EXPECT_NE(ExpectPreparedRawSiftMatchesOrdinary(
+                filter.get(), geometry, prepared.get(), gradient),
+            original);
+  vl_sift_set_magnif(filter.get(), magnification);
+  const double window = vl_sift_get_window_size(filter.get());
+  vl_sift_set_window_size(filter.get(), 0.75);
+  EXPECT_NE(ExpectPreparedRawSiftMatchesOrdinary(
+                filter.get(), geometry, prepared.get(), gradient),
+            original);
+  vl_sift_set_window_size(filter.get(), window);
+  const double table_entry = filter->expn_tab[1];
+  filter->expn_tab[1] *= 0.5;
+  EXPECT_NE(ExpectPreparedRawSiftMatchesOrdinary(
+                filter.get(), geometry, prepared.get(), gradient),
+            original);
+  filter->expn_tab[1] = table_entry;
+  vl_sift_set_norm_thresh(filter.get(), 100);
+  EXPECT_EQ(ExpectPreparedRawSiftMatchesOrdinary(
+                filter.get(), geometry, prepared.get(), gradient),
+            (std::array<vl_sift_pix, 128>{}));
+  vl_sift_set_norm_thresh(filter.get(), 0);
+  EXPECT_EQ(ExpectPreparedRawSiftMatchesOrdinary(
+                filter.get(), geometry, prepared.get(), gradient),
+            original);
+}
+
+TEST(SiftCPUPreparedRawDescriptor, RoundingChangesMatchOrdinary) {
+  const ScopedSiftRoundingMode restore_rounding;
+  ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+  std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> filter(
+      vl_sift_new(16, 16, 1, 3, 0), &vl_sift_delete);
+  ASSERT_NE(filter, nullptr);
+  const RawSiftGeometryCase geometry{31, 31, 15, 15, 2, 0};
+  const auto prepared = PrepareRawSiftGeometry(filter.get(), geometry);
+  ASSERT_NE(prepared, nullptr);
+  const auto gradient = CreateRawSiftGradient(31, 31);
+  int supported_modes = 0;
+  for (const int mode : {FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO}) {
+    if (std::fesetround(mode) == 0) {
+      SCOPED_TRACE(mode);
+      ++supported_modes;
+      ExpectPreparedRawSiftMatchesOrdinary(
+          filter.get(), geometry, prepared.get(), gradient);
+    }
+  }
+  if (supported_modes == 0)
+    GTEST_SKIP() << "No directed rounding mode available";
+}
+
+TEST(SiftCPUPreparedRawDescriptor,
+     RefusesInvalidGeometryAndRetainsRawReadBounds) {
+  std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> filter(
+      vl_sift_new(16, 16, 1, 3, 0), &vl_sift_delete);
+  ASSERT_NE(filter, nullptr);
+  for (const auto& geometry :
+       {RawSiftGeometryCase{0, 31, 0, 0, 2, 0},
+        RawSiftGeometryCase{31, 1, 0, 0, 2, 0},
+        RawSiftGeometryCase{31, 31, 15, 15, 0, 0},
+        RawSiftGeometryCase{31, 31, 15, 15, -1, 0},
+        RawSiftGeometryCase{
+            31, 31, 15, 15, std::numeric_limits<double>::quiet_NaN(), 0},
+        RawSiftGeometryCase{
+            std::numeric_limits<int>::max(), 31, 15, 15, 2, 0}}) {
+    EXPECT_EQ(PrepareRawSiftGeometry(filter.get(), geometry), nullptr);
+  }
+  vl_sift_set_magnif(filter.get(), 3);
+  vl_sift_set_window_size(filter.get(), 0.5);
+  // This center rounds to the final row. Evaluating spatial weights anyway
+  // would reach the exponential table's endpoint for this sigma and window.
+  const RawSiftGeometryCase geometry{
+      31,
+      31,
+      15.5,
+      29.5,
+      (1.0 - std::numeric_limits<double>::epsilon()) / 3,
+      0};
+  ASSERT_EQ(PrepareRawSiftGeometry(filter.get(), geometry), nullptr);
+  const auto gradient = CreateRawSiftGradient(31, 31);
+  std::array<vl_sift_pix, 128> ordinary, sentinel;
+  sentinel.fill(13.25f);
+  ordinary = sentinel;
+  vl_sift_calc_raw_descriptor(filter.get(),
+                              gradient.data(),
+                              ordinary.data(),
+                              geometry.width,
+                              geometry.height,
+                              geometry.x,
+                              geometry.y,
+                              geometry.sigma,
+                              geometry.angle);
+  EXPECT_EQ(ordinary, sentinel);
+}
+
+TEST(SiftCPUPreparedRawDescriptor, ExponentialTableEndpointMatchesOrdinary) {
+  const ScopedSiftRoundingMode restore_rounding;
+  for (const int mode : {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO}) {
+    if (std::fesetround(mode) != 0) continue;
+    SCOPED_TRACE(mode);
+    std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> filter(
+        vl_sift_new(16, 16, 1, 3, 0), &vl_sift_delete);
+    ASSERT_NE(filter, nullptr);
+    vl_sift_set_magnif(filter.get(), 3);
+    vl_sift_set_window_size(filter.get(), 0.5);
+    // This interior geometry reaches the last exponential-table entry. Both
+    // raw paths must use that entry without reading a nonexistent next one.
+    const RawSiftGeometryCase geometry{
+        31,
+        31,
+        15.5,
+        15.5,
+        (1.0 - std::numeric_limits<double>::epsilon()) / 3,
+        0};
+    const auto prepared = PrepareRawSiftGeometry(filter.get(), geometry);
+    ASSERT_NE(prepared, nullptr);
+    const auto descriptor = ExpectPreparedRawSiftMatchesOrdinary(
+        filter.get(), geometry, prepared.get(), CreateRawSiftGradient(31, 31));
+    EXPECT_GT(*std::max_element(descriptor.begin(), descriptor.end()), 0);
+    for (const float value : descriptor) EXPECT_TRUE(std::isfinite(value));
+  }
+}
+
+#if GTEST_HAS_DEATH_TEST
+int num_raw_sift_allocation_refusals = 0;
+void* RefuseRawSiftAllocation(size_t) {
+  ++num_raw_sift_allocation_refusals;
+  return nullptr;
+}
+
+void RunRawSiftAllocationRefusalChild() {
+  // This fresh child owns every object created under these allocator callbacks.
+  // Never replace process-global VLFeat allocators in the parent test process.
+  vl_set_alloc_func(std::malloc, std::realloc, std::calloc, std::free);
+  VlSiftFilt* filter = vl_sift_new(16, 16, 1, 3, 0);
+  if (!filter) std::_Exit(1);
+  vl_set_alloc_func(
+      RefuseRawSiftAllocation, std::realloc, std::calloc, std::free);
+  auto* refused = vl_sift_prepare_raw_descriptor(filter, 31, 31, 15, 15, 2, 0);
+  vl_set_alloc_func(std::malloc, std::realloc, std::calloc, std::free);
+  if (refused || num_raw_sift_allocation_refusals != 1) std::_Exit(2);
+  auto* prepared = vl_sift_prepare_raw_descriptor(filter, 31, 31, 15, 15, 2, 0);
+  if (!prepared) std::_Exit(3);
+  vl_sift_delete_raw_descriptor_geometry(prepared);
+  vl_sift_delete(filter);
+  std::_Exit(0);
+}
+#endif
+
+TEST(SiftCPUPreparedRawDescriptorDeathTest,
+     AllocationRefusalDoesNotPoisonReuse) {
+#if GTEST_HAS_DEATH_TEST
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      RunRawSiftAllocationRefusalChild(), ::testing::ExitedWithCode(0), "");
+#else
+  GTEST_SKIP() << "Allocator injection requires an isolated child process";
+#endif
+}
 
 Bitmap CreateImageWithSquare(const int size) {
   Bitmap bitmap(size, size, false);
@@ -158,6 +537,29 @@ TEST_P(SiftCpuExtractionTest, Nominal) {
   ValidateDescriptorNorms(descriptors);
 }
 
+TEST(SiftCPUFeatureExtractor, CovariantDetectorWithDownwardRounding) {
+#if defined(FE_DOWNWARD) && defined(FE_INVALID)
+  std::fenv_t previous_environment;
+  ASSERT_EQ(std::fegetenv(&previous_environment), 0);
+  struct RestoreEnvironment {
+    const std::fenv_t& environment;
+    ~RestoreEnvironment() { std::fesetenv(&environment); }
+  } restore{previous_environment};
+  ASSERT_EQ(std::fesetround(FE_DOWNWARD), 0);
+  ASSERT_EQ(std::feclearexcept(FE_ALL_EXCEPT), 0);
+
+  // The first Laplacian level has zero variance. Directed rounding must not
+  // turn its square root into an invalid floating-point operation.
+  const std::unique_ptr<VlCovDet, decltype(&vl_covdet_delete)> detector(
+      vl_covdet_new(VL_COVDET_METHOD_DOG), &vl_covdet_delete);
+  ASSERT_NE(detector, nullptr);
+  EXPECT_EQ(std::fetestexcept(FE_INVALID), 0);
+#else
+  GTEST_SKIP()
+      << "Downward rounding or invalid-operation flags are unavailable";
+#endif
+}
+
 INSTANTIATE_TEST_SUITE_P(
     SiftCpuExtraction,
     SiftCpuExtractionTest,
@@ -173,6 +575,141 @@ INSTANTIATE_TEST_SUITE_P(
         SiftCpuExtractionParams{
             "CovariantAffineDSPSift", true, true, false, false, 22}),
     [](const auto& info) { return info.param.name; });
+
+TEST(SiftCPUPreparedExtraction, UnitScaleDspMatchesCovariant) {
+  const Bitmap bitmap = CreateImageWithSquare(256);
+  for (const int max_features : {1, 8192}) {
+    SCOPED_TRACE(max_features);
+    FeatureExtractionOptions options(FeatureExtractorType::SIFT);
+    options.use_gpu = false;
+    options.sift->force_covariant_extractor = true;
+    options.sift->max_num_features = max_features;
+    options.sift->dsp_num_scales = 1;
+    options.sift->dsp_min_scale = options.sift->dsp_max_scale = 1;
+    auto ordinary = CreateSiftFeatureExtractor(options);
+    options.sift->domain_size_pooling = true;
+    auto pooled = CreateSiftFeatureExtractor(options);
+    ASSERT_NE(ordinary, nullptr);
+    ASSERT_NE(pooled, nullptr);
+    FeatureKeypoints expected_keypoints, actual_keypoints;
+    FeatureDescriptors expected, actual;
+    ASSERT_TRUE(ordinary->Extract(bitmap, &expected_keypoints, &expected));
+    ASSERT_FALSE(expected_keypoints.empty());
+    if (max_features == 1) EXPECT_EQ(expected_keypoints.size(), 1);
+    ASSERT_TRUE(pooled->Extract(bitmap, &actual_keypoints, &actual));
+    EXPECT_EQ(actual_keypoints, expected_keypoints);
+    EXPECT_EQ(actual.type, expected.type);
+    ASSERT_EQ(actual.data.rows(), expected.data.rows());
+    ASSERT_EQ(actual.data.cols(), expected.data.cols());
+    EXPECT_EQ(actual.data, expected.data);
+  }
+}
+
+TEST(SiftCPUPreparedExtraction, ReuseAndDescriptorFreeExtraction) {
+  FeatureExtractionOptions options(FeatureExtractorType::SIFT);
+  options.use_gpu = false;
+  options.sift->estimate_affine_shape = true;
+  options.sift->domain_size_pooling = true;
+  options.sift->dsp_num_scales = 3;
+  options.sift->dsp_min_scale = 0.5;
+  options.sift->dsp_max_scale = 2;
+  auto extractor = CreateSiftFeatureExtractor(options);
+  ASSERT_NE(extractor, nullptr);
+  const Bitmap bitmap = CreateImageWithSquare(256);
+  FeatureKeypoints keypoints;
+  FeatureDescriptors descriptors;
+  ASSERT_TRUE(extractor->Extract(bitmap, &keypoints, &descriptors));
+  ASSERT_FALSE(keypoints.empty());
+  EXPECT_EQ(descriptors.data.rows(), keypoints.size());
+  EXPECT_EQ(descriptors.data.cols(), 128);
+  ValidateKeypoints(keypoints, bitmap);
+  EXPECT_GT(descriptors.data.maxCoeff(), 0);
+  const auto expected_keypoints = keypoints;
+  const auto expected = descriptors;
+  // Reuse the actual output containers across a blank image and another call.
+  Bitmap blank(64, 64, false);
+  blank.Fill(BitmapColor<uint8_t>(0));
+  ASSERT_TRUE(extractor->Extract(blank, &keypoints, &descriptors));
+  EXPECT_TRUE(keypoints.empty());
+  EXPECT_EQ(descriptors.data.rows(), 0);
+  ASSERT_TRUE(extractor->Extract(bitmap, &keypoints, nullptr));
+  EXPECT_EQ(keypoints, expected_keypoints);
+  ASSERT_TRUE(extractor->Extract(bitmap, &keypoints, &descriptors));
+  EXPECT_EQ(keypoints, expected_keypoints);
+  EXPECT_EQ(descriptors.type, expected.type);
+  ASSERT_EQ(descriptors.data.rows(), expected.data.rows());
+  ASSERT_EQ(descriptors.data.cols(), expected.data.cols());
+  EXPECT_EQ(descriptors.data, expected.data);
+}
+
+TEST(CovariantSiftCPUFeatureExtractor, NonExtremaSuppressionMatchesFullScan) {
+  constexpr int kSize = 256;
+  std::vector<float> image(kSize * kSize);
+  uint32_t state = 1;
+  for (float& pixel : image) {
+    state = 1664525u * state + 1013904223u;
+    pixel = static_cast<float>(state >> 24u) / 255.0f;
+  }
+  const std::unique_ptr<VlCovDet, decltype(&vl_covdet_delete)> detector(
+      vl_covdet_new(VL_COVDET_METHOD_DOG), &vl_covdet_delete);
+  ASSERT_NE(detector, nullptr);
+  ASSERT_EQ(vl_covdet_put_image(detector.get(), image.data(), kSize, kSize),
+            VL_ERR_OK);
+  vl_covdet_set_non_extrema_suppression_threshold(detector.get(), 0.0);
+  vl_covdet_detect(detector.get(), 8192);
+  const size_t num_features = vl_covdet_get_num_features(detector.get());
+  ASSERT_GT(num_features, 64);
+  const auto* features = vl_covdet_get_features(detector.get());
+  const std::vector<VlCovDetFeature> unsuppressed(features,
+                                                  features + num_features);
+
+  size_t total_suppressed = 0;
+  for (const double tolerance : {0.5, 1.0, 2.0}) {
+    SCOPED_TRACE(tolerance);
+    auto expected = unsuppressed;
+    size_t num_suppressed = 0;
+    // Retain the original order-dependent full scan as an independent oracle.
+    for (size_t i = 0; i < expected.size(); ++i) {
+      const double x = expected[i].frame.x;
+      const double y = expected[i].frame.y;
+      const double sigma = expected[i].frame.a11;
+      const double score = expected[i].peakScore;
+      if (score == 0) continue;
+      for (auto& candidate : expected) {
+        const double dx = candidate.frame.x - x;
+        const double dy = candidate.frame.y - y;
+        const double candidate_sigma = candidate.frame.a11;
+        const double candidate_score = candidate.peakScore;
+        if (candidate_score == 0) continue;
+        if (sigma < (1 + tolerance) * candidate_sigma &&
+            candidate_sigma < (1 + tolerance) * sigma &&
+            std::abs(dx) < tolerance * sigma &&
+            std::abs(dy) < tolerance * sigma &&
+            std::abs(score) > std::abs(candidate_score)) {
+          candidate.peakScore = 0;
+          ++num_suppressed;
+        }
+      }
+    }
+    expected.erase(std::remove_if(expected.begin(),
+                                  expected.end(),
+                                  [](const auto& feature) {
+                                    return feature.peakScore == 0;
+                                  }),
+                   expected.end());
+    vl_covdet_set_non_extrema_suppression_threshold(detector.get(), tolerance);
+    vl_covdet_detect(detector.get(), 8192);
+    ASSERT_EQ(vl_covdet_get_num_features(detector.get()), expected.size());
+    EXPECT_EQ(vl_covdet_get_num_non_extrema_suppressed(detector.get()),
+              num_suppressed);
+    EXPECT_EQ(std::memcmp(vl_covdet_get_features(detector.get()),
+                          expected.data(),
+                          expected.size() * sizeof(VlCovDetFeature)),
+              0);
+    total_suppressed += num_suppressed;
+  }
+  EXPECT_GT(total_suppressed, 0);
+}
 
 TEST(ExtractSiftFeaturesGPU, Nominal) {
   RunGpuTest([] {
