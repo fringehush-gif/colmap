@@ -549,6 +549,10 @@ if(ONNX_ENABLED)
         # keep using stale files from a previous version.
         set(_onnx_stamp_file ${onnxruntime_BINARY_DIR}/colmap_onnxruntime_archive.txt)
         set(_onnx_stamp "${_onnx_archive} ${_onnx_sha256}")
+        if(NOT IS_WINDOWS)
+            # The staged package config embeds the install library directory.
+            string(APPEND _onnx_stamp " ${CMAKE_INSTALL_LIBDIR}")
+        endif()
         set(_onnx_prev_stamp "")
         if(EXISTS ${_onnx_stamp_file})
             file(READ ${_onnx_stamp_file} _onnx_prev_stamp)
