@@ -183,6 +183,33 @@ TEST(Bitmap, AllocateGrey) {
   EXPECT_FALSE(bitmap.IsEmpty());
 }
 
+TEST(Bitmap, ValidSizeDomain) {
+  constexpr int kMax = std::numeric_limits<int>::max();
+  EXPECT_TRUE(Bitmap::IsValidSize(kMax, 1, 1));
+  EXPECT_TRUE(Bitmap::IsValidSize(kMax / 3, 1, 3));
+  EXPECT_FALSE(Bitmap::IsValidSize(kMax / 3 + 1, 1, 3));
+  EXPECT_FALSE(Bitmap::IsValidSize(2, kMax / 2 + 1, 1));
+  EXPECT_TRUE(Bitmap::IsValidSize(0, kMax, 3));
+  EXPECT_FALSE(Bitmap::IsValidSize(1, 1, 0));
+}
+
+TEST(Bitmap, RejectUnrepresentableStorageDimensions) {
+  EXPECT_TRUE(Bitmap(0, 3, /*as_rgb=*/true).IsEmpty());
+  EXPECT_THROW(Bitmap(std::numeric_limits<int>::max(), 0, /*as_rgb=*/true),
+               std::invalid_argument);
+  EXPECT_THROW(Bitmap(-1, 1, /*as_rgb=*/false), std::invalid_argument);
+}
+
+TEST(Bitmap, InvalidRescaleDimensionsPreserveSource) {
+  Bitmap bitmap(7, 9, /*as_rgb=*/true);
+  bitmap.Fill(BitmapColor<uint8_t>(17, 71, 131));
+  const auto expected = bitmap.RowMajorData();
+  EXPECT_THROW(bitmap.Rescale(-1, 9), std::invalid_argument);
+  EXPECT_EQ(bitmap.Width(), 7);
+  EXPECT_EQ(bitmap.Height(), 9);
+  EXPECT_EQ(bitmap.RowMajorData(), expected);
+}
+
 TEST(Bitmap, MoveConstructEmpty) {
   Bitmap bitmap;
   Bitmap moved_bitmap(std::move(bitmap));
@@ -1549,6 +1576,71 @@ INSTANTIATE_TEST_SUITE_P(
                                       /*supports_native_grey=*/true,
                                       /*supports_rgba=*/false,
                                       /*supports_grey_alpha=*/false)));
+
+TEST(Bitmap, RejectVolumePreservesSource) {
+  if (!OIIO::ImageInput::create("dds")) {
+    GTEST_SKIP() << "OpenImageIO DDS input plugin unavailable";
+  }
+  const auto directory = CreateTestDir();
+  for (const uint32_t depth : {1u, 2u}) {
+    const auto path = directory / ("depth" + std::to_string(depth) + ".dds");
+    // Tiny uncompressed RGB DDS; include a valid 2D control so general decoder
+    // refusal cannot satisfy this test. Fields follow Microsoft's DDS_HEADER.
+    std::array<uint32_t, 31> header{};
+    header[0] = 124;
+    header[1] = 0x100fu | (depth > 1 ? 0x800000u : 0u);
+    header[2] = 2;
+    header[3] = 2;
+    header[4] = 6;
+    header[5] = depth > 1 ? depth : 0;
+    header[18] = 32;
+    header[19] = 0x40;  // DDPF_RGB.
+    header[21] = 24;
+    header[22] = 0x0000ff;
+    header[23] = 0x00ff00;
+    header[24] = 0xff0000;
+    header[26] = 0x1000u | (depth > 1 ? 0x8u : 0u);
+    header[27] = depth > 1 ? 0x200000 : 0;  // DDSCAPS2_VOLUME.
+    {
+      std::ofstream output(path, std::ios::binary);
+      ASSERT_TRUE(output);
+      output.write("DDS ", 4);
+      for (const uint32_t value : header) {
+        for (unsigned int shift = 0; shift < 32; shift += 8) {
+          output.put(static_cast<char>((value >> shift) & 0xffu));
+        }
+      }
+      const std::string pixels(2 * 2 * depth * 3, 17);
+      output.write(pixels.data(), pixels.size());
+      ASSERT_TRUE(output);
+    }
+    const auto input = OIIO::ImageInput::open(path.string());
+    ASSERT_NE(input, nullptr);
+    ASSERT_EQ(input->spec().width, 2);
+    ASSERT_EQ(input->spec().height, 2);
+    ASSERT_EQ(input->spec().depth, depth);
+    ASSERT_EQ(input->spec().nchannels, 3);
+    ASSERT_TRUE(input->close());
+    for (const bool as_rgb : {false, true}) {
+      Bitmap bitmap(3, 2, as_rgb);
+      bitmap.Fill(BitmapColor<uint8_t>(71));
+      const auto sentinel = bitmap.RowMajorData();
+      if (depth == 1) {
+        ASSERT_TRUE(bitmap.Read(path, as_rgb));
+        EXPECT_EQ(bitmap.Width(), 2);
+        EXPECT_EQ(bitmap.Height(), 2);
+        EXPECT_EQ(bitmap.RowMajorData(),
+                  std::vector<uint8_t>(4 * (as_rgb ? 3 : 1), 17));
+      } else {
+        EXPECT_FALSE(bitmap.Read(path, as_rgb));
+        EXPECT_EQ(bitmap.Width(), 3);
+        EXPECT_EQ(bitmap.Height(), 2);
+        EXPECT_EQ(bitmap.Channels(), as_rgb ? 3 : 1);
+        EXPECT_EQ(bitmap.RowMajorData(), sentinel);
+      }
+    }
+  }
+}
 
 }  // namespace
 }  // namespace colmap
