@@ -22,6 +22,31 @@ library, i.e., you can include and link COLMAP against your own C++ source code,
 as described further below. Furthermore, you can use most of COLMAP's
 functionality with :ref:`PyCOLMAP <pycolmap/index>` in Python.
 
+----------------------
+ONNX Runtime telemetry
+----------------------
+
+COLMAP typically uses a prebuilt ONNX Runtime dependency when ONNX support is
+enabled. The default ``FETCH_ONNX=ON`` downloads the package mirrored by COLMAP
+from Microsoft's binaries. The selected package and build configuration
+determine whether telemetry is enabled and which backend it uses.
+
+- **1DS builds:** set ``ORT_DISABLE_TELEMETRY=1`` before starting COLMAP or
+  the Python process that uses PyCOLMAP. Set it for the process that runs the
+  application. The telemetry API can be called only after ORT starts, when
+  initialization events may already have been emitted.
+- **Legacy Windows ETW (TraceLogging):** this backend ignores
+  ``ORT_DISABLE_TELEMETRY``. Trace events can be read by an external collector.
+
+For either backend, supply an ONNX Runtime build made with
+``--no_telemetry`` for your platform. WSL uses a Linux library and native
+Windows uses a Windows library. Configure COLMAP in a fresh build directory
+with ``FETCH_ONNX=OFF`` to use local dependency discovery. If your ORT build
+provides a CMake package, set ``onnxruntime_DIR`` to the directory containing
+its package config and check that path in ``CMakeCache.txt``. Otherwise, use
+``onnxruntime_INCLUDE_DIR_HINTS`` and ``onnxruntime_LIBRARY_DIR_HINTS`` as needed
+and check the include and library paths reported by CMake.
+
 ------------------
 Pre-built Binaries
 ------------------

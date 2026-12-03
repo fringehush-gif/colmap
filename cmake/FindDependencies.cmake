@@ -663,6 +663,12 @@ endif()
 if(TARGET onnxruntime::onnxruntime)
     list(APPEND COLMAP_COMPILE_DEFINITIONS COLMAP_ONNX_ENABLED)
     message(STATUS "Enabling ONNX support")
+    message(WARNING
+        "The selected ONNX Runtime may have telemetry enabled. For 1DS builds, "
+        "set ORT_DISABLE_TELEMETRY=1 before starting COLMAP or PyCOLMAP. "
+        "Legacy Windows ETW does not use this variable. To remove ORT telemetry "
+        "at build time, supply an ORT build made with --no_telemetry and set "
+        "FETCH_ONNX=OFF.")
     # The prebuilt macOS onnxruntime binaries ship with the CoreML execution
     # provider, which accelerates ONNX inference on the GPU / Apple Neural
     # Engine. Enable it as the GPU backend on Apple platforms (CUDA is
