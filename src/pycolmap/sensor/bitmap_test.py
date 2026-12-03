@@ -3,8 +3,9 @@
 from pathlib import Path
 
 import numpy as np
-import pycolmap
 import pytest
+
+import pycolmap
 
 
 def test_bitmap_rescale_filter_enum() -> None:
