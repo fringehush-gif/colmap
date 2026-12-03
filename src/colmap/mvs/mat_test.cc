@@ -78,7 +78,7 @@ TEST(Mat, Fill) {
 
 TEST(Mat, ReadFloatBitPatterns) {
   const auto path = CreateTestDir() / "mat.bin";
-  const std::array<uint32_t, 6> bits = {
+  constexpr std::array<uint32_t, 6> bits = {
       0x80000000, 0x00000001, 0x3f800000, 0x7f800000, 0xff800000, 0x7fc12345};
   {
     std::ofstream file(path, std::ios::binary);
@@ -93,7 +93,9 @@ TEST(Mat, ReadFloatBitPatterns) {
   Mat<float> mat;
   mat.Read(path);
   ASSERT_EQ(mat.GetNumBytes(), sizeof(bits));
-  EXPECT_EQ(std::memcmp(mat.GetPtr(), bits.data(), sizeof(bits)), 0);
+  std::array<uint32_t, bits.size()> actual_bits{};
+  std::memcpy(actual_bits.data(), mat.GetPtr(), sizeof(bits));
+  EXPECT_EQ(actual_bits, bits);
 }
 
 }  // namespace
