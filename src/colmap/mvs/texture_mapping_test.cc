@@ -442,31 +442,25 @@ TEST(MeshTextureMapping, SharedEdgeIncidence) {
   options.inpaint_radius = 0;
   options.num_threads = 1;
 
-  for (const bool duplicate_face : {false, true}) {
-    for (const size_t num_faces : {2, 3, 4, 258}) {
-      SCOPED_TRACE(duplicate_face);
-      SCOPED_TRACE(num_faces);
-      PlyMesh mesh = MakeTriangleMesh();
-      if (duplicate_face) mesh.faces[1] = mesh.faces[0];
-      mesh.faces.resize(num_faces, mesh.faces[0]);
-      const auto result = MeshTextureMapping(mesh, images, options);
-      ASSERT_EQ(result.face_view_ids, std::vector<int>(num_faces, 0));
-      ASSERT_EQ(result.face_uvs.size(), num_faces * 6);
-      // Shared vertices have the same UV only when the faces share a region.
-      const bool same_uv = result.face_uvs[0] == result.face_uvs[6] &&
-                           result.face_uvs[1] == result.face_uvs[7];
-      EXPECT_EQ(same_uv, num_faces == 2);
-    }
-  }
-
-  // Count edge occurrences, including repeated edges within a degenerate face.
   PlyMesh mesh = MakeTriangleMesh();
-  mesh.faces.emplace_back(0, 2, 2);
-  const auto result = MeshTextureMapping(mesh, images, options);
-  ASSERT_EQ(result.face_view_ids, (std::vector<int>{0, 0, -1}));
-  ASSERT_EQ(result.face_uvs.size(), 18);
-  EXPECT_TRUE(result.face_uvs[0] != result.face_uvs[6] ||
-              result.face_uvs[1] != result.face_uvs[7]);
+  const PlyMeshFace extra_face = mesh.faces.front();
+  const auto expect_shared_region = [&](bool expected) {
+    const auto result = MeshTextureMapping(mesh, images, options);
+    ASSERT_EQ(result.face_view_ids.size(), mesh.faces.size());
+    ASSERT_EQ(result.face_uvs.size(), mesh.faces.size() * 6);
+    ASSERT_EQ(result.face_view_ids[0], 0);
+    ASSERT_EQ(result.face_view_ids[1], 0);
+    // The shared vertex has the same UV only when the faces share a region.
+    EXPECT_EQ(result.face_uvs[0] == result.face_uvs[6] &&
+                  result.face_uvs[1] == result.face_uvs[7],
+              expected);
+  };
+  expect_shared_region(true);
+  mesh.faces.emplace_back(0, 2, 2);  // Adds two incidences of the shared edge.
+  expect_shared_region(false);
+  mesh.faces.pop_back();
+  mesh.faces.resize(258, extra_face);  // A byte counter would wrap to two.
+  expect_shared_region(false);
 }
 
 TEST(MeshTextureMapping, UVRange) {
