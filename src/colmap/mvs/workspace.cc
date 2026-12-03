@@ -172,8 +172,7 @@ const DepthMap& CachedWorkspace::GetDepthMap(const int image_idx) {
 
 std::shared_ptr<const DepthMap> CachedWorkspace::GetDepthMapLease(
     const int image_idx) {
-  const auto cached_image = GetCachedImageWithDepthMap(image_idx);
-  return {cached_image, cached_image->depth_map.get()};
+  return GetCachedImageWithDepthMap(image_idx)->depth_map;
 }
 
 std::shared_ptr<CachedWorkspace::CachedImage>
@@ -185,7 +184,7 @@ CachedWorkspace::GetCachedImageWithDepthMap(const int image_idx) {
   }
   std::lock_guard<std::mutex> lock(cached_image->mutex);
   if (!cached_image->depth_map) {
-    auto depth_map = std::make_unique<DepthMap>();
+    auto depth_map = std::make_shared<DepthMap>();
     depth_map->Read(GetDepthMapPath(image_idx));
     if (options_.max_image_size > 0) {
       depth_map->Downsize(model_.images.at(image_idx).GetWidth(),
