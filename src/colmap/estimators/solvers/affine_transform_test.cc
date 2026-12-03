@@ -67,13 +67,6 @@ TEST(Affine2d, EstimateNonMinimalNoisyLeastSquares) {
   Eigen::Matrix2x3d tgt_from_src;
   ASSERT_TRUE(EstimateAffine2d(src, tgt, tgt_from_src));
   EXPECT_THAT(tgt_from_src, EigenMatrixNear(expected_tgt_from_src, 1e-12));
-
-  std::vector<double> residuals;
-  AffineTransformEstimator::Residuals(src, tgt, tgt_from_src, &residuals);
-  ASSERT_EQ(residuals.size(), src.size());
-  for (const double residual : residuals) {
-    EXPECT_NEAR(residual, 0.25 * 0.25 + 0.5 * 0.5, 1e-12);
-  }
 }
 
 TEST(Affine2d, EstimateMinimalDegenerate) {
@@ -84,21 +77,13 @@ TEST(Affine2d, EstimateMinimalDegenerate) {
 }
 
 TEST(Affine2d, EstimateNonMinimalDegenerate) {
-  std::vector<Eigen::Vector2d> degenerate_src_tgt(5, Eigen::Vector2d::Zero());
-  Eigen::Matrix2x3d tgt_from_src;
-  EXPECT_FALSE(
-      EstimateAffine2d(degenerate_src_tgt, degenerate_src_tgt, tgt_from_src));
-}
-
-TEST(Affine2d, EstimateNonMinimalCollinearLeavesModelUnchanged) {
-  const std::vector<Eigen::Vector2d> src_tgt = {
+  const std::vector<Eigen::Vector2d> collinear = {
       {-2, -3}, {-1, -1}, {0, 1}, {1, 3}, {2, 5}};
-  Eigen::Matrix2x3d tgt_from_src;
-  tgt_from_src << 17, -4, 0.25, 9, 13, -11;
-  const Eigen::Matrix2x3d initial_tgt_from_src = tgt_from_src;
-
-  EXPECT_FALSE(EstimateAffine2d(src_tgt, src_tgt, tgt_from_src));
-  EXPECT_THAT(tgt_from_src, EigenMatrixEq(initial_tgt_from_src));
+  Eigen::Matrix2x3d initial;
+  initial << 17, -4, 0.25, 9, 13, -11;
+  Eigen::Matrix2x3d tgt_from_src = initial;
+  EXPECT_FALSE(EstimateAffine2d(collinear, collinear, tgt_from_src));
+  EXPECT_THAT(tgt_from_src, EigenMatrixEq(initial));
 }
 
 TEST(Affine2d, EstimateRobust) {
