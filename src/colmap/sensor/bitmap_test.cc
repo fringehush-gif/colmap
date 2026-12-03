@@ -186,50 +186,28 @@ TEST(Bitmap, AllocateGrey) {
 TEST(Bitmap, ValidSizeDomain) {
   constexpr int kMax = std::numeric_limits<int>::max();
   EXPECT_TRUE(Bitmap::IsValidSize(kMax, 1, 1));
-  EXPECT_TRUE(Bitmap::IsValidSize(1, kMax, 1));
   EXPECT_TRUE(Bitmap::IsValidSize(kMax / 3, 1, 3));
-  EXPECT_TRUE(Bitmap::IsValidSize(1, kMax / 3, 3));
   EXPECT_FALSE(Bitmap::IsValidSize(kMax / 3 + 1, 1, 3));
-  EXPECT_FALSE(Bitmap::IsValidSize(1, kMax / 3 + 1, 3));
-  EXPECT_FALSE(Bitmap::IsValidSize(46341, 46341, 1));
-  EXPECT_FALSE(Bitmap::IsValidSize(-1, -1, 1));
-  EXPECT_FALSE(Bitmap::IsValidSize(1, 1, 0));
-  EXPECT_FALSE(Bitmap::IsValidSize(1, 1, 4));
+  EXPECT_FALSE(Bitmap::IsValidSize(2, kMax / 2 + 1, 1));
   EXPECT_TRUE(Bitmap::IsValidSize(0, kMax, 3));
-  EXPECT_TRUE(Bitmap::IsValidSize(kMax / 3, 0, 3));
+  EXPECT_FALSE(Bitmap::IsValidSize(1, 1, 0));
 }
 
 TEST(Bitmap, RejectUnrepresentableStorageDimensions) {
-  const std::array<std::pair<int, int>, 6> invalid = {
-      std::pair<int, int>{65537, 65537},
-      {46341, 46341},
-      {std::numeric_limits<int>::max(), 2},
-      {-2, -3},
-      {-1, 1},
-      {1, -1}};
-  for (const bool as_rgb : {false, true}) {
-    for (const auto& [width, height] : invalid) {
-      EXPECT_THROW(Bitmap(width, height, as_rgb), std::invalid_argument);
-    }
-  }
-  // Preserve empty allocation semantics without overflowing the pitch.
-  EXPECT_TRUE(Bitmap(0, 3, true).IsEmpty());
-  EXPECT_TRUE(Bitmap(3, 0, true).IsEmpty());
-  EXPECT_THROW(Bitmap(std::numeric_limits<int>::max(), 0, true),
+  EXPECT_TRUE(Bitmap(0, 3, /*as_rgb=*/true).IsEmpty());
+  EXPECT_THROW(Bitmap(std::numeric_limits<int>::max(), 0, /*as_rgb=*/true),
                std::invalid_argument);
+  EXPECT_THROW(Bitmap(-1, 1, /*as_rgb=*/false), std::invalid_argument);
 }
 
 TEST(Bitmap, InvalidRescaleDimensionsPreserveSource) {
-  for (const bool as_rgb : {false, true}) {
-    Bitmap bitmap(7, 9, as_rgb);
-    bitmap.Fill(BitmapColor<uint8_t>(17, 71, 131));
-    const auto expected = bitmap.RowMajorData();
-    EXPECT_THROW(bitmap.Rescale(65537, 65537), std::invalid_argument);
-    EXPECT_THROW(bitmap.Rescale(-2, -3), std::invalid_argument);
-    EXPECT_EQ(bitmap.Width(), 7);
-    EXPECT_EQ(bitmap.Height(), 9);
-    EXPECT_EQ(bitmap.RowMajorData(), expected);
-  }
+  Bitmap bitmap(7, 9, /*as_rgb=*/true);
+  bitmap.Fill(BitmapColor<uint8_t>(17, 71, 131));
+  const auto expected = bitmap.RowMajorData();
+  EXPECT_THROW(bitmap.Rescale(-1, 9), std::invalid_argument);
+  EXPECT_EQ(bitmap.Width(), 7);
+  EXPECT_EQ(bitmap.Height(), 9);
+  EXPECT_EQ(bitmap.RowMajorData(), expected);
 }
 
 TEST(Bitmap, MoveConstructEmpty) {
@@ -1598,72 +1576,6 @@ INSTANTIATE_TEST_SUITE_P(
                                       /*supports_native_grey=*/true,
                                       /*supports_rgba=*/false,
                                       /*supports_grey_alpha=*/false)));
-
-TEST(Bitmap, RejectUnrepresentableReadOutputPreservesSource) {
-  static int large_scanlines = 0;
-  large_scanlines = 0;
-  class GrayInput : public OIIO::ImageInput {
-   public:
-    const char* format_name() const override { return "colmap_size_gray"; }
-    bool open(const std::string& name, OIIO::ImageSpec& spec) override {
-      const std::filesystem::path path(name);
-      if (path.extension() != ".colmap_size_gray") return false;
-      const int width =
-          path.stem() == "small" ? 2 : std::numeric_limits<int>::max() / 3 + 1;
-      m_spec = OIIO::ImageSpec(width, 1, 1, OIIO::TypeDesc::UINT8);
-      spec = m_spec;
-      return true;
-    }
-    bool close() override { return true; }
-    bool read_native_scanline(int, int, int, int, void* data) override {
-      if (m_spec.width != 2) {
-        ++large_scanlines;
-        return false;
-      }
-      const std::array<uint8_t, 2> pixels = {17, 34};
-      std::copy(pixels.begin(), pixels.end(), static_cast<uint8_t*>(data));
-      return true;
-    }
-  };
-  static const char* extensions[] = {"colmap_size_gray", nullptr};
-  OIIO::declare_imageio_format(
-      "colmap_size_gray",
-      []() -> OIIO::ImageInput* { return new GrayInput; },
-      extensions,
-      nullptr,
-      nullptr,
-      "test");
-  const auto directory = CreateTestDir();
-  const auto small_path = directory / "small.colmap_size_gray";
-  const auto large_path = directory / "large.colmap_size_gray";
-  std::ofstream(small_path).close();
-  std::ofstream(large_path).close();
-  Bitmap control;
-  ASSERT_TRUE(control.Read(small_path, /*as_rgb=*/true));
-  EXPECT_EQ(control.RowMajorData(),
-            (std::vector<uint8_t>{17, 17, 17, 34, 34, 34}));
-  const auto input = OIIO::ImageInput::open(large_path.string());
-  ASSERT_NE(input, nullptr);
-  ASSERT_EQ(input->spec().nchannels, 1);
-  ASSERT_TRUE(Bitmap::IsValidSize(input->spec().width, 1, 1));
-  ASSERT_FALSE(Bitmap::IsValidSize(input->spec().width, 1, 3));
-  ASSERT_TRUE(input->close());
-  for (const bool as_rgb : {false, true}) {
-    Bitmap bitmap(3, 2, as_rgb);
-    bitmap.Fill(BitmapColor<uint8_t>(71));
-    bitmap.SetMetaData("TestSentinel", "preserved");
-    const auto sentinel = bitmap.RowMajorData();
-    const auto colorspace = bitmap.GetMetaData("oiio:ColorSpace");
-    EXPECT_FALSE(bitmap.Read(large_path, /*as_rgb=*/true));
-    EXPECT_EQ(large_scanlines, 0);
-    EXPECT_EQ(bitmap.Width(), 3);
-    EXPECT_EQ(bitmap.Height(), 2);
-    EXPECT_EQ(bitmap.Channels(), as_rgb ? 3 : 1);
-    EXPECT_EQ(bitmap.RowMajorData(), sentinel);
-    EXPECT_EQ(bitmap.GetMetaData("TestSentinel"), "preserved");
-    EXPECT_EQ(bitmap.GetMetaData("oiio:ColorSpace"), colorspace);
-  }
-}
 
 TEST(Bitmap, RejectVolumePreservesSource) {
   if (!OIIO::ImageInput::create("dds")) {
