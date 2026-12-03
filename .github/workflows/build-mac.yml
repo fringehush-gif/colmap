@@ -98,8 +98,8 @@ jobs:
           test ! -f "$new/thirdparty/libcolmap_controllers.dylib"
           cmp "$old/bin/colmap" "$new/bin/colmap"
           otool -L "$new/bin/colmap"
-          "$new/bin/colmap" --help > "$RUNNER_TEMP/colmap-fixed.log"
-          "$new/bin/colmap" model_analyzer --help > "$RUNNER_TEMP/colmap-model-help.log"
+          "$new/bin/colmap" --help > "$RUNNER_TEMP/colmap-fixed.log" 2>&1
+          "$new/bin/colmap" model_analyzer --help > "$RUNNER_TEMP/colmap-model-help.log" 2>&1
           grep -F model_analyzer "$RUNNER_TEMP/colmap-fixed.log"
           grep -F -- --path "$RUNNER_TEMP/colmap-model-help.log"
           printf 'Shared macOS installs compared with an identical executable.\n'
