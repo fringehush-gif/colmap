@@ -180,6 +180,7 @@ bool BruteForceONNXMatchingOptions::Check() const {
 std::unique_ptr<FeatureMatcher> CreateBruteForceONNXFeatureMatcher(
     const FeatureMatchingOptions& options,
     const BruteForceONNXMatchingOptions& brute_force_options,
+    // NOLINTNEXTLINE(performance-unnecessary-value-param) - moved with ONNX
     std::vector<FeatureExtractorType> supported_feature_types,
     bool normalize_descriptors) {
 #ifdef COLMAP_ONNX_ENABLED
