@@ -5,6 +5,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
@@ -19,6 +20,7 @@ env:
 
 jobs:
   build:
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     name: ${{ matrix.config.os }} ${{ matrix.config.arch }} ${{ matrix.config.cmakeBuildType }}
     runs-on: ${{ matrix.config.os }}
     permissions:
@@ -46,6 +48,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Seed from the same immutable upstream source used by new fork PRs.
+          ref: ${{ github.event_name == 'workflow_dispatch' && '950bddb2a43a62f0c20c2c6cf1f83fa1614950ab' || '' }}
 
       - name: Restore compiler cache
         uses: ./.github/actions/compiler-cache
@@ -100,10 +105,12 @@ jobs:
           ctest --output-on-failure
 
       - name: Export package
+        if: github.event_name != 'workflow_dispatch'
         run: |
           ./scripts/shell/build_mac_app.sh build/src/colmap/exe/colmap
 
       - name: Upload package
+        if: github.event_name != 'workflow_dispatch'
         uses: actions/upload-artifact@v7
         with:
           name: colmap-arm64-macos
@@ -122,3 +129,10 @@ jobs:
           key: ${{ steps.cache-compiler.outputs.key }}
           path: ${{ env.COMPILER_CACHE_DIR }}
           cache-hit: ${{ steps.cache-compiler.outputs.cache-hit }}
+
+      - name: Save warmed macOS compiler cache
+        if: github.event_name == 'workflow_dispatch' && steps.cache-compiler.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          key: ${{ steps.cache-compiler.outputs.key }}
+          path: ${{ env.COMPILER_CACHE_DIR }}
