@@ -452,12 +452,21 @@ void ApplyRigConfig(const std::vector<RigConfig>& configs,
     }
 
     if (reconstruction != nullptr) {
+      const size_t first_camera = database_cameras.size();
       UpdateRigAndCameraCalibsFromReconstruction(*reconstruction,
                                                  image_name_to_image,
                                                  reconstruction_overrides,
                                                  frame_name_to_images,
                                                  rig,
                                                  database_cameras);
+      for (size_t i = first_camera; i < database_cameras.size(); ++i) {
+        Camera& camera = database_cameras[i].camera;
+        const auto& configured =
+            config.cameras[camera_id_to_idx.at(camera.camera_id)];
+        if (configured.camera) {
+          CopyCameraIntrinsics(*configured.camera, camera);
+        }
+      }
     }
     rigs.push_back(std::move(rig));
   }
