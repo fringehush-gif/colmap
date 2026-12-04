@@ -100,7 +100,7 @@ class CameraTab : public QWidget {
 
 class ImageTab : public QWidget {
  public:
-  ImageTab(QWidget* parent, CameraTab* camera_tab, OptionManager* options);
+  ImageTab(QWidget* parent, OptionManager* options);
 
   void Reload(const std::shared_ptr<Database>& database);
   void Clear();
@@ -108,8 +108,6 @@ class ImageTab : public QWidget {
  private:
   void ShowImage();
   void ShowMatches();
-
-  CameraTab* camera_tab_;
 
   OptionManager* options_;
 
