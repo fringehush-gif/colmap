@@ -109,7 +109,7 @@ class ImageTab : public QWidget {
   void ShowImage();
   void ShowMatches();
 
-  [[maybe_unused]] CameraTab* camera_tab_;
+  CameraTab* camera_tab_;
 
   OptionManager* options_;
 
