@@ -558,6 +558,22 @@ if(ONNX_ENABLED)
             file(READ ${_onnx_stamp_file} _onnx_prev_stamp)
         endif()
         if(NOT _onnx_prev_stamp STREQUAL _onnx_stamp)
+            if(NOT IS_WINDOWS)
+                get_filename_component(_onnx_stage "${onnxruntime_BINARY_DIR}" REALPATH)
+                get_filename_component(_onnx_stage_libdir
+                    "${onnxruntime_BINARY_DIR}/${CMAKE_INSTALL_LIBDIR}" REALPATH)
+                file(RELATIVE_PATH _onnx_stage_relative "${_onnx_stage}" "${_onnx_stage_libdir}")
+                if(_onnx_stage STREQUAL _onnx_stage_libdir OR _onnx_stage_relative MATCHES "^\\.\\.(/|$)")
+                    message(FATAL_ERROR "Fetched ONNX Runtime library directory must be inside its staging directory")
+                endif()
+                # Treat metacharacters in user-selected directory names literally.
+                string(REGEX REPLACE "([][?*])" "[\\1]" _onnx_stage_glob "${_onnx_stage_libdir}")
+                file(GLOB _onnx_old_libraries LIST_DIRECTORIES FALSE
+                    "${_onnx_stage_glob}/libonnxruntime.so*" "${_onnx_stage_glob}/libonnxruntime.*.dylib"
+                    "${_onnx_stage_glob}/libonnxruntime.dylib" "${_onnx_stage_glob}/libonnxruntime_providers_shared.dylib"
+                    "${_onnx_stage_glob}/libonnxruntime_providers_shared.so*" "${_onnx_stage_glob}/libonnxruntime_providers_cuda.so*")
+                file(REMOVE ${_onnx_old_libraries})
+            endif()
             file(REMOVE_RECURSE
                 ${onnxruntime_BINARY_DIR}/include
                 ${onnxruntime_BINARY_DIR}/lib
@@ -576,7 +592,7 @@ if(ONNX_ENABLED)
         else()
             set(onnxruntime_LIB_DIR ${onnxruntime_BINARY_DIR}/${CMAKE_INSTALL_LIBDIR})
         endif()
-        if(NOT EXISTS "${onnxruntime_LIB_DIR}" OR
+        if(NOT _onnx_prev_stamp STREQUAL _onnx_stamp OR NOT EXISTS "${onnxruntime_LIB_DIR}" OR
            (IS_WINDOWS AND NOT EXISTS "${onnxruntime_LIB_DIR}/onnxruntime.lib"))
             file(MAKE_DIRECTORY ${onnxruntime_LIB_DIR})
             file(COPY ${onnxruntime_SOURCE_DIR}/lib/ DESTINATION ${onnxruntime_LIB_DIR})
