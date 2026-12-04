@@ -450,8 +450,10 @@ void CameraTab::SetModel() {
   Reload(database_);
 }
 
-ImageTab::ImageTab(QWidget* parent, OptionManager* options)
-    : QWidget(parent), options_(options) {
+ImageTab::ImageTab(QWidget* parent,
+                   CameraTab* camera_tab,
+                   OptionManager* options)
+    : QWidget(parent), camera_tab_(camera_tab), options_(options) {
   QGridLayout* grid = new QGridLayout(this);
 
   info_label_ = new QLabel(this);
@@ -717,7 +719,7 @@ DatabaseManagementWidget::DatabaseManagementWidget(QWidget* parent,
   tab_widget_ = new QTabWidget(this);
 
   camera_tab_ = new CameraTab(this);
-  image_tab_ = new ImageTab(this, options_);
+  image_tab_ = new ImageTab(this, camera_tab_, options_);
   pose_prior_tab_ = new PosePriorsTab(this);
 
   tab_widget_->addTab(image_tab_, tr("Images"));
