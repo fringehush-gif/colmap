@@ -194,9 +194,33 @@ TEST_P(ParameterizedVisualIndexTests, Rebuild) {
 
   visual_index->Add(index_options, 1, keypoints1, descriptors1);
   visual_index->Prepare();
+
+  auto invalid = index_options;
+  invalid.num_neighbors = 0;
+  EXPECT_THROW(visual_index->Add(invalid, 2, keypoints1, descriptors1),
+               std::invalid_argument);
+  EXPECT_FALSE(visual_index->IsImageIndexed(2));
+  EXPECT_THROW(visual_index->Add(index_options, -1, keypoints1, descriptors1),
+               std::invalid_argument);
+  EXPECT_FALSE(visual_index->IsImageIndexed(-1));
+
+  const auto insufficient =
+      CreateRandomDescriptors(1, desc_dim, FeatureExtractorType::ALIKED_N16ROT);
+  EXPECT_THROW(visual_index->Build(build_options, insufficient),
+               std::exception);
+  auto invalid_build = build_options;
+  invalid_build.num_checks = 0;
+  EXPECT_THROW(visual_index->Build(invalid_build, descriptors), std::exception);
+  EXPECT_EQ(visual_index->FeatureType(), FeatureExtractorType::SIFT);
   visual_index->Query(query_options, descriptors1, &image_scores);
   ASSERT_EQ(image_scores.size(), 1);
   EXPECT_EQ(image_scores[0].image_id, 1);
+  visual_index->Add(index_options, 2, keypoints1, descriptors1);
+  EXPECT_TRUE(visual_index->IsImageIndexed(2));
+  const auto empty =
+      CreateRandomDescriptors(0, desc_dim, FeatureExtractorType::SIFT);
+  visual_index->Add(index_options, -1, {}, empty);
+  EXPECT_TRUE(visual_index->IsImageIndexed(-1));
 }
 
 TEST_P(ParameterizedVisualIndexTests, SpatialVerification) {
@@ -410,58 +434,6 @@ TEST(VisualIndex, Download) {
 }
 
 #endif
-
-TEST(VisualIndex, RejectedTrainingPreservesFeatureType) {
-  auto index = VisualIndex::Create(128, 64);
-  VisualIndex::BuildOptions options;
-  options.num_iterations = 10;
-  options.num_rounds = 1;
-  options.num_visual_words = 5;
-  options.num_threads = 1;
-  index->Build(options,
-               CreateRandomDescriptors(200, 128, FeatureExtractorType::SIFT));
-
-  const auto insufficient = CreateRandomDescriptors(
-      options.num_visual_words - 1, 128, FeatureExtractorType::ALIKED_N16ROT);
-  EXPECT_THROW(index->Build(options, insufficient), std::exception);
-  EXPECT_EQ(index->FeatureType(), FeatureExtractorType::SIFT);
-}
-
-TEST(VisualIndex, RejectedAddPreservesPreparedIndex) {
-  const auto descriptors =
-      CreateRandomDescriptors(200, 128, FeatureExtractorType::SIFT);
-  const FeatureKeypoints keypoints(descriptors.data.rows());
-  auto index = VisualIndex::Create(128, 64);
-  VisualIndex::BuildOptions build;
-  build.num_iterations = 10;
-  build.num_rounds = 1;
-  build.num_visual_words = 5;
-  build.num_threads = 1;
-  index->Build(build, descriptors);
-
-  VisualIndex::IndexOptions add;
-  add.num_threads = 1;
-  index->Add(add, 7, keypoints, descriptors);
-  index->Prepare();
-
-  auto invalid = add;
-  invalid.num_neighbors = 0;
-  EXPECT_THROW(index->Add(invalid, 8, keypoints, descriptors),
-               std::invalid_argument);
-  EXPECT_FALSE(index->IsImageIndexed(8));
-  EXPECT_THROW(index->Add(add, -1, keypoints, descriptors),
-               std::invalid_argument);
-  EXPECT_FALSE(index->IsImageIndexed(-1));
-
-  VisualIndex::QueryOptions query;
-  query.num_threads = 1;
-  std::vector<ImageScore> scores;
-  ASSERT_NO_THROW(index->Query(query, descriptors, &scores));
-  ASSERT_EQ(scores.size(), 1);
-  EXPECT_EQ(scores[0].image_id, 7);
-  index->Add(add, 8, keypoints, descriptors);
-  EXPECT_TRUE(index->IsImageIndexed(8));
-}
 
 }  // namespace
 }  // namespace retrieval

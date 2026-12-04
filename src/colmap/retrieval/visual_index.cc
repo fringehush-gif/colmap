@@ -12,6 +12,7 @@
 
 #include <exception>
 #include <fstream>
+#include <utility>
 
 #include <Eigen/Core>
 #include <boost/heap/fibonacci_heap.hpp>
@@ -109,7 +110,6 @@ class FaissVisualIndex : public VisualIndex {
            int image_id,
            const FeatureKeypoints& keypoints,
            const FeatureDescriptorsFloat& descriptors) override {
-    THROW_CHECK_GE(image_id, 0);
     THROW_CHECK_EQ(descriptors.data.cols(), kDescDim);
     THROW_CHECK_EQ(keypoints.size(), descriptors.data.rows());
     THROW_CHECK_EQ(descriptors.type, feature_type_)
@@ -124,12 +124,16 @@ class FaissVisualIndex : public VisualIndex {
 
     WordIds word_ids;
     if (descriptors.data.rows() > 0) {
-      word_ids = FindWordIds(descriptors.data,
+      word_ids = FindWordIds(index_.get(),
+                             descriptors.data,
                              options.num_neighbors,
                              options.num_checks,
                              options.num_threads);
     }
 
+    // Only inverted-file postings require a nonnegative image ID.
+    THROW_CHECK(image_id >= 0 ||
+                (word_ids.array() == InvertedIndexType::kInvalidWordId).all());
     image_ids_.insert(image_id);
     prepared_ = false;
 
@@ -442,7 +446,13 @@ class FaissVisualIndex : public VisualIndex {
         Quantize(options, descriptors.data);
     THROW_CHECK_EQ(visual_words.cols(), kDescDim);
 
-    index_ = BuildFaissIndex(options, visual_words);
+    auto index = BuildFaissIndex(options, visual_words);
+    const WordIds word_ids = FindWordIds(index.get(),
+                                         descriptors.data,
+                                         /*num_neighbors=*/1,
+                                         options.num_checks,
+                                         options.num_threads);
+    index_ = std::move(index);
     feature_type_ = descriptors.type;
 
     // Initialize a new inverted index.
@@ -457,11 +467,6 @@ class FaissVisualIndex : public VisualIndex {
     VLOG(2) << "Generated hamming embedding";
 
     // Learn the Hamming embedding.
-    const int kNumNeighbors = 1;
-    const WordIds word_ids = FindWordIds(descriptors.data,
-                                         kNumNeighbors,
-                                         options.num_checks,
-                                         options.num_threads);
     inverted_index_.ComputeHammingEmbedding(descriptors.data, word_ids);
     VLOG(2) << "Computed hamming embeddings";
   }
@@ -579,7 +584,8 @@ class FaissVisualIndex : public VisualIndex {
       return;
     }
 
-    *word_ids = FindWordIds(descriptors,
+    *word_ids = FindWordIds(index_.get(),
+                            descriptors,
                             options.num_neighbors,
                             options.num_checks,
                             options.num_threads);
@@ -618,14 +624,15 @@ class FaissVisualIndex : public VisualIndex {
   }
 
   // Find the nearest neighbor visual words for the given descriptors.
-  WordIds FindWordIds(const FeatureDescriptorsFloatData& descriptors,
-                      int num_neighbors,
-                      int num_checks,
-                      int num_threads) const {
+  static WordIds FindWordIds(const faiss::IndexIVF* index,
+                             const FeatureDescriptorsFloatData& descriptors,
+                             int num_neighbors,
+                             int num_checks,
+                             int num_threads) {
     THROW_CHECK_EQ(descriptors.cols(), kDescDim);
     THROW_CHECK_GT(descriptors.rows(), 0);
     THROW_CHECK_GT(num_neighbors, 0);
-    THROW_CHECK_NOTNULL(index_);
+    THROW_CHECK_NOTNULL(index);
 
     WordIds word_ids(descriptors.rows(), num_neighbors);
     Eigen::RowMajorMatrixXf distances(descriptors.rows(), num_neighbors);
@@ -634,12 +641,12 @@ class FaissVisualIndex : public VisualIndex {
     search_params.nprobe = num_checks;
 
     RunFaissWithNumThreads(num_threads, [&] {
-      index_->search(descriptors.rows(),
-                     descriptors.data(),
-                     num_neighbors,
-                     distances.data(),
-                     word_ids.data(),
-                     &search_params);
+      index->search(descriptors.rows(),
+                    descriptors.data(),
+                    num_neighbors,
+                    distances.data(),
+                    word_ids.data(),
+                    &search_params);
     });
 
     return word_ids;
