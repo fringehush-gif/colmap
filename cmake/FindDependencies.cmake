@@ -572,7 +572,9 @@ if(ONNX_ENABLED)
                     "${_onnx_stage_glob}/libonnxruntime.so*" "${_onnx_stage_glob}/libonnxruntime.*.dylib"
                     "${_onnx_stage_glob}/libonnxruntime.dylib" "${_onnx_stage_glob}/libonnxruntime_providers_shared.dylib"
                     "${_onnx_stage_glob}/libonnxruntime_providers_shared.so*" "${_onnx_stage_glob}/libonnxruntime_providers_cuda.so*")
-                file(REMOVE ${_onnx_old_libraries})
+                if(_onnx_old_libraries)
+                    file(REMOVE ${_onnx_old_libraries})
+                endif()
             endif()
             file(REMOVE_RECURSE
                 ${onnxruntime_BINARY_DIR}/include
