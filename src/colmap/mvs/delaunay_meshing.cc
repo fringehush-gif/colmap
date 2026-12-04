@@ -12,7 +12,6 @@
 #include "colmap/util/logging.h"
 
 #include <cmath>
-#include <fstream>
 #include <vector>
 
 #include <omp.h>
@@ -528,58 +527,6 @@ double ComputeCosFacetCellAngle(const Delaunay& triangulation,
 
   return (facet_normal * co_tangent) /
          std::sqrt(facet_normal_length_squared * co_tangent_length_squared);
-}
-
-void WriteDelaunayTriangulationPly(const std::filesystem::path& path,
-                                   const Delaunay& triangulation) {
-  std::fstream file(path, std::ios::out);
-  THROW_CHECK_FILE_OPEN(file, path);
-  SetFullPrecTextStream(file);
-
-  file << "ply\n";
-  file << "format ascii 1.0\n";
-  file << "element vertex " << triangulation.number_of_vertices() << '\n';
-  file << "property float x\n";
-  file << "property float y\n";
-  file << "property float z\n";
-  file << "element edge " << triangulation.number_of_finite_edges() << '\n';
-  file << "property int vertex1\n";
-  file << "property int vertex2\n";
-  file << "element face " << triangulation.number_of_finite_facets() << '\n';
-  file << "property list uchar int vertex_index\n";
-  file << "end_header\n";
-
-  NodeHashMap<const Delaunay::Vertex_handle, size_t> vertex_indices;
-  vertex_indices.reserve(triangulation.number_of_vertices());
-  for (auto it = triangulation.finite_vertices_begin();
-       it != triangulation.finite_vertices_end();
-       ++it) {
-    vertex_indices.emplace(it, vertex_indices.size());
-    file << it->point().x() << " " << it->point().y() << " " << it->point().z()
-         << '\n';
-  }
-
-  for (auto it = triangulation.finite_edges_begin();
-       it != triangulation.finite_edges_end();
-       ++it) {
-    file << vertex_indices.at(it->first->vertex(it->second)) << " "
-         << vertex_indices.at(it->first->vertex(it->third)) << '\n';
-  }
-
-  for (auto it = triangulation.finite_facets_begin();
-       it != triangulation.finite_facets_end();
-       ++it) {
-    file << "3 "
-         << vertex_indices.at(it->first->vertex(
-                triangulation.vertex_triple_index(it->second, 0)))
-         << " "
-         << vertex_indices.at(it->first->vertex(
-                triangulation.vertex_triple_index(it->second, 1)))
-         << " "
-         << vertex_indices.at(it->first->vertex(
-                triangulation.vertex_triple_index(it->second, 2)))
-         << '\n';
-  }
 }
 
 struct DelaunayCellData {
