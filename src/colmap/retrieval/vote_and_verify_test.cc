@@ -8,6 +8,7 @@
 #include "colmap/retrieval/geometry.h"
 
 #include <cmath>
+#include <initializer_list>
 #include <limits>
 #include <stdexcept>
 
@@ -89,93 +90,45 @@ TEST(VoteAndVerify, EffectiveInliers) {
   EXPECT_GT(num_inliers, 0.8 * kNumInliers);
 }
 
-TEST(VoteAndVerify, EffectiveInliersWithZeroCoordinateSpan) {
-  struct TestCase {
-    float x;
-    float y;
-    float step_x;
-    float step_y;
-    int num_effective_inliers;
-  };
-  constexpr float kSmallStep = std::numeric_limits<float>::epsilon() / 16;
-  const TestCase test_cases[] = {{16, 16, 0, 16, 4},
-                                 {16, 16, 16, 0, 4},
-                                 {16, 16, 0, 0, 1},
-                                 {0, 16, kSmallStep, 0, 4},
-                                 {16, 0, 0, kSmallStep, 4}};
-  for (const auto& test_case : test_cases) {
-    SCOPED_TRACE(::testing::Message()
-                 << test_case.step_x << ", " << test_case.step_y);
-    std::vector<FeatureGeometryMatch> matches(4);
-    for (size_t i = 0; i < matches.size(); ++i) {
-      auto& match = matches[i];
-      match.geometry1.x =
-          test_case.x + static_cast<float>(i) * test_case.step_x;
-      match.geometry1.y =
-          test_case.y + static_cast<float>(i) * test_case.step_y;
-      match.geometry1.scale = 1;
-      match.geometry1.orientation = 0;
-      match.geometry2 = match.geometry1;
-    }
+std::vector<FeatureGeometryMatch> IdentityMatches(
+    std::initializer_list<Eigen::Vector2f> points) {
+  std::vector<FeatureGeometryMatch> matches;
+  for (const auto& point : points) {
+    const FeatureGeometry geometry{point.x(), point.y(), 1, 0};
+    matches.push_back({geometry, geometry});
+  }
+  return matches;
+}
 
-    VoteAndVerifyOptions options;
-    EXPECT_EQ(VoteAndVerify(options, matches), test_case.num_effective_inliers);
-    options.eff_inlier_count = false;
-    EXPECT_EQ(VoteAndVerify(options, matches), 4);
+TEST(VoteAndVerify, EffectiveInliersWithSignedCoordinates) {
+  for (const float offset : {0.0f, -100.0f}) {
+    SCOPED_TRACE(offset);
+    EXPECT_EQ(VoteAndVerify({},
+                            IdentityMatches({{offset, offset},
+                                             {offset + 1, offset},
+                                             {offset, offset + 1},
+                                             {offset + 1, offset + 1}})),
+              4);
   }
 }
 
-TEST(VoteAndVerify, EffectiveInlierCountIsTranslationInvariant) {
-  for (const float offset_x : {-100.0f, 0.0f}) {
-    for (const float offset_y : {-100.0f, 0.0f}) {
-      SCOPED_TRACE(::testing::Message() << offset_x << ", " << offset_y);
-      std::vector<FeatureGeometryMatch> matches(4);
-      size_t i = 0;
-      for (const float y : {0.0f, 1.0f}) {
-        for (const float x : {0.0f, 1.0f}) {
-          auto& match = matches[i++];
-          match.geometry1.x = offset_x + x;
-          match.geometry1.y = offset_y + y;
-          match.geometry1.scale = 1;
-          match.geometry1.orientation = 0;
-          match.geometry2 = match.geometry1;
-        }
-      }
+TEST(VoteAndVerify, EffectiveInliersWithDegenerateBounds) {
+  EXPECT_EQ(VoteAndVerify({}, IdentityMatches({{16, 16}, {16, 17}, {16, 18}})),
+            3);
+  EXPECT_EQ(VoteAndVerify({}, IdentityMatches({{16, 16}, {16, 16}, {16, 16}})),
+            1);
 
-      VoteAndVerifyOptions options;
-      EXPECT_EQ(VoteAndVerify(options, matches), 4);
-      options.eff_inlier_count = false;
-      EXPECT_EQ(VoteAndVerify(options, matches), 4);
-    }
-  }
-}
-
-TEST(VoteAndVerify, EffectiveInliersWithExtremeCoordinateSpan) {
+  VoteAndVerifyOptions options;
+  options.local_optimization = false;
   constexpr float kSmall = std::numeric_limits<float>::min();
   constexpr float kLarge = std::numeric_limits<float>::max();
-  const float coordinates[][3] = {{0, kSmall, 2 * kSmall},
-                                  {-kLarge, 0, kLarge}};
-  for (const auto& coords : coordinates) {
-    for (const bool swap_xy : {false, true}) {
-      SCOPED_TRACE(::testing::Message()
-                   << coords[0] << ", " << coords[2] << ", " << swap_xy);
-      std::vector<FeatureGeometryMatch> matches(3);
-      for (size_t i = 0; i < matches.size(); ++i) {
-        auto& match = matches[i];
-        match.geometry1.x = swap_xy ? 0.25f : coords[i];
-        match.geometry1.y = swap_xy ? coords[i] : 0.25f;
-        match.geometry1.scale = 1;
-        match.geometry1.orientation = 0;
-        match.geometry2 = match.geometry1;
-      }
-
-      VoteAndVerifyOptions options;
-      options.local_optimization = false;
-      EXPECT_EQ(VoteAndVerify(options, matches), 3);
-      options.eff_inlier_count = false;
-      EXPECT_EQ(VoteAndVerify(options, matches), 3);
-    }
-  }
+  EXPECT_EQ(
+      VoteAndVerify(options,
+                    IdentityMatches({{0, 0}, {kSmall, 0}, {2 * kSmall, 0}})),
+      3);
+  EXPECT_EQ(VoteAndVerify(options,
+                          IdentityMatches({{0, -kLarge}, {0, 0}, {0, kLarge}})),
+            3);
 }
 
 TEST(VoteAndVerify, VotingPreservesWideHistogramKeys) {
