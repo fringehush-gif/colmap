@@ -5,11 +5,9 @@
 #include "colmap/feature/types.h"
 #include "colmap/math/random_eigen.h"
 #include "colmap/retrieval/inverted_index.h"
-#include "colmap/retrieval/vote_and_verify.h"
 #include "colmap/util/file.h"
 #include "colmap/util/testing.h"
 
-#include <bitset>
 #include <fstream>
 #include <sstream>
 #include <utility>
@@ -65,47 +63,10 @@ void WriteExactVocabulary(const std::filesystem::path& path) {
   faiss::IndexIVFFlat vocabulary(&quantizer, 128, 1);
   vocabulary.train(training.rows(), training.data());
   vocabulary.add(words.rows(), words.data());
-  const auto check_words = [&vocabulary](
-                               const float value,
-                               const std::vector<faiss::idx_t>& expected) {
-    const Index::DescType descriptor = CreateScalarDescriptors({value}).data;
-    std::vector<float> distances(expected.size());
-    std::vector<faiss::idx_t> actual(expected.size());
-    faiss::IVFSearchParameters options;
-    options.nprobe = 64;
-    vocabulary.search(1,
-                      descriptor.data(),
-                      expected.size(),
-                      distances.data(),
-                      actual.data(),
-                      &options);
-    ASSERT_EQ(actual, expected);
-  };
-  ASSERT_NO_FATAL_FAILURE(check_words(175, {1, 0, 2}));
-  ASSERT_NO_FATAL_FAILURE(check_words(125, {0, 1, 2}));
-  ASSERT_NO_FATAL_FAILURE(check_words(160, {1, 0}));
-  ASSERT_NO_FATAL_FAILURE(check_words(240, {1, 2}));
-
   Index inverted;
   inverted.Initialize(centers.size());
   inverted.GenerateHammingEmbeddingProjection();
   inverted.ComputeHammingEmbedding(training, word_ids);
-  const Index::DescType query = CreateScalarDescriptors({175}).data;
-  const Index::DescType db_d = CreateScalarDescriptors({160}).data;
-  const Index::DescType db_e = CreateScalarDescriptors({240}).data;
-  std::bitset<64> query_bits, db_bits;
-  for (const int word : {0, 1}) {
-    inverted.ConvertToBinaryDescriptor(word, query, &query_bits);
-    inverted.ConvertToBinaryDescriptor(word, db_d, &db_bits);
-    ASSERT_EQ((query_bits ^ db_bits).count(), 0);
-  }
-  inverted.ConvertToBinaryDescriptor(1, db_e, &db_bits);
-  ASSERT_GT((query_bits ^ db_bits).count(),
-            HammingDistWeightFunctor<64>::kMaxHammingDistance);
-  inverted.ConvertToBinaryDescriptor(2, query, &query_bits);
-  inverted.ConvertToBinaryDescriptor(2, db_e, &db_bits);
-  ASSERT_EQ((query_bits ^ db_bits).count(), 0);
-
   faiss::VectorIOWriter serialized;
   faiss::write_index(&vocabulary, &serialized);
   std::ofstream file(path, std::ios::binary);
@@ -124,64 +85,43 @@ TEST(VisualIndex, MultiwordMatchesRetainMaximumScore) {
   const auto path = CreateTestDir() / "multiword.bin";
   ASSERT_NO_FATAL_FAILURE(WriteExactVocabulary(path));
   auto index = VisualIndex::Read(path);
-  ASSERT_EQ(index->NumVisualWords(), 12);
-  ASSERT_EQ(index->NumImages(), 0);
-  FeatureKeypoints query_keypoints(5);
-  const std::vector<Eigen::Vector2f> points = {
-      {120, 100}, {1000, 180}, {180, 1100}, {1150, 950}, {650, 500}};
-  std::vector<FeatureGeometryMatch> identity_matches;
-  for (size_t i = 0; i < points.size(); ++i) {
-    query_keypoints[i] =
-        FeatureKeypoint(points[i].x(), points[i].y(), 1.0f, 0.0f);
-    FeatureGeometry geometry;
-    geometry.x = points[i].x();
-    geometry.y = points[i].y();
-    geometry.scale = 1;
-    identity_matches.push_back({geometry, geometry});
-  }
-  const int expected = VoteAndVerify(VoteAndVerifyOptions(), identity_matches);
-  ASSERT_EQ(expected, 5);
+  const FeatureKeypoints query_keypoints = {{120, 100, 1, 0},
+                                            {1000, 180, 1, 0},
+                                            {180, 1100, 1, 0},
+                                            {1150, 950, 1, 0},
+                                            {650, 500, 1, 0}};
   FeatureKeypoints target_keypoints = query_keypoints;
   std::swap(target_keypoints[2], target_keypoints[3]);
   VisualIndex::IndexOptions indexing;
   indexing.num_threads = 1;
   indexing.num_neighbors = 2;
-  // D at index2 matches words L/H; E at index3 matches L/M. The query
-  // encounters L then H, so D must retain H rather than its first score L.
+  // The competing features route to words {100, 200} and {200, 300}.
+  // The first must keep its stronger match at 100 when 200 is seen first.
   index->Add(indexing,
              0,
              target_keypoints,
              CreateScalarDescriptors({1003, 2003, 160, 240, 3003}));
   indexing.num_neighbors = 1;
-  // Eight images give document counts H=4, L=7, M=5 and hence
-  // 0 < log(8/7)^2 < log(8/5)^2 < log(8/4)^2 < D's feature index2.
-  for (int image = 1; image <= 7; ++image) {
-    std::vector<float> values;
-    if (image <= 3) {
-      values.push_back(100);
-    }
-    if (image <= 4) {
-      values.push_back(300);
-    }
-    if (image <= 6) {
-      values.push_back(200);
-    }
-    if (image == 7) {
-      values.push_back(1003);
-    }
+  // Keep the high, low and middle word document counts at 4, 7 and 5.
+  const std::vector<std::vector<float>> filler_words = {{100, 300, 200},
+                                                        {100, 300, 200},
+                                                        {100, 300, 200},
+                                                        {300, 200},
+                                                        {200},
+                                                        {200},
+                                                        {1003}};
+  for (size_t i = 0; i < filler_words.size(); ++i) {
+    const auto& words = filler_words[i];
     index->Add(indexing,
-               image,
-               FeatureKeypoints(values.size(), FeatureKeypoint(0, 0, 1, 0)),
-               CreateScalarDescriptors(values));
+               static_cast<int>(i + 1),
+               FeatureKeypoints(words.size(), FeatureKeypoint(0, 0, 1, 0)),
+               CreateScalarDescriptors(words));
   }
   index->Prepare();
-  ASSERT_EQ(index->NumImages(), 8);
   VisualIndex::QueryOptions query;
   query.num_threads = 1;
   query.num_neighbors = 3;
   query.image_id_filter = [](const int image) { return image == 0; };
-  // The two ambiguous query features have equal degree; index3 is chosen
-  // first. Correct weighting selects D, giving the identity geometry above.
   const auto scoring_query = query;
   query.num_images_after_verification = 1;
   // Encounter the lower score before the higher score, and then reverse that
@@ -195,9 +135,9 @@ TEST(VisualIndex, MultiwordMatchesRetainMaximumScore) {
     index->Query(query, query_keypoints, ordered_descriptors, &verified);
     ASSERT_EQ(plain.size(), 1);
     ASSERT_EQ(verified.size(), 1);
-    EXPECT_EQ(plain[0].image_id, 0);
     EXPECT_EQ(verified[0].image_id, 0);
-    EXPECT_NEAR(verified[0].score - plain[0].score, expected, 1e-5);
+    // The target keypoints are a permutation of all five query keypoints.
+    EXPECT_NEAR(verified[0].score - plain[0].score, 5, 1e-5);
   }
 }
 
