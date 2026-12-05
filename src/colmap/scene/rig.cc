@@ -12,6 +12,14 @@
 namespace colmap {
 namespace {
 
+using ImagesByName = NodeHashMap<std::string, const Image*>;
+
+const Image* FindImageByName(const ImagesByName& images,
+                             const std::string& name) {
+  const auto it = images.find(name);
+  return it == images.end() ? nullptr : it->second;
+}
+
 void CopyCameraIntrinsics(const Camera& src, Camera& dst) {
   dst.model_id = src.model_id;
   dst.params = src.params;
@@ -34,7 +42,12 @@ void StageReconstructionCameraOverride(
   }
 }
 
-// Update the database with extracted rig and calibrations from the given
+struct CameraUpdate {
+  Camera camera;
+  bool intrinsics_only = false;
+};
+
+// Extract rig and camera calibrations from the given
 // reconstruction derived as follows:
 //   * Compute the sensor_from_rig poses as the average of the relative
 //     poses between registered sensors in the reconstruction.
@@ -42,19 +55,21 @@ void StageReconstructionCameraOverride(
 //     of the camera.
 void UpdateRigAndCameraCalibsFromReconstruction(
     const Reconstruction& reconstruction,
+    const ImagesByName& image_name_to_image,
     const std::map<std::string, std::vector<const Image*>>&
         frame_name_to_images,
     const FlatHashMap<camera_t, const Camera*>& database_overrides,
     Rig& rig,
-    Database& database) {
-  const auto update_camera = [&](const Image& image, const Image& calibration) {
-    Camera camera = *calibration.CameraPtr();
+    std::vector<CameraUpdate>& database_cameras) {
+  const auto stage_camera_update = [&](const Image& image,
+                                       const Image& calibration) {
+    Camera camera = reconstruction.Camera(calibration.CameraId());
     camera.camera_id = image.CameraId();
     const auto override = database_overrides.find(camera.camera_id);
     if (override != database_overrides.end()) {
       CopyCameraIntrinsics(*override->second, camera);
     }
-    database.UpdateCamera(camera);
+    database_cameras.push_back({std::move(camera)});
   };
   NodeHashMap<camera_t,
               std::pair<std::vector<Eigen::Quaterniond>, Eigen::Vector3d>>
@@ -73,20 +88,20 @@ void UpdateRigAndCameraCalibsFromReconstruction(
     }
 
     const Image* rig_calib_ref_image =
-        reconstruction.FindImageWithName(ref_image->Name());
+        FindImageByName(image_name_to_image, ref_image->Name());
     if (rig_calib_ref_image == nullptr || !rig_calib_ref_image->HasPose()) {
       continue;
     }
 
     const Rigid3d ref_cam_from_world = rig_calib_ref_image->CamFromWorld();
     if (updated_cameras.insert(ref_image->CameraId()).second) {
-      update_camera(*ref_image, *rig_calib_ref_image);
+      stage_camera_update(*ref_image, *rig_calib_ref_image);
     }
 
     for (const Image* image : images) {
       if (image->CameraId() != ref_image->CameraId()) {
         const Image* rig_calib_image =
-            reconstruction.FindImageWithName(image->Name());
+            FindImageByName(image_name_to_image, image->Name());
         if (rig_calib_image == nullptr || !rig_calib_image->HasPose()) {
           continue;
         }
@@ -95,7 +110,7 @@ void UpdateRigAndCameraCalibsFromReconstruction(
         auto& [rig_from_cam_rotations, rig_from_cam_translation] =
             rig_from_cams[image->CameraId()];
         if (updated_cameras.insert(image->CameraId()).second) {
-          update_camera(*image, *rig_calib_image);
+          stage_camera_update(*image, *rig_calib_image);
         }
         if (rig_from_cam_rotations.empty()) {
           rig_from_cam_translation = rig_from_cam.translation();
@@ -132,55 +147,55 @@ void UpdateRigAndCameraCalibsFromReconstruction(
         rig_from_cam_translation / rig_from_cam_rotations.size());
     sensor_from_rig = Inverse(rig_from_cam);
   }
-
-  database.UpdateRig(rig);
 }
 
-void UpdateRigsAndFramesFromDatabase(
-    const Database& database,
-    const NodeHashMap<std::string, const Image*>& image_name_to_image,
-    Reconstruction* reconstruction) {
-  const std::vector<Frame> database_frames = database.ReadAllFrames();
-
-  NodeHashMap<rig_t, Rig> database_rigs;
-  database_rigs.reserve(database.NumRigs());
-  for (auto& rig : database.ReadAllRigs()) {
-    database_rigs.emplace(rig.RigId(), std::move(rig));
+std::pair<std::vector<Rig>, NodeHashMap<frame_t, Frame>>
+ComputeReconstructionRigsAndFrames(const std::vector<Rig>& database_rigs,
+                                   const std::vector<Frame>& database_frames,
+                                   const std::vector<Image>& database_images,
+                                   const Reconstruction& reconstruction,
+                                   const ImagesByName& image_name_to_image) {
+  FlatHashMap<rig_t, const Rig*> database_rig_ids;
+  database_rig_ids.reserve(database_rigs.size());
+  for (const Rig& rig : database_rigs) {
+    database_rig_ids.emplace(rig.RigId(), &rig);
+  }
+  FlatHashMap<image_t, const Image*> database_image_ids;
+  for (const Image& image : database_images) {
+    database_image_ids.emplace(image.ImageId(), &image);
   }
 
   NodeHashMap<rig_t, Rig> reconstruction_rigs;
   reconstruction_rigs.reserve(database_rigs.size());
 
-  auto visit_frame_data =
-      [&database, &image_name_to_image, &database_frames](
-          const std::function<void(const Frame&, const Image&, const Image&)>&
-              visitor) {
-        for (const Frame& database_frame : database_frames) {
-          for (const data_t& data_id : database_frame.ImageIds()) {
-            const Image database_image = database.ReadImage(data_id.id);
-            const auto reconstruction_image =
-                image_name_to_image.find(database_image.Name());
-            if (reconstruction_image == image_name_to_image.end()) {
-              continue;
-            }
-            visitor(
-                database_frame, database_image, *reconstruction_image->second);
-          }
+  auto visit_frame_data = [&database_image_ids,
+                           &image_name_to_image,
+                           &database_frames](const auto& visitor) {
+    for (const Frame& database_frame : database_frames) {
+      for (const data_t& data_id : database_frame.ImageIds()) {
+        const Image& database_image = *database_image_ids.at(data_id.id);
+        const auto reconstruction_image =
+            image_name_to_image.find(database_image.Name());
+        if (reconstruction_image == image_name_to_image.end()) {
+          continue;
         }
-      };
+        visitor(database_frame, database_image, *reconstruction_image->second);
+      }
+    }
+  };
 
   // Update reference sensors in reconstruction rigs.
   // (must be done before updating the non-reference sensors).
   visit_frame_data([&](const Frame& database_frame,
                        const Image& database_image,
                        const Image& reconstruction_image) {
-    const Rig& database_rig = database_rigs.at(database_frame.RigId());
+    const Rig& database_rig = *database_rig_ids.at(database_frame.RigId());
     Rig& reconstruction_rig = reconstruction_rigs[database_frame.RigId()];
     reconstruction_rig.SetRigId(database_frame.RigId());
 
     const sensor_t& database_sensor_id = database_image.DataId().sensor_id;
     const sensor_t& reconstruction_sensor_id =
-        reconstruction_image.CameraPtr()->SensorId();
+        reconstruction.Camera(reconstruction_image.CameraId()).SensorId();
 
     if (!reconstruction_rig.IsRefSensor(reconstruction_sensor_id) &&
         database_rig.IsRefSensor(database_sensor_id)) {
@@ -192,30 +207,38 @@ void UpdateRigsAndFramesFromDatabase(
   visit_frame_data([&](const Frame& database_frame,
                        const Image& database_image,
                        const Image& reconstruction_image) {
-    const Rig& database_rig = database_rigs.at(database_frame.RigId());
-    Rig& reconstruction_rig = reconstruction_rigs[database_frame.RigId()];
-    reconstruction_rig.SetRigId(database_frame.RigId());
-
+    const Rig& database_rig = *database_rig_ids.at(database_frame.RigId());
+    Rig& reconstruction_rig = reconstruction_rigs.at(database_frame.RigId());
     const sensor_t& database_sensor_id = database_image.DataId().sensor_id;
     const sensor_t& reconstruction_sensor_id =
-        reconstruction_image.CameraPtr()->SensorId();
+        reconstruction.Camera(reconstruction_image.CameraId()).SensorId();
 
-    if (reconstruction_rig.NonRefSensors().count(reconstruction_sensor_id) ==
-            0 &&
-        database_rig.NonRefSensors().count(database_sensor_id) != 0) {
-      reconstruction_rig.AddSensor(
-          reconstruction_sensor_id,
-          database_rig.SensorFromRig(database_sensor_id));
+    if (database_rig.NonRefSensors().count(database_sensor_id) == 0) {
+      return;
+    }
+    const auto& transform = database_rig.MaybeSensorFromRig(database_sensor_id);
+    auto& sensors = reconstruction_rig.NonRefSensors();
+    const auto it = sensors.find(reconstruction_sensor_id);
+    if (it == sensors.end()) {
+      reconstruction_rig.AddSensor(reconstruction_sensor_id, transform);
+    } else if (!it->second && transform) {
+      // A shared reconstruction camera can match several database sensors.
+      // Keep the first available calibration in frame traversal order.
+      it->second = transform;
     }
   });
 
   // Update reconstruction frames.
   NodeHashMap<frame_t, Frame> reconstruction_frames;
   reconstruction_frames.reserve(database_frames.size());
+  FlatHashSet<image_t> reconstruction_image_ids;
   visit_frame_data([&](const Frame& database_frame,
                        const Image& database_image,
                        const Image& reconstruction_image) {
-    const Rig& database_rig = database_rigs.at(database_frame.RigId());
+    THROW_CHECK(
+        reconstruction_image_ids.insert(reconstruction_image.ImageId()).second)
+        << "Reconstruction image belongs to multiple frames";
+    const Rig& database_rig = *database_rig_ids.at(database_frame.RigId());
     const sensor_t& database_sensor_id = database_image.DataId().sensor_id;
     Frame& reconstruction_frame =
         reconstruction_frames[database_frame.FrameId()];
@@ -238,20 +261,20 @@ void UpdateRigsAndFramesFromDatabase(
       }
     }
   });
+  THROW_CHECK_EQ(reconstruction_image_ids.size(), reconstruction.NumImages())
+      << "Every reconstruction image must have a matching database image";
 
   std::vector<Rig> rigs;
   rigs.reserve(reconstruction_rigs.size());
   for (auto& [_, rig] : reconstruction_rigs) {
+    for (const auto& [sensor_id, transform] : rig.NonRefSensors()) {
+      THROW_CHECK(transform.has_value())
+          << "No calibration for reconstruction sensor " << sensor_id.id;
+    }
     rigs.push_back(std::move(rig));
   }
 
-  std::vector<Frame> frames;
-  frames.reserve(reconstruction_frames.size());
-  for (auto& [_, frame] : reconstruction_frames) {
-    frames.push_back(std::move(frame));
-  }
-
-  reconstruction->SetRigsAndFrames(std::move(rigs), std::move(frames));
+  return {std::move(rigs), std::move(reconstruction_frames)};
 }
 
 }  // namespace
@@ -336,23 +359,26 @@ std::vector<RigConfig> ReadRigConfig(
 void ApplyRigConfig(const std::vector<RigConfig>& configs,
                     Database& database,
                     Reconstruction* reconstruction) {
-  database.ClearFrames();
-  database.ClearRigs();
-
   const std::vector<Image> images = database.ReadAllImages();
-  NodeHashMap<std::string, const Image*> image_name_to_image;
+  ImagesByName image_name_to_image;
   if (reconstruction != nullptr) {
     image_name_to_image.reserve(reconstruction->NumImages());
     for (const auto& [_, image] : reconstruction->Images()) {
       image_name_to_image.emplace(image.Name(), &image);
     }
   }
+
   std::set<image_t> configured_image_ids;
+  // Use vector indices until the database assigns persistent rig/frame IDs.
+  std::vector<Rig> rigs;
+  std::vector<Frame> frames;
+  std::vector<CameraUpdate> database_cameras;
   FlatHashMap<camera_t, const Camera*> database_overrides;
   FlatHashMap<camera_t, const Camera*> reconstruction_overrides;
 
   for (const RigConfig& config : configs) {
     Rig rig;
+    rig.SetRigId(rigs.size());
 
     const size_t num_cameras = config.cameras.size();
 
@@ -377,17 +403,20 @@ void ApplyRigConfig(const std::vector<RigConfig>& configs,
             camera_id = image.CameraId();
             if (config_camera.camera.has_value()) {
               database_overrides[image.CameraId()] = &*config_camera.camera;
-              Camera database_camera = database.ReadCamera(image.CameraId());
-              CopyCameraIntrinsics(*config_camera.camera, database_camera);
-              database.UpdateCamera(database_camera);
+              Camera database_camera = *config_camera.camera;
+              database_camera.camera_id = image.CameraId();
+              database_cameras.push_back(
+                  {std::move(database_camera), /*intrinsics_only=*/true});
             }
           }
-          if (config_camera.camera.has_value()) {
-            const auto it = image_name_to_image.find(image.Name());
-            if (it != image_name_to_image.end()) {
-              StageReconstructionCameraOverride(it->second->CameraId(),
-                                                *config_camera.camera,
-                                                reconstruction_overrides);
+          if (reconstruction != nullptr && config_camera.camera.has_value()) {
+            const Image* reconstruction_image =
+                FindImageByName(image_name_to_image, image.Name());
+            if (reconstruction_image != nullptr) {
+              StageReconstructionCameraOverride(
+                  reconstruction_image->CameraId(),
+                  *config_camera.camera,
+                  reconstruction_overrides);
             }
           }
         }
@@ -420,8 +449,7 @@ void ApplyRigConfig(const std::vector<RigConfig>& configs,
       }
     }
 
-    rig.SetRigId(database.WriteRig(rig));
-    LOG(INFO) << "Configured: " << rig;
+    THROW_CHECK_GT(rig.NumSensors(), 0) << "Rig must have at least one sensor";
 
     for (auto& [frame_name, images] : frame_name_to_images) {
       Frame frame;
@@ -433,23 +461,27 @@ void ApplyRigConfig(const std::vector<RigConfig>& configs,
             << ", camera_id=" << image->CameraId() << ", name=" << image->Name()
             << ")";
         frame.AddDataId(data_id);
-        configured_image_ids.insert(image->ImageId());
+        THROW_CHECK(configured_image_ids.insert(image->ImageId()).second)
+            << "Image belongs to multiple rig configurations: "
+            << image->Name();
       }
-      frame.SetFrameId(database.WriteFrame(frame));
-      LOG(INFO) << "Configured: " << frame;
+      frame.SetFrameId(frames.size());
+      frames.push_back(std::move(frame));
     }
 
     if (reconstruction != nullptr) {
       UpdateRigAndCameraCalibsFromReconstruction(*reconstruction,
+                                                 image_name_to_image,
                                                  frame_name_to_images,
                                                  database_overrides,
                                                  rig,
-                                                 database);
+                                                 database_cameras);
     }
+    rigs.push_back(std::move(rig));
   }
 
   // Create trivial rigs/frames for images without configuration.
-  // This is necessary because we clear rigs/frames above.
+  // This is necessary because we replace all rigs/frames below.
   NodeHashMap<camera_t, rig_t> camera_to_rig_id;
   for (const Image& image : images) {
     if (configured_image_ids.count(image.ImageId()) > 0) {
@@ -459,26 +491,82 @@ void ApplyRigConfig(const std::vector<RigConfig>& configs,
     auto rig_id_it = camera_to_rig_id.find(image.CameraId());
     if (rig_id_it == camera_to_rig_id.end()) {
       Rig rig;
+      rig.SetRigId(rigs.size());
       rig.AddRefSensor(sensor_id);
-      rig_id_it =
-          camera_to_rig_id.emplace(image.CameraId(), database.WriteRig(rig))
-              .first;
+      rig_id_it = camera_to_rig_id.emplace(image.CameraId(), rig.RigId()).first;
+      rigs.push_back(std::move(rig));
     }
     Frame frame;
     frame.SetRigId(rig_id_it->second);
     frame.AddDataId(data_t(sensor_id, image.ImageId()));
-    frame.SetFrameId(database.WriteFrame(frame));
+    frame.SetFrameId(frames.size());
+    frames.push_back(std::move(frame));
   }
 
+  FlatHashSet<sensor_t> ref_sensor_ids;
+  FlatHashSet<sensor_t> non_ref_sensor_ids;
+  for (const Rig& rig : rigs) {
+    THROW_CHECK(ref_sensor_ids.insert(rig.RefSensorId()).second)
+        << "Reference sensor belongs to multiple rigs";
+    for (const auto& [sensor_id, _] : rig.NonRefSensors()) {
+      THROW_CHECK(non_ref_sensor_ids.insert(sensor_id).second)
+          << "Non-reference sensor belongs to multiple rigs";
+    }
+  }
+  for (const CameraUpdate& update : database_cameras) {
+    THROW_CHECK(database.ExistsCamera(update.camera.camera_id))
+        << "Cannot update a camera absent from the database";
+    THROW_CHECK_NE(update.camera.source, CameraSource::BEST)
+        << "Camera source cannot be BEST when updating database.";
+  }
   if (reconstruction != nullptr) {
-    // Derive database intrinsics from the original reconstruction first.
+    // Validate the grouping before changing the database.
+    ComputeReconstructionRigsAndFrames(
+        rigs, frames, images, *reconstruction, image_name_to_image);
+  }
+
+  database.ClearFrames();
+  database.ClearRigs();
+  for (Rig& rig : rigs) {
+    rig.SetRigId(database.WriteRig(rig));
+    LOG(INFO) << "Configured: " << rig;
+  }
+  for (Frame& frame : frames) {
+    frame.SetRigId(rigs.at(frame.RigId()).RigId());
+    frame.SetFrameId(database.WriteFrame(frame));
+    LOG(INFO) << "Configured: " << frame;
+  }
+  for (const CameraUpdate& update : database_cameras) {
+    if (update.intrinsics_only) {
+      // Earlier calibration updates may have changed the camera dimensions.
+      Camera camera = database.ReadCamera(update.camera.camera_id);
+      CopyCameraIntrinsics(update.camera, camera);
+      database.UpdateCamera(camera);
+    } else {
+      database.UpdateCamera(update.camera);
+    }
+  }
+  if (reconstruction != nullptr) {
     for (const auto& [camera_id, camera] : reconstruction_overrides) {
       if (camera != nullptr) {
         CopyCameraIntrinsics(*camera, reconstruction->Camera(camera_id));
       }
     }
-    UpdateRigsAndFramesFromDatabase(
-        database, image_name_to_image, reconstruction);
+    // Use the persisted frame order for calibration selection. A
+    // reconstruction camera can match different database sensors.
+    auto [new_rigs, new_frames] =
+        ComputeReconstructionRigsAndFrames(database.ReadAllRigs(),
+                                           database.ReadAllFrames(),
+                                           images,
+                                           *reconstruction,
+                                           image_name_to_image);
+    std::vector<Frame> ordered_frames;
+    ordered_frames.reserve(new_frames.size());
+    for (auto& [_, frame] : new_frames) {
+      ordered_frames.push_back(std::move(frame));
+    }
+    reconstruction->SetRigsAndFrames(std::move(new_rigs),
+                                     std::move(ordered_frames));
   }
 }
 
