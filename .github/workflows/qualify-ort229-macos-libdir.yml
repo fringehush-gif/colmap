@@ -1,0 +1,24 @@
+name: Qualify ONNX staging on macOS
+
+on:
+  push:
+    branches:
+      - codex/qualify-ort229-macos-libdir-20261205
+
+permissions:
+  contents: read
+
+jobs:
+  macos-libdir:
+    runs-on: macos-15
+    timeout-minutes: 12
+    env:
+      ORT_DISABLE_TELEMETRY: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch the control revision
+        run: git fetch --no-tags --depth=1 origin 5b620c8d0fe2927a5840ff2b8207e67cc07f1eab
+      - name: Configure, install, and link both layouts
+        run: python3 python/ci/check_onnx_macos_libdir.py
