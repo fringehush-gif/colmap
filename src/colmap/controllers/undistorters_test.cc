@@ -11,6 +11,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -445,10 +446,13 @@ TEST(StandaloneImageUndistorter, ReportsOutputFailure) {
   }
   StandaloneImageUndistorter undistorter(
       options, UndistortCameraOptions(), image_path, output_path);
+  std::ostringstream expected_error;
+  expected_error << "Failed to write "
+                 << (output_path /
+                     options.image_names_and_cameras.front().first);
   EXPECT_THAT([&]() { undistorter.Run(); },
               testing::ThrowsMessage<AggregateException>(
-                  testing::AllOf(testing::HasSubstr("Failed to write"),
-                                 testing::HasSubstr(output_path.string()))));
+                  testing::HasSubstr(expected_error.str())));
 }
 
 TEST(StandaloneImageUndistorter, TargetCamera) {
