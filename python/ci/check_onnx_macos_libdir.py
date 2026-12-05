@@ -61,6 +61,7 @@ def consumer_project(source):
         "cmake_minimum_required(VERSION 3.25)\nproject(ort_consumer LANGUAGES CXX)\n"
         'find_package(onnxruntime CONFIG REQUIRED PATHS "${ORT_CONFIG}" NO_DEFAULT_PATH)\n'
         "add_executable(ort_consumer main.cc)\n"
+        "target_compile_features(ort_consumer PRIVATE cxx_std_17)\n"
         "target_link_libraries(ort_consumer PRIVATE onnxruntime::onnxruntime)\n"
         'file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/imported.txt" '
         'CONTENT "$<TARGET_FILE:onnxruntime::onnxruntime>")\n',
