@@ -18,7 +18,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Fetch the control revision
-        run: git fetch --no-tags --depth=1 origin 5b620c8d0fe2927a5840ff2b8207e67cc07f1eab
+      - name: Fetch both tested revisions
+        run: |
+          git fetch --no-tags --depth=1 origin \
+            5b620c8d0fe2927a5840ff2b8207e67cc07f1eab \
+            72b6280012e1d2fc96bac9cf80aa7776c42eae62
       - name: Configure, install, and link both layouts
         run: python3 python/ci/check_onnx_macos_libdir.py
