@@ -65,7 +65,7 @@ void UpdateRigAndCameraCalibsFromReconstruction(
     }
 
     const Rigid3d ref_cam_from_world = rig_calib_ref_image->CamFromWorld();
-    if (updated_cameras.insert(rig_calib_ref_image->CameraId()).second) {
+    if (updated_cameras.insert(ref_image->CameraId()).second) {
       update_camera(*ref_image, *rig_calib_ref_image);
     }
 
@@ -80,7 +80,7 @@ void UpdateRigAndCameraCalibsFromReconstruction(
             ref_cam_from_world * Inverse(rig_calib_image->CamFromWorld());
         auto& [rig_from_cam_rotations, rig_from_cam_translation] =
             rig_from_cams[image->CameraId()];
-        if (updated_cameras.insert(rig_calib_image->CameraId()).second) {
+        if (updated_cameras.insert(image->CameraId()).second) {
           update_camera(*image, *rig_calib_image);
         }
         if (rig_from_cam_rotations.empty()) {
@@ -334,6 +334,7 @@ void ApplyRigConfig(const std::vector<RigConfig>& configs,
     }
   }
   std::set<image_t> configured_image_ids;
+  FlatHashMap<camera_t, const Camera*> reconstruction_overrides;
 
   for (const RigConfig& config : configs) {
     Rig rig;
@@ -342,7 +343,6 @@ void ApplyRigConfig(const std::vector<RigConfig>& configs,
 
     std::vector<std::optional<camera_t>> camera_ids(num_cameras);
     std::map<std::string, std::vector<const Image*>> frame_name_to_images;
-    FlatHashMap<camera_t, const Camera*> reconstruction_overrides;
     for (const Image& image : images) {
       for (size_t camera_idx = 0; camera_idx < num_cameras; ++camera_idx) {
         const auto& config_camera = config.cameras[camera_idx];
@@ -423,9 +423,6 @@ void ApplyRigConfig(const std::vector<RigConfig>& configs,
     }
 
     if (reconstruction != nullptr) {
-      for (const auto& [camera_id, camera] : reconstruction_overrides) {
-        CopyCameraIntrinsics(*camera, reconstruction->Camera(camera_id));
-      }
       UpdateRigAndCameraCalibsFromReconstruction(*reconstruction,
                                                  frame_name_to_images,
                                                  config,
@@ -458,6 +455,10 @@ void ApplyRigConfig(const std::vector<RigConfig>& configs,
   }
 
   if (reconstruction != nullptr) {
+    // Derive database intrinsics from the original reconstruction first.
+    for (const auto& [camera_id, camera] : reconstruction_overrides) {
+      CopyCameraIntrinsics(*camera, reconstruction->Camera(camera_id));
+    }
     UpdateRigsAndFramesFromDatabase(
         database, image_name_to_image, reconstruction);
   }

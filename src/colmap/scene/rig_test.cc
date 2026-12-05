@@ -323,7 +323,12 @@ TEST(ApplyRigConfig, WithDifferingDatabaseAndReconstructionIds) {
   EXPECT_EQ(database->ReadCamera(2), camera2.camera);
 }
 
-TEST(ApplyRigConfig, PreservesIntrinsicsForSharedReconstructionCamera) {
+enum class SharedIntrinsicsCase { kExplicit, kInferredFirst, kInferredLast };
+
+class ApplyRigConfigSharedCamera
+    : public ::testing::TestWithParam<SharedIntrinsicsCase> {};
+
+TEST_P(ApplyRigConfigSharedCamera, PreservesIntrinsics) {
   auto database = Database::Open(kInMemorySqliteDatabasePath);
   Reconstruction reconstruction;
   const auto make_camera = [](camera_t id, double focal) {
@@ -332,7 +337,7 @@ TEST(ApplyRigConfig, PreservesIntrinsicsForSharedReconstructionCamera) {
   };
 
   for (const camera_t id : {1, 2, 3}) {
-    database->WriteCamera(make_camera(id, 100), /*use_camera_id=*/true);
+    database->WriteCamera(make_camera(id, 80), /*use_camera_id=*/true);
   }
   reconstruction.AddCameraWithTrivialRig(make_camera(10, 100));
   reconstruction.AddCameraWithTrivialRig(make_camera(20, 100));
@@ -350,22 +355,34 @@ TEST(ApplyRigConfig, PreservesIntrinsicsForSharedReconstructionCamera) {
   };
   add_image(1, "ref_1", 1, 10);
   add_image(2, "ref_2", 1, 10);
-  add_image(3, "left_1", 2, 20);
-  add_image(4, "right_2", 3, 20);
+  const bool left_first = GetParam() != SharedIntrinsicsCase::kInferredLast;
+  add_image(3, left_first ? "left_1" : "left_2", 2, 20);
+  add_image(4, left_first ? "right_2" : "right_1", 3, 20);
 
   RigConfig config;
   config.cameras.resize(3);
   config.cameras[0].image_prefix = "ref_";
   config.cameras[0].ref_sensor = true;
   config.cameras[1].image_prefix = "left_";
-  config.cameras[1].camera = make_camera(2, 200);
+  const bool left_explicit = GetParam() == SharedIntrinsicsCase::kExplicit;
+  if (left_explicit) {
+    config.cameras[1].camera = make_camera(2, 200);
+  }
   config.cameras[2].image_prefix = "right_";
   config.cameras[2].camera = make_camera(3, 300);
 
   ApplyRigConfig({config}, *database, &reconstruction);
-  EXPECT_EQ(database->ReadCamera(2).FocalLength(), 200);
-  EXPECT_EQ(database->ReadCamera(3).FocalLength(), 300);
+  EXPECT_DOUBLE_EQ(database->ReadCamera(2).FocalLength(),
+                   left_explicit ? 200 : 100);
+  EXPECT_DOUBLE_EQ(database->ReadCamera(3).FocalLength(), 300);
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    ,
+    ApplyRigConfigSharedCamera,
+    ::testing::Values(SharedIntrinsicsCase::kExplicit,
+                      SharedIntrinsicsCase::kInferredFirst,
+                      SharedIntrinsicsCase::kInferredLast));
 
 TEST(ApplyRigConfig, WithPartialReconstruction) {
   auto database = Database::Open(kInMemorySqliteDatabasePath);
