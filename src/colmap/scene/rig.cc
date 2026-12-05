@@ -40,7 +40,6 @@ struct CameraUpdate {
 void UpdateRigAndCameraCalibsFromReconstruction(
     const Reconstruction& reconstruction,
     const ImagesByName& image_name_to_image,
-    const FlatHashMap<camera_t, const Camera*>& reconstruction_overrides,
     const std::map<std::string, std::vector<const Image*>>&
         frame_name_to_images,
     const RigConfig& config,
@@ -55,10 +54,6 @@ void UpdateRigAndCameraCalibsFromReconstruction(
         config.cameras[camera_id_to_idx.at(camera.camera_id)].camera;
     if (configured) {
       CopyCameraIntrinsics(*configured, camera);
-    } else if (const auto it =
-                   reconstruction_overrides.find(calibration.CameraId());
-               it != reconstruction_overrides.end()) {
-      CopyCameraIntrinsics(*it->second, camera);
     }
     database_cameras.push_back({std::move(camera)});
   };
@@ -85,7 +80,7 @@ void UpdateRigAndCameraCalibsFromReconstruction(
     }
 
     const Rigid3d ref_cam_from_world = rig_calib_ref_image->CamFromWorld();
-    if (updated_cameras.insert(rig_calib_ref_image->CameraId()).second) {
+    if (updated_cameras.insert(ref_image->CameraId()).second) {
       stage_camera_update(*ref_image, *rig_calib_ref_image);
     }
 
@@ -100,7 +95,7 @@ void UpdateRigAndCameraCalibsFromReconstruction(
             ref_cam_from_world * Inverse(rig_calib_image->CamFromWorld());
         auto& [rig_from_cam_rotations, rig_from_cam_translation] =
             rig_from_cams[image->CameraId()];
-        if (updated_cameras.insert(rig_calib_image->CameraId()).second) {
+        if (updated_cameras.insert(image->CameraId()).second) {
           stage_camera_update(*image, *rig_calib_image);
         }
         if (rig_from_cam_rotations.empty()) {
@@ -459,7 +454,6 @@ void ApplyRigConfig(const std::vector<RigConfig>& configs,
     if (reconstruction != nullptr) {
       UpdateRigAndCameraCalibsFromReconstruction(*reconstruction,
                                                  image_name_to_image,
-                                                 reconstruction_overrides,
                                                  frame_name_to_images,
                                                  config,
                                                  camera_id_to_idx,
