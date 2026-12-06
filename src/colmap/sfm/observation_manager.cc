@@ -83,10 +83,12 @@ void ObservationManager::AddImage(const image_t image_id) {
   const Image& image = reconstruction_.Image(image_id);
   ImageStat image_stat = InitImageStat(image_id, image);
   if (correspondence_graph_ && image_stat.num_observations > 0) {
-    for (const image_t reg_image_id : reconstruction_.RegImageIds()) {
-      image_stat.num_visible_correspondences +=
-          correspondence_graph_->NumMatchesBetweenImages(image_id,
-                                                         reg_image_id);
+    for (const frame_t frame_id : reconstruction_.RegFrameIds()) {
+      for (const data_t& data_id : reconstruction_.Frame(frame_id).ImageIds()) {
+        image_stat.num_visible_correspondences +=
+            correspondence_graph_->NumMatchesBetweenImages(image_id,
+                                                           data_id.id);
+      }
     }
   }
   image_stats_.emplace(image_id, std::move(image_stat));

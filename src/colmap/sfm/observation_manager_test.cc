@@ -723,8 +723,24 @@ TEST(ObservationManager, AddImage) {
         std::vector<Eigen::Vector2d>(10, Eigen::Vector2d::Zero()));
     reconstruction.AddImageWithTrivialFrame(image);
   }
-  obs_manager.AddImage(3);
+  // A posed frame can be registered before its image is inserted.
+  Frame pending_frame;
+  pending_frame.SetFrameId(4);
+  pending_frame.SetRigId(1);
+  pending_frame.AddDataId({reconstruction.Camera(1).SensorId(), 4});
+  pending_frame.SetRigFromWorld(Rigid3d());
+  reconstruction.AddFrame(std::move(pending_frame));
+
+  ASSERT_NO_THROW(obs_manager.AddImage(3));
   ASSERT_EQ(obs_manager.NumVisibleCorrespondences(3), 3);
+
+  graph->AddImage(4, 0);
+  Image pending_image;
+  pending_image.SetImageId(4);
+  pending_image.SetCameraId(1);
+  pending_image.SetFrameId(4);
+  pending_image.SetName("image4");
+  reconstruction.AddImage(std::move(pending_image));
 
   // Image 3 sees the triangulated point via retroactive visibility.
   EXPECT_EQ(obs_manager.NumVisiblePoints3D(3), 1);
