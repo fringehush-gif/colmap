@@ -4,8 +4,6 @@
 
 #include "colmap/image/warp.h"
 
-#include <utility>
-
 namespace colmap {
 namespace mvs {
 
@@ -14,14 +12,10 @@ NormalMap::NormalMap() : Mat<float>(0, 0, 3) {}
 NormalMap::NormalMap(const size_t width, const size_t height)
     : Mat<float>(width, height, 3) {}
 
-NormalMap::NormalMap(const Mat<float>& mat) : NormalMap() {
+NormalMap::NormalMap(const Mat<float>& mat)
+    : Mat<float>(mat.GetWidth(), mat.GetHeight(), mat.GetDepth()) {
   THROW_CHECK_EQ(mat.GetDepth(), 3);
-  Mat<float>::operator=(mat);
-}
-
-NormalMap::NormalMap(Mat<float>&& mat) : NormalMap() {
-  THROW_CHECK_EQ(mat.GetDepth(), 3);
-  Mat<float>::operator=(std::move(mat));
+  data_ = mat.GetData();
 }
 
 void NormalMap::Rescale(const float factor) {
@@ -45,9 +39,11 @@ void NormalMap::Rescale(const float factor) {
                     new_data.data() + new_offset);
   }
 
-  data_ = std::move(new_data);
+  data_ = new_data;
   width_ = new_width;
   height_ = new_height;
+
+  data_.shrink_to_fit();
 
   // Re-normalize the normal vectors.
   for (size_t r = 0; r < height_; ++r) {

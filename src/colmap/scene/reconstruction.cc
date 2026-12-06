@@ -14,11 +14,7 @@
 #include "colmap/util/ply.h"
 #include "colmap/util/threading.h"
 
-#include <exception>
 #include <set>
-#include <string_view>
-#include <type_traits>
-#include <utility>
 
 namespace colmap {
 
@@ -228,13 +224,12 @@ bool Reconstruction::IsValid() const {
   // Check 2D-3D associations: point3D -> point2D direction.
   for (const auto& [point3D_id, point3D] : points3D_) {
     for (const auto& track_el : point3D.track.Elements()) {
-      const auto image_it = images_.find(track_el.image_id);
-      if (image_it == images_.end()) {
+      if (!ExistsImage(track_el.image_id)) {
         LOG(WARNING) << "Point3D " << point3D_id << " track references image "
                      << track_el.image_id << " which does not exist";
         return false;
       }
-      const class Image& image = image_it->second;
+      const class Image& image = Image(track_el.image_id);
       if (track_el.point2D_idx >= image.NumPoints2D()) {
         LOG(WARNING) << "Point3D " << point3D_id << " track references point2D "
                      << track_el.point2D_idx << " in image "
@@ -449,10 +444,7 @@ void Reconstruction::AddFrame(class Frame frame) {
   it->second.FinalizeDataIds();
   if (is_registered) {
     THROW_CHECK_NE(frame_id, kInvalidFrameId);
-    // A newly inserted frame cannot already be registered.
-    reg_frame_ids_.push_back(frame_id);
-    num_reg_images_ += std::distance(it->second.ImageIds().begin(),
-                                     it->second.ImageIds().end());
+    RegisterFrame(frame_id);
   }
 }
 
@@ -632,79 +624,29 @@ void Reconstruction::DeleteAllPoints2DAndPoints3D() {
 
 void Reconstruction::SetRigsAndFrames(std::vector<class Rig> rigs,
                                       std::vector<class Frame> frames) {
-  SetRigsAndFramesPrepared(std::move(rigs), std::move(frames), {}, {});
-}
-
-void Reconstruction::SetRigsAndFramesPrepared(
-    std::vector<class Rig> rigs,
-    std::vector<class Frame> frames,
-    NodeHashMap<camera_t, struct Camera> camera_replacements,
-    const std::function<void()>& before_publish) {
-  // Use the existing AddRig/AddFrame validation and registration bookkeeping
-  // on a separate owner. No live rig, frame, or image link changes until the
-  // complete replacement and every image association have been checked.
-  Reconstruction staged;
-  staged.cameras_ = cameras_;
-  staged.rigs_.reserve(rigs.size());
+  rigs_.clear();
+  rigs_.reserve(rigs.size());
   for (auto& rig : rigs) {
-    staged.AddRig(std::move(rig));
+    AddRig(std::move(rig));
   }
 
-  staged.frames_.reserve(frames.size());
+  frames_.clear();
+  frames_.reserve(frames.size());
+  reg_frame_ids_.clear();
+  num_reg_images_ = 0;
   NodeHashMap<image_t, frame_t> image_to_frame_ids;
-  image_to_frame_ids.reserve(images_.size());
   for (auto& frame : frames) {
     for (const data_t& data_id : frame.ImageIds()) {
       THROW_CHECK(
           image_to_frame_ids.emplace(data_id.id, frame.FrameId()).second);
     }
-    staged.AddFrame(std::move(frame));
+    AddFrame(std::move(frame));
   }
 
-  std::vector<std::pair<class Image*, class Frame*>> image_links;
-  image_links.reserve(images_.size());
   for (auto& [image_id, image] : images_) {
-    const frame_t frame_id = image_to_frame_ids.at(image_id);
-    class Frame& frame = staged.Frame(frame_id);
-    THROW_CHECK_NE(frame.FrameId(), kInvalidFrameId);
-    THROW_CHECK(frame.HasDataId(image.DataId()));
-    image_links.emplace_back(&image, &frame);
-  }
-
-  std::vector<std::pair<struct Camera*, struct Camera*>> camera_links;
-  camera_links.reserve(camera_replacements.size());
-  for (auto& [camera_id, camera] : camera_replacements) {
-    struct Camera& target = Camera(camera_id);
-    THROW_CHECK_EQ(camera.camera_id, camera_id);
-    THROW_CHECK_EQ(camera.width, target.width);
-    THROW_CHECK_EQ(camera.height, target.height);
-    THROW_CHECK(camera.VerifyParams());
-    camera_links.emplace_back(&target, &camera);
-  }
-
-  // The default allocators and hash/equality types make these swaps
-  // nonthrowing. Node-map swaps preserve the staged rig/frame node addresses,
-  // including Frame::RigPtr() and the prepared image link targets.
-  static_assert(noexcept(rigs_.swap(staged.rigs_)));
-  static_assert(noexcept(frames_.swap(staged.frames_)));
-  static_assert(noexcept(reg_frame_ids_.swap(staged.reg_frame_ids_)));
-  static_assert(std::is_nothrow_swappable_v<struct Camera>);
-  if (before_publish) {
-    before_publish();
-  }
-  for (const auto& [target, camera] : camera_links) {
-    std::swap(*target, *camera);
-  }
-  rigs_.swap(staged.rigs_);
-  frames_.swap(staged.frames_);
-  reg_frame_ids_.swap(staged.reg_frame_ids_);
-  num_reg_images_ = staged.num_reg_images_;
-  for (const auto& [image, frame] : image_links) {
-    // All checked setter preconditions were established above. These calls
-    // only replace scalar IDs and pointers; they cannot allocate on success.
-    image->ResetFramePtr();
-    image->SetFrameId(frame->FrameId());
-    image->SetFramePtr(frame);
+    image.ResetFramePtr();
+    image.SetFrameId(image_to_frame_ids.at(image_id));
+    image.SetFramePtr(&Frame(image.FrameId()));
   }
 }
 
@@ -907,44 +849,11 @@ const class Image* Reconstruction::FindImageWithName(
 std::vector<std::pair<image_t, image_t>> Reconstruction::FindCommonRegImageIds(
     const Reconstruction& other) const {
   std::vector<std::pair<image_t, image_t>> common_reg_image_ids;
-  if (NumRegImages() == 0 || other.NumImages() == 0) {
-    return common_reg_image_ids;
-  }
-  // A single lookup is already linear and needs no index allocation.
-  const bool build_index = NumRegImages() > 1;
-  FlatHashMap<std::string_view, const class Image*> matches_by_name;
-  if (build_index) {
-    matches_by_name.reserve(NumRegImages());
-    for (const frame_t frame_id : reg_frame_ids_) {
-      for (const data_t& data_id : Frame(frame_id).ImageIds()) {
-        matches_by_name.emplace(Image(data_id.id).Name(), nullptr);
-      }
-    }
-    size_t unresolved = matches_by_name.size();
-    for (const auto& [_, image] : other.images_) {
-      auto it = matches_by_name.find(image.Name());
-      if (it != matches_by_name.end() && it->second == nullptr) {
-        // Preserve the first match, including an unposed duplicate.
-        it->second = &image;
-        if (--unresolved == 0) {
-          break;
-        }
-      }
-    }
-  }
   for (const frame_t frame_id : reg_frame_ids_) {
     const auto& frame = Frame(frame_id);
     for (const data_t& data_id : frame.ImageIds()) {
       const auto& image = Image(data_id.id);
-      const class Image* other_image = nullptr;
-      if (build_index) {
-        const auto it = matches_by_name.find(image.Name());
-        if (it != matches_by_name.end()) {
-          other_image = it->second;
-        }
-      } else {
-        other_image = other.FindImageWithName(image.Name());
-      }
+      const auto* other_image = other.FindImageWithName(image.Name());
       if (other_image != nullptr && other_image->FramePtr()->HasPose()) {
         common_reg_image_ids.emplace_back(image.ImageId(),
                                           other_image->ImageId());
@@ -961,8 +870,7 @@ void Reconstruction::TranscribeImageIdsToDatabase(const Database& database) {
   NodeHashMap<image_t, class Image> new_images;
   new_images.reserve(NumImages());
 
-  // Stage ID changes until every lookup and target-ID check has succeeded.
-  for (const auto& [_, image] : images_) {
+  for (auto& [_, image] : images_) {
     const std::optional<class Image> database_image =
         database.ReadImageWithName(image.Name());
     if (!database_image.has_value()) {
@@ -970,10 +878,8 @@ void Reconstruction::TranscribeImageIdsToDatabase(const Database& database) {
                        << " does not exist in database";
     }
     old_to_new_image_ids.emplace(image.ImageId(), database_image->ImageId());
-    auto [new_image_it, inserted] =
-        new_images.emplace(database_image->ImageId(), image);
-    THROW_CHECK(inserted);
-    new_image_it->second.SetImageId(database_image->ImageId());
+    image.SetImageId(database_image->ImageId());
+    THROW_CHECK(new_images.emplace(database_image->ImageId(), image).second);
   }
 
   images_ = std::move(new_images);
@@ -1183,13 +1089,6 @@ bool Reconstruction::ExtractColorsForImage(const image_t image_id,
     return false;
   }
 
-  ExtractColorsForImageFromBitmap(image_id, bitmap);
-  return true;
-}
-
-void Reconstruction::ExtractColorsForImageFromBitmap(const image_t image_id,
-                                                     const Bitmap& bitmap) {
-  const class Image& image = Image(image_id);
   const Eigen::Vector3ub kBlackColor(0, 0, 0);
   for (const Point2D& point2D : image.Points2D()) {
     if (point2D.HasPoint3D()) {
@@ -1204,34 +1103,7 @@ void Reconstruction::ExtractColorsForImageFromBitmap(const image_t image_id,
       }
     }
   }
-}
 
-bool Reconstruction::ExtractColorsForImageFromSamples(
-    const image_t image_id,
-    const std::vector<Eigen::Vector2d>& coordinates,
-    const std::vector<std::optional<Eigen::Vector3ub>>& colors) {
-  const class Image& image = Image(image_id);
-  if (coordinates.size() != image.NumPoints2D() ||
-      colors.size() != coordinates.size()) {
-    return false;
-  }
-  // Validate the entire snapshot before applying any color. Triangulation and
-  // refinement change associations, but normally keep observation coordinates.
-  for (point2D_t index = 0; index < image.NumPoints2D(); ++index) {
-    if (image.Point2D(index).xy != coordinates[index]) {
-      return false;
-    }
-  }
-  const Eigen::Vector3ub kBlackColor(0, 0, 0);
-  for (point2D_t index = 0; index < image.NumPoints2D(); ++index) {
-    const Point2D& point2D = image.Point2D(index);
-    if (point2D.HasPoint3D()) {
-      struct Point3D& point3D = Point3D(point2D.point3D_id);
-      if (point3D.color == kBlackColor && colors[index].has_value()) {
-        point3D.color = *colors[index];
-      }
-    }
-  }
   return true;
 }
 
@@ -1241,54 +1113,39 @@ void Reconstruction::ExtractColorsForAllImages(
     Eigen::Vector3d sum = Eigen::Vector3d::Zero();
     int count = 0;
   };
-  const int effective_num_threads = GetEffectiveNumThreads(num_threads);
-  // The pool must join active workers before destroying their accumulators,
-  // including when task submission throws before Wait() is reached.
+  ThreadPool thread_pool(GetEffectiveNumThreads(num_threads));
   std::vector<FlatHashMap<point3D_t, ColorData>> thread_data(
-      effective_num_threads);
-  ThreadPool thread_pool(effective_num_threads);
+      thread_pool.NumThreads());
 
-  try {
-    for (const auto& image_id : RegImageIds()) {
-      thread_pool.AddTask([&, image_id]() {
-        const class Image& image = Image(image_id);
-        const auto image_path = path / image.Name();
+  for (const auto& image_id : RegImageIds()) {
+    thread_pool.AddTask([&, image_id]() {
+      const class Image& image = Image(image_id);
+      const auto image_path = path / image.Name();
 
-        Bitmap bitmap;
-        if (!bitmap.Read(image_path, /*as_rgb=*/true)) {
-          LOG(WARNING) << "Could not read image " << image.Name() << " at path "
-                       << image_path;
-          return;
-        }
+      Bitmap bitmap;
+      if (!bitmap.Read(image_path, /*as_rgb=*/true)) {
+        LOG(WARNING) << "Could not read image " << image.Name() << " at path "
+                     << image_path;
+        return;
+      }
 
-        auto& data = thread_data[thread_pool.GetThreadIndex()];
-        for (const Point2D& point2D : image.Points2D()) {
-          if (point2D.HasPoint3D()) {
-            // COLMAP assumes that the upper left pixel center is (0.5, 0.5).
-            if (const auto color = bitmap.InterpolateBilinear(
-                    point2D.xy(0) - 0.5, point2D.xy(1) - 0.5)) {
-              auto& color_data = data[point2D.point3D_id];
-              color_data.sum(0) += color->r;
-              color_data.sum(1) += color->g;
-              color_data.sum(2) += color->b;
-              ++color_data.count;
-            }
+      auto& data = thread_data[thread_pool.GetThreadIndex()];
+      for (const Point2D& point2D : image.Points2D()) {
+        if (point2D.HasPoint3D()) {
+          // COLMAP assumes that the upper left pixel center is (0.5, 0.5).
+          if (const auto color = bitmap.InterpolateBilinear(
+                  point2D.xy(0) - 0.5, point2D.xy(1) - 0.5)) {
+            auto& color_data = data[point2D.point3D_id];
+            color_data.sum(0) += color->r;
+            color_data.sum(1) += color->g;
+            color_data.sum(2) += color->b;
+            ++color_data.count;
           }
         }
-      });
-    }
-    thread_pool.Wait();
-  } catch (...) {
-    const auto error = std::current_exception();
-    // Discard pending work and join active workers while accumulators live.
-    try {
-      thread_pool.Stop();
-    } catch (...) {
-      // Stop consumes worker errors; preserve the original failure.
-      std::rethrow_exception(error);
-    }
-    std::rethrow_exception(error);
+      }
+    });
   }
+  thread_pool.Wait();
 
   // Merge per-thread results.
   FlatHashMap<point3D_t, ColorData> merged_data;

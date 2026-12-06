@@ -57,11 +57,9 @@ endif()
 
 if(ONNX_ENABLED)
     target_link_libraries(colmap_feature PRIVATE colmap_onnx_util)
-endif()
-
-if(CUDA_ENABLED OR HIP_ENABLED)
-    # LoMa and FlexGlue use the CUDA capability helper from colmap_util_cuda.
-    target_link_libraries(colmap_feature PRIVATE colmap_util_cuda)
+    if(CUDA_ENABLED)
+        target_link_libraries(colmap_feature PRIVATE colmap_util_cuda)
+    endif()
 endif()
 
 if(ONNX_ENABLED)

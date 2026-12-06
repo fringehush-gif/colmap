@@ -12,7 +12,6 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
-#include <utility>
 
 namespace colmap {
 namespace mvs {
@@ -23,8 +22,7 @@ class Workspace {
     // The maximum cache size in gigabytes.
     double cache_size = 32.0;
 
-    // Requested eager-loading threads; nonpositive values use available CPUs.
-    // Load caps the effective count to the unique image roster (at least one).
+    // The number of threads to use when pre-loading workspace.
     int num_threads = -1;
 
     // Maximum image size in either dimension.
@@ -32,17 +30,6 @@ class Workspace {
 
     // Whether to read image as RGB or gray scale.
     bool image_as_rgb = true;
-
-    // Opt-in bounded fusion: retain nearest-sampled RGB on the depth grid.
-    bool compact_rgb_to_depth_grid = false;
-    // Default-off exact-depth diagnostic: finite native-positive mask only.
-    // Every consumed positive depth is copied from immutable original FP32.
-    bool exact_depth_state = false;
-
-    // Independent immutable FP32 normal-file mapping budget for tile copies.
-    // Both limits are zero when tiles are disabled; this is not decoded RSS.
-    size_t mapped_normal_bytes_limit = 0;
-    size_t mapped_normal_files_limit = 0;
 
     // Location and type of workspace.
     std::filesystem::path workspace_path;
@@ -54,43 +41,16 @@ class Workspace {
   explicit Workspace(const Options& options);
   virtual ~Workspace() = default;
 
-  // Eagerly load each unique image once, in first-occurrence dispatch order.
-  // Resolve every name before dispatch; unknown names leave loaded data intact.
-  // Discard borrowed views and join readers before calling. Requested inputs
-  // are retired before loading; missing or failed inputs remain unavailable.
-  // A successful image publishes a complete triplet. Other images are
-  // unchanged. Cache-backed implementations do nothing here and load data as
-  // needed.
+  // Do nothing when we use a cache. Data is loaded as needed.
   virtual void Load(const std::vector<std::string>& image_names);
 
   inline const Options& GetOptions() const { return options_; }
 
   inline const Model& GetModel() const { return model_; }
 
-  // Retire one eagerly loaded FP32 image after every borrowing worker joins.
-  // The caller must prevent future traversal of the image and discard views
-  // before calling. Model metadata and source files remain available for Load.
-  // Cache-backed workspaces are not supported.
-  void ReleaseFullRamImageInputs(int image_idx);
-
   virtual const Bitmap& GetBitmap(int image_idx);
   virtual const DepthMap& GetDepthMap(int image_idx);
   virtual const NormalMap& GetNormalMap(int image_idx);
-
-  // Cached leases own the image across eviction and Workspace destruction.
-  // Eager leases are non-owning aliases: Workspace must outlive them, and Load
-  // invalidates them. BoundedWorkspace requires AcquireComponent/AcquireImage
-  // instead; neither these wrappers nor the const-ref getters pin its cache.
-  // Legacy const-ref getters remain for serial callers only.
-  virtual std::shared_ptr<const Bitmap> GetBitmapLease(int image_idx);
-  virtual std::shared_ptr<const DepthMap> GetDepthMapLease(int image_idx);
-  virtual std::shared_ptr<const NormalMap> GetNormalMapLease(int image_idx);
-
-  // Return true only when a source normal has been validated without a new
-  // decoded normal-map allocation. Eager Workspace retains its usual reads.
-  virtual bool ValidateSourceNormalWithoutMaterialization(int image_idx) {
-    return false;
-  }
 
   // Get paths to bitmap, depth map, normal map and consistency graph.
   std::filesystem::path GetBitmapPath(int image_idx) const;
@@ -122,18 +82,11 @@ class CachedWorkspace : public Workspace {
 
   void Load(const std::vector<std::string>& image_names) override {}
 
-  inline void ClearCache() {
-    std::lock_guard<std::mutex> lock(cache_mutex_);
-    cache_.Clear();
-  }
+  inline void ClearCache() { cache_.Clear(); }
 
   const Bitmap& GetBitmap(int image_idx) override;
   const DepthMap& GetDepthMap(int image_idx) override;
   const NormalMap& GetNormalMap(int image_idx) override;
-  bool ValidateSourceNormalWithoutMaterialization(int image_idx) override;
-  std::shared_ptr<const Bitmap> GetBitmapLease(int image_idx) override;
-  std::shared_ptr<const DepthMap> GetDepthMapLease(int image_idx) override;
-  std::shared_ptr<const NormalMap> GetNormalMapLease(int image_idx) override;
 
  private:
   class CachedImage {

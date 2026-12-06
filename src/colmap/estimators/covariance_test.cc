@@ -4,11 +4,12 @@
 
 #include "colmap/estimators/bundle_adjustment_ceres.h"
 #include "colmap/estimators/cost_functions/manifold.h"
+#include "colmap/scene/database_sqlite.h"
 #include "colmap/scene/reconstruction.h"
 #include "colmap/scene/synthetic.h"
 
-#include <ceres/evaluation_callback.h>
 #include <ceres/normal_prior.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 namespace colmap {
@@ -26,195 +27,130 @@ void ExpectNearEigenMatrixXd(const Eigen::MatrixXd& mat1,
   }
 }
 
-TEST(BACovariance, PointOnlySupportsNonReferenceRigImages) {
-  Reconstruction reconstruction;
-  SyntheticDatasetOptions dataset_options;
-  dataset_options.num_rigs = 1;
-  dataset_options.num_cameras_per_rig = 2;
-  dataset_options.num_frames_per_rig = 4;
-  dataset_options.num_points3D = 20;
-  SynthesizeDataset(dataset_options, &reconstruction);
-
-  BundleAdjustmentConfig config;
-  size_t num_non_reference_images = 0;
-  for (const auto& [image_id, image] : reconstruction.Images()) {
-    config.AddImage(image_id);
-    num_non_reference_images += !image.IsRefInFrame();
-  }
-  ASSERT_GT(num_non_reference_images, 0);
-  auto ba = CreateDefaultCeresBundleAdjuster(
-      BundleAdjustmentOptions(), config, reconstruction);
-  ceres::Problem& problem = *ba->Problem();
-  BACovarianceOptions options;
-  options.damping = 0;
-  // Pose covariance for non-reference images remains unsupported.
-  options.params = BACovarianceOptions::Params::POSES;
-  EXPECT_THROW(EstimateBACovariance(options, reconstruction, *ba),
-               std::invalid_argument);
-  options.params = BACovarianceOptions::Params::POINTS;
-  const auto cov = EstimateBACovariance(options, reconstruction, *ba);
+TEST(BACovariance, RelativePoseTangentCoordinates) {
+  const Rigid3d cams_from_world[2] = {
+      Rigid3d(Eigen::Quaterniond::UnitRandom(), Eigen::Vector3d::Random()),
+      Rigid3d(Eigen::Quaterniond::UnitRandom(), Eigen::Vector3d::Random())};
+  const BACovariance ba_cov(
+      {}, {{1, {0, 6}}, {2, {6, 6}}}, {}, Eigen::MatrixXd::Identity(12, 12));
+  const std::optional<Eigen::MatrixXd> cov =
+      ba_cov.GetCam2CovFromCam1(1, cams_from_world[0], 2, cams_from_world[1]);
   ASSERT_TRUE(cov.has_value());
 
-  // The point covariance is conditional on all other variables held fixed.
-  // Build the independent Ceres oracle only after observing the target result.
-  const auto points = internal::GetPointParams(reconstruction, problem);
-  ASSERT_EQ(points.size(), dataset_options.num_points3D);
-  FlatHashSet<const double*> point_params;
-  std::vector<std::pair<const double*, const double*>> point_pairs;
-  std::vector<Eigen::Matrix3d> actual_point_covs;
-  for (const auto& point : points) {
-    point_params.insert(point.xyz);
-    point_pairs.emplace_back(point.xyz, point.xyz);
-    const auto actual = cov->GetPointCov(point.point3D_id);
-    ASSERT_TRUE(actual.has_value());
-    actual_point_covs.push_back(*actual);
+  // Numerically differentiate the relative pose in left SE(3) coordinates
+  // w.r.t. the Ceres tangent coordinates of both poses.
+  const auto manifold = CreateProductManifold(CreateEigenQuaternionManifold(),
+                                              CreateEuclideanManifold<3>());
+  const Rigid3d cam2_from_cam1 =
+      cams_from_world[1] * Inverse(cams_from_world[0]);
+  constexpr double kEps = 1e-7;
+  Eigen::Matrix<double, 6, 12> J;
+  for (int i = 0; i < 12; ++i) {
+    Eigen::Vector6d delta = Eigen::Vector6d::Zero();
+    delta(i % 6) = kEps;
+    Rigid3d perturbed[2] = {cams_from_world[0], cams_from_world[1]};
+    manifold->Plus(cams_from_world[i / 6].params.data(),
+                   delta.data(),
+                   perturbed[i / 6].params.data());
+    const Rigid3d diff =
+        perturbed[1] * Inverse(perturbed[0]) * Inverse(cam2_from_cam1);
+    const Eigen::AngleAxisd diff_rotation(diff.rotation());
+    J.col(i) << diff_rotation.angle() * diff_rotation.axis(),
+        diff.translation();
   }
-  std::vector<double*> all_params;
-  problem.GetParameterBlocks(&all_params);
-  for (double* params : all_params) {
-    if (point_params.count(params) == 0) {
-      problem.SetParameterBlockConstant(params);
-    }
+  J /= kEps;
+  ExpectNearEigenMatrixXd(*cov, J * J.transpose(), /*tol=*/1e-5);
+}
+
+TEST(BACovariance, PointTangentCoordinates) {
+  Reconstruction reconstruction;
+  ceres::Problem problem;
+  for (const double weight : {1.0, 2.0}) {
+    const point3D_t point3D_id =
+        reconstruction.AddPoint3D(Eigen::Vector3d(weight, 0, 0), Track());
+    double* xyz = reconstruction.Point3D(point3D_id).xyz.data();
+    problem.AddResidualBlock(
+        new ceres::NormalPrior(weight * Eigen::Matrix3d::Identity(),
+                               Eigen::Vector3d::Zero()),
+        nullptr,
+        xyz);
+    SetManifold(&problem, xyz, CreateSubsetManifold(3, {2}));
   }
-  ceres::Covariance oracle{ceres::Covariance::Options()};
-  ASSERT_TRUE(oracle.Compute(point_pairs, &problem));
-  for (size_t i = 0; i < points.size(); ++i) {
-    Eigen::Matrix<double, 3, 3, Eigen::RowMajor> expected;
-    ASSERT_TRUE(oracle.GetCovarianceBlockInTangentSpace(
-        points[i].xyz, points[i].xyz, expected.data()));
-    ExpectNearEigenMatrixXd(actual_point_covs[i], expected, 1e-8);
-  }
-  for (const auto& [image_id, image] : reconstruction.Images()) {
-    EXPECT_FALSE(cov->GetCamCovFromWorld(image_id).has_value());
-    EXPECT_FALSE(
-        cov->GetOtherParamsCov(image.CameraPtr()->params.data()).has_value());
+
+  BACovarianceOptions options;
+  options.params = BACovarianceOptions::Params::POINTS;
+  options.damping = 0;
+  const std::optional<BACovariance> ba_cov =
+      EstimateBACovarianceFromProblem(options, reconstruction, problem);
+  ASSERT_TRUE(ba_cov.has_value());
+  for (const auto& [point3D_id, point3D] : reconstruction.Points3D()) {
+    const std::optional<Eigen::MatrixXd> cov = ba_cov->GetPointCov(point3D_id);
+    ASSERT_TRUE(cov.has_value());
+    const double weight = point3D.xyz.x();
+    ExpectNearEigenMatrixXd(
+        *cov, Eigen::Matrix2d::Identity() / (weight * weight), /*tol=*/1e-12);
   }
 }
 
-TEST(BACovariance, PointOnlyEmptySelectionDoesNotEvaluateOtherParameters) {
-  struct EvaluationCounter : ceres::EvaluationCallback {
-    void PrepareForEvaluation(bool, bool) override { ++calls; }
-    int calls = 0;
-  } counter;
-  ceres::Problem::Options problem_options;
-  problem_options.evaluation_callback = &counter;
-  ceres::Problem problem(problem_options);
+TEST(BACovariance, RejectsSingularPointBlock) {
   Reconstruction reconstruction;
-  const point3D_t point_id =
-      reconstruction.AddPoint3D(Eigen::Vector3d(1, 2, 3), Track());
-  double* point = reconstruction.Point3D(point_id).xyz.data();
-  Eigen::Vector3d other(4, 5, 6);
-  for (double* params : {point, other.data()}) {
-    problem.AddResidualBlock(new ceres::NormalPrior(Eigen::Matrix3d::Identity(),
-                                                    Eigen::Vector3d::Zero()),
+  const point3D_t point3D_id =
+      reconstruction.AddPoint3D(Eigen::Vector3d::Zero(), Track());
+  ceres::Problem problem;
+  problem.AddResidualBlock(
+      new ceres::NormalPrior(Eigen::Matrix3d::Zero(), Eigen::Vector3d::Zero()),
+      nullptr,
+      reconstruction.Point3D(point3D_id).xyz.data());
+
+  BACovarianceOptions options;
+  options.params = BACovarianceOptions::Params::POINTS;
+  options.damping = 0;
+  EXPECT_FALSE(EstimateBACovarianceFromProblem(options, reconstruction, problem)
+                   .has_value());
+}
+
+TEST(BACovariance, PointsWithNonRefImages) {
+  Reconstruction reconstruction;
+  SyntheticDatasetOptions synthetic_dataset_options;
+  synthetic_dataset_options.num_cameras_per_rig = 2;
+  SynthesizeDataset(synthetic_dataset_options, &reconstruction);
+
+  BundleAdjustmentConfig config;
+  for (const auto& [image_id, _] : reconstruction.Images()) {
+    config.AddImage(image_id);
+  }
+  std::unique_ptr<CeresBundleAdjuster> bundle_adjuster =
+      CreateDefaultCeresBundleAdjuster(
+          BundleAdjustmentOptions(), config, reconstruction);
+
+  BACovarianceOptions options;
+  options.params = BACovarianceOptions::Params::POINTS;
+  const std::optional<BACovariance> ba_cov =
+      EstimateBACovariance(options, reconstruction, *bundle_adjuster);
+  ASSERT_TRUE(ba_cov.has_value());
+  EXPECT_TRUE(ba_cov->GetPointCov(reconstruction.Points3D().begin()->first)
+                  .has_value());
+}
+
+TEST(BACovariance, OtherParamsNotRequested) {
+  Eigen::Vector2d pose = Eigen::Vector2d::Zero();
+  Eigen::Vector2d other = Eigen::Vector2d::Zero();
+  ceres::Problem problem;
+  for (double* params : {pose.data(), other.data()}) {
+    problem.AddResidualBlock(new ceres::NormalPrior(Eigen::Matrix2d::Identity(),
+                                                    Eigen::Vector2d::Zero()),
                              nullptr,
                              params);
   }
-  problem.SetParameterBlockConstant(point);
+
   BACovarianceOptions options;
-  options.params = BACovarianceOptions::Params::POINTS;
-  options.damping = 0;
-  const auto empty =
-      EstimateBACovarianceFromProblem(options, reconstruction, problem);
-  ASSERT_TRUE(empty.has_value());
-  EXPECT_FALSE(empty->GetPointCov(point_id).has_value());
-  EXPECT_FALSE(empty->GetOtherParamsCov(other.data()).has_value());
-  EXPECT_EQ(counter.calls, 0);
-  EXPECT_TRUE(problem.IsParameterBlockConstant(point));
-  EXPECT_EQ(reconstruction.Point3D(point_id).xyz, Eigen::Vector3d(1, 2, 3));
-  EXPECT_EQ(other, Eigen::Vector3d(4, 5, 6));
-
-  // A subsequent nonempty request must still evaluate the real point block.
-  problem.SetParameterBlockVariable(point);
-  const auto populated =
-      EstimateBACovarianceFromProblem(options, reconstruction, problem);
-  ASSERT_TRUE(populated.has_value());
-  const auto point_cov = populated->GetPointCov(point_id);
-  ASSERT_TRUE(point_cov.has_value());
-  ExpectNearEigenMatrixXd(*point_cov, Eigen::Matrix3d::Identity(), 1e-12);
-  EXPECT_EQ(counter.calls, 1);
-  EXPECT_FALSE(populated->GetOtherParamsCov(other.data()).has_value());
-}
-
-struct LinearCovarianceCost {
-  template <typename T>
-  bool operator()(const T* pose,
-                  const T* other,
-                  const T* point,
-                  T* residuals) const {
-    residuals[0] = T(2) * pose[4] + T(3) * other[0] + point[0];
-    residuals[1] = T(3) * pose[5] + point[1];
-    residuals[2] = T(5) * other[0] + point[2];
-    residuals[3] = T(2) * point[0];
-    residuals[4] = T(3) * point[1];
-    residuals[5] = T(4) * point[2];
-    return true;
-  }
-};
-
-TEST(BACovariance, ReturnedCovarianceOwnsItsResults) {
-  // Columns are pose tx/ty, the other parameter, and point x/y/z.
-  Eigen::Matrix<double, 6, 6> jacobian;
-  jacobian << 2, 0, 3, 1, 0, 0, 0, 3, 0, 0, 1, 0, 0, 0, 5, 0, 0, 1, 0, 0, 0, 2,
-      0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 4;
-  const Eigen::Matrix<double, 6, 6> hessian = jacobian.transpose() * jacobian;
-  const Eigen::Matrix<double, 6, 6> expected = hessian.inverse();
-  const Eigen::Matrix3d expected_point =
-      hessian.bottomRightCorner<3, 3>().inverse();
-
-  for (const auto params : {BACovarianceOptions::Params::POINTS,
-                            BACovarianceOptions::Params::ALL}) {
-    SCOPED_TRACE(static_cast<int>(params));
-    Reconstruction reconstruction;
-    SyntheticDatasetOptions dataset;
-    dataset.num_rigs = 1;
-    dataset.num_cameras_per_rig = 1;
-    dataset.num_frames_per_rig = 1;
-    dataset.num_points3D = 1;
-    dataset.num_points2D_without_point3D = 0;
-    SynthesizeDataset(dataset, &reconstruction);
-    const image_t image_id = reconstruction.RegImageIds().front();
-    const point3D_t point_id = reconstruction.Points3D().begin()->first;
-    double* const pose =
-        reconstruction.Frame(reconstruction.Image(image_id).FrameId())
-            .RigFromWorld()
-            .params.data();
-    double* const point = reconstruction.Point3D(point_id).xyz.data();
-    double other = 0.25;
-    BACovarianceOptions options;
-    options.params = params;
-    options.damping = 0;
-    const auto covariance = [&]() {
-      ceres::Problem problem;
-      problem.AddResidualBlock(
-          new ceres::AutoDiffCostFunction<LinearCovarianceCost, 6, 7, 1, 3>(
-              new LinearCovarianceCost),
-          nullptr,
-          pose,
-          &other,
-          point);
-      SetManifold(&problem, pose, CreateSubsetManifold(7, {0, 1, 2, 3, 6}));
-      return EstimateBACovarianceFromProblem(options, reconstruction, problem);
-    }();
-    ASSERT_TRUE(covariance.has_value());
-
-    // The problem and its evaluation scratch are gone before any observation.
-    // The result's public readers must still return the known covariance.
-    const auto point_cov = covariance->GetPointCov(point_id);
-    ASSERT_TRUE(point_cov.has_value());
-    ExpectNearEigenMatrixXd(*point_cov, expected_point, 1e-12);
-    if (params == BACovarianceOptions::Params::ALL) {
-      const auto pose_cov = covariance->GetCamCovFromWorld(image_id);
-      const auto other_cov = covariance->GetOtherParamsCov(&other);
-      ASSERT_TRUE(pose_cov.has_value());
-      ASSERT_TRUE(other_cov.has_value());
-      ExpectNearEigenMatrixXd(*pose_cov, expected.topLeftCorner<2, 2>(), 1e-12);
-      ExpectNearEigenMatrixXd(*other_cov, expected.block<1, 1>(2, 2), 1e-12);
-    } else {
-      EXPECT_FALSE(covariance->GetCamCovFromWorld(image_id).has_value());
-      EXPECT_FALSE(covariance->GetOtherParamsCov(&other).has_value());
-    }
-  }
+  options.params = BACovarianceOptions::Params::POSES;
+  options.experimental_custom_poses = {{1, pose.data()}};
+  const std::optional<BACovariance> ba_cov =
+      EstimateBACovarianceFromProblem(options, Reconstruction(), problem);
+  ASSERT_TRUE(ba_cov.has_value());
+  EXPECT_TRUE(ba_cov->GetCamCovFromWorld(1).has_value());
+  EXPECT_FALSE(ba_cov->GetOtherParamsCov(other.data()).has_value());
 }
 
 struct BACovarianceTestOptions {
@@ -487,6 +423,53 @@ INSTANTIATE_TEST_SUITE_P(
           BACovarianceTestOptions test_options;
           return std::make_pair(options, test_options);
         }()));
+
+TEST(BACovariance, RejectsMetricScalePriors) {
+  Reconstruction reconstruction;
+  SyntheticDatasetOptions synthetic_options;
+  synthetic_options.num_rigs = 1;
+  synthetic_options.num_cameras_per_rig = 1;
+  synthetic_options.num_frames_per_rig = 4;
+  synthetic_options.num_points3D = 40;
+  synthetic_options.prior_position = true;
+  auto database = Database::Open(kInMemorySqliteDatabasePath);
+  SynthesizeDataset(synthetic_options, &reconstruction, database.get());
+
+  BundleAdjustmentConfig config;
+  for (const image_t image_id : reconstruction.RegImageIds()) {
+    config.AddImage(image_id);
+  }
+  BundleAdjustmentOptions ba_options;
+  ba_options.pose_prior.use_position = true;
+  BundleAdjustmentPriors priors;
+  priors.pose_priors = database->ReadAllPosePriors();
+  auto bundle_adjuster = CreateDefaultCeresBundleAdjuster(
+      ba_options, config, reconstruction, priors);
+  EXPECT_TRUE(bundle_adjuster->NormalizedFromMetric().has_value());
+  ASSERT_TRUE(bundle_adjuster->Solve()->IsSolutionUsable());
+
+  EXPECT_THAT(
+      [&]() {
+        EstimateBACovariance(
+            BACovarianceOptions(), reconstruction, *bundle_adjuster);
+      },
+      testing::ThrowsMessage<std::invalid_argument>(
+          testing::HasSubstr("metric-scale priors")));
+
+  // When use_position is enabled but no priors are active, the problem stays in
+  // the reconstruction frame and EstimateBACovariance succeeds once the gauge
+  // is fixed via constant poses.
+  const std::vector<frame_t> reg_frame_ids = reconstruction.RegFrameIds();
+  config.SetConstantRigFromWorldPose(reg_frame_ids[0]);
+  config.SetConstantRigFromWorldPose(reg_frame_ids[1]);
+  auto unnormalized_adjuster =
+      CreateDefaultCeresBundleAdjuster(ba_options, config, reconstruction);
+  EXPECT_FALSE(unnormalized_adjuster->NormalizedFromMetric().has_value());
+  ASSERT_TRUE(unnormalized_adjuster->Solve()->IsSolutionUsable());
+  EXPECT_TRUE(EstimateBACovariance(
+                  BACovarianceOptions(), reconstruction, *unnormalized_adjuster)
+                  .has_value());
+}
 
 }  // namespace
 }  // namespace colmap

@@ -7,75 +7,13 @@
 #include "colmap/math/math.h"
 #include "colmap/mvs/gpu_mat.h"
 #include "colmap/mvs/gpu_mat_prng.h"
-#include "colmap/mvs/patch_match_sampling.cuh"
-#include "colmap/mvs/patch_match_state_map.h"
-
-#include <array>
-#include <cstdint>
-#include <cstring>
-#include <utility>
-#include <vector>
 
 #include <gtest/gtest.h>
 
 namespace colmap {
 namespace mvs {
-namespace {
 
-class CudaTest : public ::testing::Test {
- protected:
-  void SetUp() override {
-    int num_devices = 0;
-    const cudaError_t status = cudaGetDeviceCount(&num_devices);
-    if (status == cudaErrorNoDevice || status == cudaErrorInsufficientDriver ||
-        (status == cudaSuccess && num_devices == 0)) {
-      GTEST_SKIP() << "CUDA device unavailable: " << cudaGetErrorString(status);
-    }
-    ASSERT_EQ(status, cudaSuccess) << cudaGetErrorString(status);
-  }
-};
-
-}  // namespace
-
-namespace {
-__global__ void CheckSourceSampling(int* errors) {
-  int failures = 0;
-  for (int i = 0; i < 3; ++i) {
-    const int stride = i == 0 ? 1 : (i == 1 ? 8 : 32);
-    float probs[96] = {};
-    failures += TransformPDFToCDF(probs, 3, stride);
-    failures += SampleSource(probs, 3, stride, FLT_EPSILON / 2) != -1;
-    failures += SampleSource(probs, 3, stride, 1.0f) != -1;
-    probs[stride] = 1.0f;
-    probs[2 * stride] = 3.0f;
-    failures += !TransformPDFToCDF(probs, 3, stride);
-    failures +=
-        probs[0] != 0.0f || probs[stride] != 0.25f || probs[2 * stride] != 1.0f;
-    failures += SampleSource(probs, 3, stride, FLT_EPSILON / 2) != 1;
-    failures += SampleSource(probs, 3, stride, 0.5f) != 2;
-    failures += SampleSource(probs, 3, stride, 1.0f) != 2;
-  }
-  float invalid[2] = {-1.0f, 1.0f};
-  failures += !TransformPDFToCDF(invalid, 2, 1);
-  failures += SampleSource(invalid, 2, 1, 0.5f) != -1;
-  invalid[0] = __int_as_float(0x7fc00000);
-  invalid[1] = 0.0f;
-  failures += !TransformPDFToCDF(invalid, 2, 1);
-  failures += SampleSource(invalid, 2, 1, 0.5f) != -1;
-  *errors = failures;
-}
-}  // namespace
-
-TEST_F(CudaTest, DeviceSupportAndLowerEndpoint) {
-  GpuMat<int> errors(1, 1);
-  CheckSourceSampling<<<1, 1>>>(errors.GetPtr());
-  CUDA_SYNC_AND_CHECK();
-  int actual = -1;
-  errors.CopyToHost(&actual, sizeof(actual));
-  EXPECT_EQ(actual, 0);
-}
-
-TEST_F(CudaTest, FillWithVector) {
+TEST(GpuMat, FillWithVector) {
   GpuMat<float> array(100, 100, 2);
   const std::vector<float> vector = {1.0f, 2.0f};
   array.FillWithVector(vector.data());
@@ -119,7 +57,7 @@ void TestTransposeImage(const size_t width,
   }
 }
 
-TEST_F(CudaTest, Transpose) {
+TEST(GpuMat, Transpose) {
   for (size_t w = 1; w <= 5; ++w) {
     for (size_t h = 1; h <= 5; ++h) {
       for (size_t d = 1; d <= 3; ++d) {
@@ -165,7 +103,7 @@ void TestFlipHorizontalImage(const size_t width,
   }
 }
 
-TEST_F(CudaTest, FlipHorizontal) {
+TEST(GpuMat, FlipHorizontal) {
   for (size_t w = 1; w <= 5; ++w) {
     for (size_t h = 1; h <= 5; ++h) {
       for (size_t d = 1; d <= 3; ++d) {
@@ -220,7 +158,7 @@ void TestRotateImage(const size_t width,
   }
 }
 
-TEST_F(CudaTest, Rotate) {
+TEST(GpuMat, Rotate) {
   for (size_t w = 1; w <= 5; ++w) {
     for (size_t h = 1; h <= 5; ++h) {
       for (size_t d = 1; d <= 3; ++d) {
@@ -234,172 +172,6 @@ TEST_F(CudaTest, Rotate) {
         TestRotateImage<double>(width, height, d);
       }
     }
-  }
-}
-
-TEST_F(CudaTest, RotateTileEdges) {
-  for (const size_t width : {1, 7, 31, 32, 33, 63, 65}) {
-    for (const size_t height : {1, 5, 31, 32, 33, 63, 65}) {
-      for (const size_t depth : {1, 3}) {
-        TestRotateImage<int8_t>(width, height, depth);
-        TestRotateImage<int16_t>(width, height, depth);
-        TestRotateImage<int32_t>(width, height, depth);
-        TestRotateImage<int64_t>(width, height, depth);
-        TestRotateImage<float>(width, height, depth);
-        TestRotateImage<double>(width, height, depth);
-      }
-    }
-  }
-}
-
-namespace {
-
-float FloatFromBits(const std::uint32_t bits) {
-  float value;
-  std::memcpy(&value, &bits, sizeof(value));
-  return value;
-}
-
-std::uint32_t FloatBits(const float value) {
-  std::uint32_t bits;
-  std::memcpy(&bits, &value, sizeof(bits));
-  return bits;
-}
-
-std::vector<float> StatePattern(const size_t width,
-                                const size_t height,
-                                const size_t sources,
-                                const size_t generation) {
-  const std::array<std::uint32_t, 8> bits = {0x00000000u,
-                                             0x80000000u,
-                                             0x7fc12345u,
-                                             0x00000001u,
-                                             0x807fffffu,
-                                             0x7f800000u,
-                                             0xff800000u,
-                                             0x3f000000u};
-  std::vector<float> values(width * height * sources);
-  for (size_t i = 0; i < values.size(); ++i) {
-    values[i] = FloatFromBits(bits[(i + generation * 3) % bits.size()]);
-  }
-  return values;
-}
-
-std::vector<float> RotateStateOnHost(const std::vector<float>& source,
-                                     const size_t width,
-                                     const size_t height,
-                                     const size_t sources) {
-  std::vector<float> output(source.size());
-  for (size_t s = 0; s < sources; ++s) {
-    for (size_t row = 0; row < height; ++row) {
-      for (size_t col = 0; col < width; ++col) {
-        output[s * width * height + (width - 1 - col) * height + row] =
-            source[s * width * height + row * width + col];
-      }
-    }
-  }
-  return output;
-}
-
-void UploadState(PatchMatchStateMap* output, const std::vector<float>& values) {
-  ASSERT_EQ(values.size(),
-            output->GetWidth() * output->GetHeight() * output->GetDepth());
-  ASSERT_EQ(cudaMemcpy2D(output->GetPtr(),
-                         output->GetPitch(),
-                         values.data(),
-                         output->GetWidth() * sizeof(float),
-                         output->GetWidth() * sizeof(float),
-                         output->GetHeight() * output->GetDepth(),
-                         cudaMemcpyHostToDevice),
-            cudaSuccess);
-}
-
-void ExpectStateBits(const PatchMatchStateMap& actual,
-                     const std::vector<float>& expected) {
-  const Mat<float> copied = actual.CopyToMat();
-  ASSERT_EQ(expected.size(),
-            actual.GetWidth() * actual.GetHeight() * actual.GetDepth());
-  for (size_t i = 0; i < expected.size(); ++i) {
-    EXPECT_EQ(FloatBits(copied.GetPtr()[i]), FloatBits(expected[i])) << i;
-  }
-}
-
-}  // namespace
-
-TEST_F(CudaTest, RotatesRawBitsWithStableCapacity) {
-  const std::vector<std::array<size_t, 3>> shapes = {
-      {1, 1, 1}, {1, 7, 3}, {9, 1, 2}, {3, 5, 4}, {129, 2, 3}};
-  for (const auto& shape : shapes) {
-    const size_t width = shape[0], height = shape[1], sources = shape[2];
-    PatchMatchStateMap first(width, height, sources);
-    PatchMatchStateMap second(width, height, sources);
-    PatchMatchStateMap* input = &first;
-    PatchMatchStateMap* output = &second;
-    const float* const first_ptr = first.GetPtr();
-    const float* const second_ptr = second.GetPtr();
-    const size_t capacity = first.GetCapacityBytes();
-    ASSERT_NE(first_ptr, second_ptr);
-    ASSERT_EQ(capacity, second.GetCapacityBytes());
-
-    std::vector<float> expected = StatePattern(width, height, sources, 0);
-    UploadState(input, expected);
-    size_t current_width = width, current_height = height;
-    for (int turn = 0; turn < 8; ++turn) {
-      SCOPED_TRACE(::testing::Message() << width << "x" << height << "x"
-                                        << sources << " turn=" << turn);
-      output->Reorient(current_height, current_width);
-      input->Rotate(output);
-      expected =
-          RotateStateOnHost(expected, current_width, current_height, sources);
-      ExpectStateBits(*output, expected);
-      std::swap(input, output);
-      std::swap(current_width, current_height);
-      EXPECT_EQ(first.GetPtr(), first_ptr);
-      EXPECT_EQ(second.GetPtr(), second_ptr);
-      EXPECT_EQ(first.GetCapacityBytes(), capacity);
-      EXPECT_EQ(second.GetCapacityBytes(), capacity);
-    }
-  }
-}
-
-TEST_F(CudaTest, ThreeOwnerDeadRoleCycle) {
-  constexpr size_t kWidth = 5, kHeight = 3, kSources = 4;
-  PatchMatchStateMap owner_a(kWidth, kHeight, kSources);
-  PatchMatchStateMap owner_b(kWidth, kHeight, kSources);
-  PatchMatchStateMap owner_c(kWidth, kHeight, kSources);
-  PatchMatchStateMap* selected = &owner_a;
-  PatchMatchStateMap* previous = &owner_b;
-  PatchMatchStateMap* cost = &owner_c;
-  const std::array<float*, 3> original_ptrs = {
-      owner_a.GetPtr(), owner_b.GetPtr(), owner_c.GetPtr()};
-  ASSERT_NE(original_ptrs[0], original_ptrs[1]);
-  ASSERT_NE(original_ptrs[0], original_ptrs[2]);
-  ASSERT_NE(original_ptrs[1], original_ptrs[2]);
-  previous->FillWithScalar(0.5f);
-  size_t width = kWidth, height = kHeight;
-  for (size_t turn = 0; turn < 8; ++turn) {
-    SCOPED_TRACE(turn);
-    const std::vector<float> selected_values =
-        StatePattern(width, height, kSources, turn);
-    const std::vector<float> cost_values =
-        StatePattern(width, height, kSources, turn + 1);
-    UploadState(selected, selected_values);
-    UploadState(cost, cost_values);
-    previous->Reorient(height, width);
-    selected->Rotate(previous);
-    selected->Reorient(height, width);
-    cost->Rotate(selected);
-    std::swap(cost, selected);
-    selected->Reorient(height, width);
-
-    ExpectStateBits(
-        *previous, RotateStateOnHost(selected_values, width, height, kSources));
-    ExpectStateBits(*cost,
-                    RotateStateOnHost(cost_values, width, height, kSources));
-    EXPECT_EQ(owner_a.GetPtr(), original_ptrs[0]);
-    EXPECT_EQ(owner_b.GetPtr(), original_ptrs[1]);
-    EXPECT_EQ(owner_c.GetPtr(), original_ptrs[2]);
-    std::swap(width, height);
   }
 }
 

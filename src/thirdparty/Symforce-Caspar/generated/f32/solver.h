@@ -170,12 +170,12 @@ public:
           pinhole_split_fixed_focal_fixed_principal_point_fixed_point_num_max,
       int device_id = 0);
 
-  // CUDA allocation ownership cannot be copied or moved.
+  // This class is managing cuda memory and cannot be copied.
   GraphSolver(const GraphSolver &) = delete;
   GraphSolver &operator=(const GraphSolver &) = delete;
 
-  GraphSolver(GraphSolver &&) = delete;
-  GraphSolver &operator=(GraphSolver &&) = delete;
+  GraphSolver(GraphSolver &&) = default;
+  GraphSolver &operator=(GraphSolver &&) = default;
 
   ~GraphSolver();
 
@@ -4042,7 +4042,6 @@ public:
   void SetPinholeSplitFixedFocalFixedPrincipalPointFixedPointNum(size_t num);
 
 private:
-  friend struct GraphSolverTestAccess;
   SolverParams<float> params_;
   int device_id_;
   uint8_t *origin_ptr_;
@@ -4156,11 +4155,10 @@ private:
   void DoUpdateStep();
   void DoUpdateRFirst();
   void DoUpdateR();
-  float DoRetractScore(float* predicted_decrease = nullptr);
+  float DoRetractScore();
   void DoBeta();
   void DoUpdateP();
   void DoUpdateMp();
-  void LaunchPredDecrease();
   float GetPredDecrease();
 
   float *marker__start_;

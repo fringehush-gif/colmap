@@ -6,14 +6,12 @@
 #include "colmap/mvs/image.h"
 #include "colmap/mvs/normal_map.h"
 #include "colmap/mvs/patch_match_options.h"
-#include "colmap/sensor/bitmap.h"
 #ifndef __CUDACC__
 #include "colmap/util/base_controller.h"
 #include "colmap/util/threading.h"
 #endif
 
 #include <filesystem>
-#include <functional>
 #include <memory>
 #include <vector>
 
@@ -23,7 +21,6 @@ namespace mvs {
 class ConsistencyGraph;
 class PatchMatchCuda;
 class Workspace;
-struct SparseSourceTestFailure;
 
 // This is a wrapper class around the actual PatchMatchCuda implementation. This
 // class is necessary to hide Cuda code from any boost or Eigen code, since
@@ -40,47 +37,8 @@ class PatchMatch {
     // Input images for the photometric consistency term.
     std::vector<Image>* images = nullptr;
 
-    // Optional source bitmap owners. Their actual payload is used by BOTH
-    // dense and sparse source upload. The reference keeps its independent
-    // bitmap. Callers must not mutate a retained payload through another alias
-    // until all consumers and the source bank have finished. A lease must pin
-    // the actual payload storage, not alias it from an unrelated lifetime
-    // token. Some workspaces return non-owning aliases, so non-null alone does
-    // not establish that the lease keeps the payload alive.
-    std::vector<std::shared_ptr<const Bitmap>>* source_bitmap_leases = nullptr;
-
-    const Bitmap& InputBitmap(const int image_idx) const {
-      const auto& image = images->at(image_idx);
-      if (source_bitmap_leases != nullptr && image_idx != ref_image_idx &&
-          image_idx >= 0 &&
-          static_cast<size_t>(image_idx) < source_bitmap_leases->size()) {
-        const auto& lease = source_bitmap_leases->at(image_idx);
-        if (lease != nullptr && lease.use_count() > 0 && lease->IsGrey() &&
-            static_cast<size_t>(lease->Width()) == image.GetWidth() &&
-            static_cast<size_t>(lease->Height()) == image.GetHeight())
-          return *lease;
-      }
-      return image.GetBitmap();
-    }
-
     // Input depth maps for the geometric consistency term.
     std::vector<DepthMap>* depth_maps = nullptr;
-
-    // Optional immutable source maps retained from Workspace leases. The
-    // reference depth remains in depth_maps because initialization owns it.
-    // As for source_bitmap_leases, the owner must retain the actual payload,
-    // and no mutable alias may change it during upload or use.
-    std::vector<std::shared_ptr<const DepthMap>>* source_depth_leases = nullptr;
-
-    const DepthMap& InputDepthMap(const int image_idx) const {
-      if (source_depth_leases != nullptr && image_idx != ref_image_idx &&
-          image_idx >= 0 &&
-          static_cast<size_t>(image_idx) < source_depth_leases->size()) {
-        const auto& lease = source_depth_leases->at(image_idx);
-        if (lease != nullptr && lease.use_count() > 0) return *lease;
-      }
-      return depth_maps->at(image_idx);
-    }
 
     // Input normal maps for the geometric consistency term.
     std::vector<NormalMap>* normal_maps = nullptr;
@@ -151,59 +109,10 @@ class PatchMatchController : public BaseController {
   void Run();
 
  private:
-  friend class PatchMatchControllerTestAccess;
-  // Caller-owned only through Run; no CLI/environment/global injection.
-  struct SparseTestHooks {
-    const SparseSourceTestFailure* failure = nullptr;
-    bool refuse_geometry_admission_once = false;
-    size_t geometry_fallback_entries = 0;
-    bool sparse_bank_at_work_stream_refusal = false;
-    struct MemoryQuery {
-      const char* phase;
-      size_t free_bytes, total_bytes;
-    };
-    std::vector<MemoryQuery> memory_queries;
-    std::vector<int> written_references;
-  };
-  SparseTestHooks* sparse_test_hooks_ = nullptr;
-
-  struct PreparedProblem {
-    bool valid = false;
-    PatchMatchOptions options;
-    PatchMatch::Problem problem;
-    std::vector<Image> images;
-    std::vector<std::shared_ptr<const Bitmap>> source_bitmap_leases;
-    std::vector<DepthMap> depth_maps;
-    std::vector<std::shared_ptr<const DepthMap>> source_depth_leases;
-    std::vector<NormalMap> normal_maps;
-    std::filesystem::path depth_path, normal_path, consistency_path;
-    PreparedProblem() = default;
-    PreparedProblem(const PreparedProblem&) = delete;
-    PreparedProblem& operator=(const PreparedProblem&) = delete;
-  };
-
   void ReadWorkspace();
   void ReadProblems();
   void ReadGpuIndices();
-  bool PrepareProblem(const PatchMatchOptions& options,
-                      size_t problem_idx,
-                      PreparedProblem* prepared,
-                      bool retain_sparse_sources = false);
-  static void PublishOutput(
-      const PreparedProblem& prepared,
-      const std::function<void(const std::filesystem::path&)>& write_output);
-  static void WriteOutput(const PreparedProblem& prepared,
-                          const PatchMatch& patch_match);
-#ifndef COLMAP_HIP_ENABLED
-  static void WriteOutput(const PreparedProblem& prepared,
-                          const PatchMatchCuda& patch_match);
-#endif
   void ProcessProblem(const PatchMatchOptions& options, size_t problem_idx);
-  void ProcessProblemPair(const PatchMatchOptions& options,
-                          size_t first_problem_idx,
-                          size_t second_problem_idx);
-  void ProcessProblemBatch(const PatchMatchOptions& options,
-                           const std::vector<size_t>& problem_indices);
 
   const PatchMatchOptions options_;
   const std::filesystem::path workspace_path_;

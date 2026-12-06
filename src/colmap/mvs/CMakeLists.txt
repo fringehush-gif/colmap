@@ -6,9 +6,6 @@ COLMAP_ADD_LIBRARY(
     NAME colmap_mvs
     SRCS
         advancing_front_meshing.h advancing_front_meshing.cc
-        bounded_workspace.h bounded_workspace.cc
-        sparse_depth.h
-        immutable_map_pool.h
         consistency_graph.h consistency_graph.cc
         delaunay_meshing.h delaunay_meshing.cc
         depth_map.h depth_map.cc
@@ -21,7 +18,6 @@ COLMAP_ADD_LIBRARY(
         normal_map.h normal_map.cc
         patch_match_options.h patch_match_options.cc
         texture_mapping.h texture_mapping.cc
-        transient_pins.h
         workspace.h workspace.cc
     PUBLIC_LINK_LIBS
         colmap_util
@@ -30,7 +26,6 @@ COLMAP_ADD_LIBRARY(
         colmap_math
         colmap_sensor
         colmap_image
-        OpenImageIO::OpenImageIO
         colmap_poisson_recon
         Eigen3::Eigen
 )
@@ -51,12 +46,6 @@ COLMAP_ADD_TEST(
     SRCS depth_map_test.cc
     LINK_LIBS colmap_mvs
 )
-COLMAP_ADD_TEST(
-    NAME exact_depth_state_test
-    SRCS exact_depth_state_test.cc
-    LINK_LIBS colmap_mvs
-)
-
 COLMAP_ADD_TEST(
     NAME fusion_test
     SRCS fusion_test.cc
@@ -82,10 +71,6 @@ COLMAP_ADD_TEST(
     SRCS poisson_meshing_test.cc
     LINK_LIBS colmap_mvs
 )
-# The test directly includes Poisson's OpenMP-dependent ThreadPool header.
-if(TESTS_ENABLED AND OPENMP_FOUND)
-    target_link_libraries(colmap_mvs_poisson_meshing_test OpenMP::OpenMP_CXX)
-endif()
 COLMAP_ADD_TEST(
     NAME delaunay_meshing_test
     SRCS delaunay_meshing_test.cc
@@ -107,11 +92,6 @@ COLMAP_ADD_TEST(
     LINK_LIBS colmap_mvs
 )
 COLMAP_ADD_TEST(
-    NAME patch_match_io_test
-    SRCS patch_match_io_test.cc
-    LINK_LIBS colmap_mvs
-)
-COLMAP_ADD_TEST(
     NAME texture_mapping_test
     SRCS texture_mapping_test.cc
     LINK_LIBS colmap_mvs
@@ -130,142 +110,12 @@ if(CUDA_ENABLED)
             gpu_mat_ref_image.h gpu_mat_ref_image.cu
             patch_match.h patch_match.cc
             patch_match_cuda.h patch_match_cuda.cu
-            patch_match_sampling.cuh
-            patch_match_source_array.h patch_match_source_array.cc
-            patch_match_state_map.h
-            patch_match_hmm_checkpoint.h
-            patch_match_rng_perimeter.h
-            packed_consistency_mask.h
         PUBLIC_LINK_LIBS
             colmap_mvs
             colmap_util_cuda
             CUDA::cudart
             CUDA::curand
     )
-
-    if(NOT HIP_ENABLED)
-        include(CheckCXXSourceCompiles)
-        include(CMakePushCheckState)
-        cmake_push_check_state(RESET)
-        set(CMAKE_REQUIRED_LIBRARIES CUDA::cudart)
-        set(_colmap_try_compile_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
-        set(CMAKE_TRY_COMPILE_TARGET_TYPE EXECUTABLE)
-        # Refresh on reconfiguration so a changed toolkit cannot retain admission.
-        unset(COLMAP_CUDA_SPARSE_ARRAY_API CACHE)
-        check_cxx_source_compiles([=[
-            #define CUDA_API_PER_THREAD_DEFAULT_STREAM 1
-            #include <cuda_runtime_api.h>
-            #include <cuda.h>
-            #include <cudaTypedefs.h>
-            static_assert(sizeof(PFN_cuMemCreate_v10020) +
-                          sizeof(PFN_cuMemRelease_v10020) +
-                          sizeof(PFN_cuMemGetAllocationGranularity_v10020) +
-                          sizeof(PFN_cuMemMapArrayAsync_v11010) > 0, "Sparse APIs");
-            int main() {
-                CUmemAllocationProp allocation = {};
-                allocation.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-                allocation.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-                allocation.location.id = 0;
-                allocation.allocFlags.usage = CU_MEM_CREATE_USAGE_TILE_POOL;
-                CUarrayMapInfo mapping = {};
-                mapping.resourceType = CU_RESOURCE_TYPE_ARRAY;
-                mapping.resource.array = nullptr;
-                mapping.subresourceType = CU_ARRAY_SPARSE_SUBRESOURCE_TYPE_SPARSE_LEVEL;
-                mapping.subresource.sparseLevel.layer = 0;
-                mapping.subresource.sparseLevel.extentWidth = 1;
-                mapping.subresource.sparseLevel.extentHeight = 1;
-                mapping.subresource.sparseLevel.extentDepth = 1;
-                mapping.memOperationType = CU_MEM_OPERATION_TYPE_MAP;
-                mapping.memOperationType = CU_MEM_OPERATION_TYPE_UNMAP;
-                mapping.memHandleType = CU_MEM_HANDLE_TYPE_GENERIC;
-                mapping.memHandle.memHandle = 0;
-                mapping.offset = 0;
-                mapping.deviceBitMask = 1;
-                (void)CU_MEM_ALLOC_GRANULARITY_MINIMUM;
-                cudaDeviceProp device = {};
-                (void)allocation;
-                (void)mapping;
-                (void)device.sparseCudaArraySupported;
-                (void)(cudaArrayLayered | cudaArraySparse);
-                cudaArraySparseProperties sparse = {};
-                sparse.tileExtent.width = 1;
-                sparse.tileExtent.height = 1;
-                sparse.tileExtent.depth = 1;
-                sparse.miptailSize = 0;
-                void* address = nullptr;
-                cudaDriverEntryPointQueryResult query = cudaDriverEntryPointSymbolNotFound;
-                if (cudaGetDriverEntryPointByVersion("cuMemMapArrayAsync", &address,
-                        11010, cudaEnableLegacyStream, &query) != cudaSuccess) return 1;
-                return static_cast<int>(cudaArrayGetSparseProperties(&sparse, nullptr));
-            }
-        ]=] COLMAP_CUDA_SPARSE_ARRAY_API)
-        if(_colmap_try_compile_type)
-            set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_colmap_try_compile_type}")
-        else()
-            unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
-        endif()
-        unset(_colmap_try_compile_type)
-        cmake_pop_check_state()
-        if(COLMAP_CUDA_SPARSE_ARRAY_API)
-            set_property(SOURCE patch_match_source_array.cc APPEND PROPERTY
-                COMPILE_DEFINITIONS COLMAP_SPARSE_SOURCE_RUNTIME=1)
-        endif()
-
-        COLMAP_ADD_TEST(
-            NAME patch_match_cuda_test
-            SRCS patch_match_cuda_test.cc
-            LINK_LIBS colmap_mvs_cuda
-        )
-        COLMAP_ADD_TEST(
-            NAME patch_match_source_depth_lease_test
-            SRCS patch_match_source_depth_lease_test.cc
-            LINK_LIBS colmap_mvs_cuda
-        )
-        if(TESTS_ENABLED)
-            set_tests_properties(mvs/patch_match_cuda_test PROPERTIES TIMEOUT 120)
-        endif()
-
-        # GNU --wrap must reach CudaSafeCall in the static utility library.
-        if(TESTS_ENABLED AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
-           AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT BUILD_SHARED_LIBS)
-            target_compile_definitions(colmap_mvs_patch_match_cuda_test PRIVATE
-                COLMAP_TEST_CUDA_ALLOCATION_WRAPPING=1)
-            target_link_options(colmap_mvs_patch_match_cuda_test PRIVATE
-                "LINKER:--wrap=cudaMemGetInfo"
-                "LINKER:--wrap=cudaMalloc"
-                "LINKER:--wrap=cudaMallocPitch"
-                "LINKER:--wrap=cudaMalloc3DArray"
-                "LINKER:--wrap=cudaFree"
-                "LINKER:--wrap=cudaFreeArray"
-                "LINKER:--wrap=cudaStreamCreateWithFlags"
-                "LINKER:--wrap=cudaStreamDestroy"
-                "LINKER:--wrap=cudaPeekAtLastError"
-                "LINKER:--wrap=cudaGetLastError")
-            COLMAP_ADD_TEST(
-                NAME cuda_texture_constructor_test
-                SRCS cuda_texture_constructor_test.cc
-                LINK_LIBS colmap_util_cuda
-            )
-            target_link_options(colmap_mvs_cuda_texture_constructor_test PRIVATE
-                "LINKER:--wrap=cudaMemcpy3D"
-                "LINKER:--wrap=cudaMemcpy2D"
-                "LINKER:--wrap=cudaMemset"
-                "LINKER:--wrap=cudaPeekAtLastError"
-                "LINKER:--wrap=cudaGetLastError"
-                "LINKER:--wrap=cudaMallocPitch"
-                "LINKER:--wrap=cudaMalloc"
-                "LINKER:--wrap=cudaFree"
-                "LINKER:--wrap=cudaCreateChannelDesc"
-                "LINKER:--wrap=cudaMalloc3DArray"
-                "LINKER:--wrap=cudaCreateTextureObject"
-                "LINKER:--wrap=cudaFreeArray"
-                "LINKER:--wrap=cudaDestroyTextureObject"
-                "LINKER:--wrap=cudaGetErrorString"
-            )
-            set_tests_properties(mvs/cuda_texture_constructor_test
-                PROPERTIES TIMEOUT 15)
-        endif()
-    endif()
 
     # Work around NVCC miscompilation on Blackwell GPUs (sm_100+).
     # The PatchMatch kernels are miscompiled at -O2/-O3 when generating native
@@ -399,12 +249,7 @@ if(CUDA_ENABLED)
 
     COLMAP_ADD_TEST(
         NAME gpu_mat_test
-        SRCS gpu_mat_test.cu gpu_mat_copy_test.cc
-        LINK_LIBS colmap_mvs_cuda
-    )
-    COLMAP_ADD_TEST(
-        NAME cuda_texture_host_slices_test
-        SRCS cuda_texture_host_slices_test.cu
+        SRCS gpu_mat_test.cu
         LINK_LIBS colmap_mvs_cuda
     )
 endif()
@@ -424,12 +269,6 @@ if(HIP_ENABLED)
             gpu_mat_ref_image.h gpu_mat_ref_image.cu
             patch_match.h patch_match.cc
             patch_match_cuda.h patch_match_cuda.cu
-            patch_match_sampling.cuh
-            patch_match_source_array.h patch_match_source_array.cc
-            patch_match_state_map.h
-            patch_match_hmm_checkpoint.h
-            patch_match_rng_perimeter.h
-            packed_consistency_mask.h
         PUBLIC_LINK_LIBS
             colmap_mvs
             colmap_util_cuda
@@ -446,7 +285,7 @@ if(HIP_ENABLED)
 
     COLMAP_ADD_TEST(
         NAME gpu_mat_test
-        SRCS gpu_mat_test.cu gpu_mat_copy_test.cc
+        SRCS gpu_mat_test.cu
         LINK_LIBS colmap_mvs_cuda
     )
     set_source_files_properties(gpu_mat_test.cu PROPERTIES LANGUAGE HIP)

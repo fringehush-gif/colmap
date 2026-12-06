@@ -28,26 +28,6 @@ DAMAGE.
 
 namespace PLY
 {
-	// Own the buffer until after the file is closed, including on exceptions.
-	struct BufferedPlyWriter
-	{
-		std::vector< char > buffer;
-		std::unique_ptr< PlyFile > file;
-		explicit BufferedPlyWriter( PlyFile *ply ) : file(ply)
-		{
-			try { buffer.resize( 64 * 1024 ); }
-			catch( const std::bad_alloc & ) { /* Buffering is optional. */ }
-			if( !buffer.empty() ) setvbuf( file->fp , buffer.data() , _IOFBF , buffer.size() );
-		}
-		void close( const std::string &fileName )
-		{
-			FILE *fp = file->fp;
-			const bool failed = ferror( fp )!=0;
-			file->fp = NULL;
-			const int result = fclose( fp );
-			if( failed || result!=0 ) MK_THROW( "Failed to finish writing ply file: " , fileName );
-		}
-	};
 	inline int DefaultFileType( void ){ return PLY_ASCII; }
 
 	template<> inline int Type<          int  >( void ){ return PLY_INT   ; }
@@ -89,7 +69,7 @@ namespace PLY
 		std::vector< std::string > elist;
 		float version;
 
-		std::unique_ptr< PlyFile > ply( PlyFile::Read( fileName , elist , fileType , version ) );
+		PlyFile *ply = PlyFile::Read( fileName , elist , fileType , version );
 		if( !ply ) MK_THROW( "Could not open ply file for reading: " , fileName );
 
 		elems.resize( elist.size() );
@@ -102,7 +82,7 @@ namespace PLY
 		comments.resize( ply->comments.size() );
 		for( int i=0 ; i<ply->comments.size() ; i++ ) comments[i] = ply->comments[i];
 
-		return ply.release();
+		return ply;
 	}
 
 	inline PlyFile *WriteHeader( std::string fileName , int fileType , const std::vector< std::tuple< std::string , size_t , std::vector< PlyProperty > > > &elems , const std::vector< std::string > &comments )
@@ -147,7 +127,7 @@ namespace PLY
 		std::vector< std::string > elist;
 		float version;
 
-		std::unique_ptr< PlyFile > ply( PlyFile::Read( fileName , elist , fileType , version ) );
+		PlyFile *ply = PlyFile::Read( fileName , elist , fileType , version );
 		if( !ply ) MK_THROW( "could not create read ply file: " , fileName );
 
 		for( int i=0 ; i<(int)elist.size() ; i++ ) if( elist[i]=="vertex" ) for( unsigned int j=0 ; j<vFactory.plyReadNum() ; j++ )
@@ -158,6 +138,7 @@ namespace PLY
 			readFlags[j] = ( ply->get_property( elist[i] , &prop )!=0 );
 		}
 
+		delete ply;
 		return fileType;
 	}
 
@@ -168,7 +149,7 @@ namespace PLY
 		std::vector< std::string > elist;
 		float version;
 
-		std::unique_ptr< PlyFile > ply( PlyFile::Read( fileName, elist, fileType, version ) );
+		PlyFile *ply = PlyFile::Read( fileName, elist, fileType, version );
 		if( !ply ) MK_THROW( "Failed to open ply file for reading: " , fileName );
 
 		std::vector< PlyProperty > plist = ply->get_element_description( "vertex" , vNum );
@@ -187,6 +168,7 @@ namespace PLY
 			}
 			if( !found ) unprocessedProperties.push_back( plist[i] );
 		}
+		delete ply;
 		return fileType;
 	}
 	template< typename VertexFactory >
@@ -202,11 +184,12 @@ namespace PLY
 		std::vector< std::string > elist;
 		float version;
 
-		std::unique_ptr< PlyFile > ply( PlyFile::Read( fileName, elist, fileType, version ) );
+		PlyFile *ply = PlyFile::Read( fileName, elist, fileType, version );
 		if( !ply ) MK_THROW( "Failed to open ply file for reading: " , fileName );
 
 		std::vector< PlyProperty > plist = ply->get_element_description( "vertex" , vNum );
 		for( int i=0 ; i<plist.size() ; i++ ) properties.push_back( plist[i] );
+		delete ply;
 		return fileType;
 	}
 
@@ -222,7 +205,7 @@ namespace PLY
 		std::vector< std::string > elist;
 		float version;
 
-		std::unique_ptr< PlyFile > ply( PlyFile::Read( fileName , elist , file_type , version ) );
+		PlyFile *ply = PlyFile::Read( fileName , elist , file_type , version );
 		if( !ply ) MK_THROW( "Could not create ply file for reading: " , fileName );
 
 		comments.reserve( comments.size() + ply->comments.size() );
@@ -273,6 +256,7 @@ namespace PLY
 			else ply->get_other_element( elem_name , num_elems );
 		}  // for each type of element
 
+		delete ply;
 	}
 
 	template< typename VertexFactory , typename Index >
@@ -281,7 +265,7 @@ namespace PLY
 		std::vector< std::string > elist;
 		float version;
 
-		std::unique_ptr< PlyFile > ply( PlyFile::Read( fileName , elist , file_type , version ) );
+		PlyFile *ply = PlyFile::Read( fileName , elist , file_type , version );
 		if( !ply ) MK_THROW( "Could not create ply file for reading: " , fileName );
 
 		comments.reserve( comments.size() + ply->comments.size() );
@@ -318,39 +302,21 @@ namespace PLY
 			}
 			else if( elem_name=="face" )
 			{
-				const PlyProperty *faceProperty = nullptr;
-				for( const PlyProperty &prop : plist ) if( prop.name=="vertex_indices" )
-				{
-					faceProperty = &prop;
-					break;
-				}
-				if( !faceProperty ) for( const PlyProperty &prop : plist ) if( prop.name=="vertex_index" )
-				{
-					faceProperty = &prop;
-					break;
-				}
-				if( num_elems && ( !faceProperty || !faceProperty->is_list ) ) MK_THROW( "Could not read face vertex indices" );
-				if( faceProperty )
-				{
-					PlyProperty prop = Face< Index >::Properties[0];
-					prop.name = faceProperty->name;
-					ply->get_property( elem_name , &prop );
-				}
+				ply->get_property( elem_name , Face< Index >::Properties );
 				polygons.resize( num_elems );
 				for( size_t j=0 ; j<num_elems ; j++ )
 				{
-					Face< Index > ply_face{};
-					auto dispose = []( Face< Index > *face ){ free( face->vertices ); };
-					// The guard frees only the parser-owned vertices, never the stack face.
-					std::unique_ptr< Face< Index > , decltype(dispose) > faceGuard( &ply_face , dispose );
+					Face< Index > ply_face;
 					ply->get_element( (void *)&ply_face );
 					polygons[j].resize( ply_face.nr_vertices );
 					for( unsigned int k=0 ; k<ply_face.nr_vertices ; k++ ) polygons[j][k] = ply_face.vertices[k];
+					free( ply_face.vertices );
 				}  // for, read faces
 			}  // if face
 			else ply->get_other_element( elem_name , num_elems );
 		}  // for each type of element
 
+		delete ply;
 	}
 
 	template< typename VertexFactory , typename Index , bool UseCharIndex >
@@ -362,7 +328,6 @@ namespace PLY
 		std::vector< std::string > elem_names = { std::string( "vertex" ) , std::string( "face" ) };
 		PlyFile *ply = PlyFile::Write( fileName , elem_names , file_type , version );
 		if( !ply ) MK_THROW( "Could not create ply file for writing: " , fileName );
-		BufferedPlyWriter writer( ply );
 
 		//
 		// describe vertex and face properties
@@ -418,7 +383,7 @@ namespace PLY
 		}
 
 		delete[] ply_face.vertices;
-		writer.close( fileName );
+		delete ply;
 	}
 
 	template< typename VertexFactory , typename Index , class Real , int Dim , typename OutputIndex , bool UseCharIndex >
@@ -434,7 +399,6 @@ namespace PLY
 		std::vector< std::string > elem_names = { std::string( "vertex" ) , std::string( "face" ) };
 		PlyFile *ply = PlyFile::Write( fileName , elem_names , file_type , version );
 		if( !ply ) MK_THROW( "Could not create ply file for writing: " , fileName );
-		BufferedPlyWriter writer( ply );
 
 		vertexStream.reset();
 		polygonStream.reset();
@@ -483,7 +447,6 @@ namespace PLY
 
 		// write faces
 		std::vector< Index > polygon;
-		std::vector< OutputIndex > outputPolygon;
 		ply->put_element_setup( "face" );
 		for( size_t i=0 ; i<polygonNum ; i++ )
 		{
@@ -493,14 +456,14 @@ namespace PLY
 			Face< OutputIndex > ply_face;
 			if( !polygonStream.read( polygon ) ) MK_THROW( "Failed to read polygon " , i , " / " , polygonNum ); 
 			ply_face.nr_vertices = int( polygon.size() );
-			outputPolygon.resize( polygon.size() );
-			ply_face.vertices = outputPolygon.data();
+			ply_face.vertices = new OutputIndex[ polygon.size() ];
 			for( int j=0 ; j<int(polygon.size()) ; j++ ) ply_face.vertices[j] = (OutputIndex)polygon[j];
 			ply->put_element( (void *)&ply_face );
+			delete[] ply_face.vertices;
 		}  // for, write faces
 
 
-		writer.close( fileName );
+		delete ply;
 	}
 
 	template< typename VertexFactory , typename Index , class Real , int Dim , typename OutputIndex >
@@ -516,7 +479,6 @@ namespace PLY
 		std::vector< std::string > elem_names = { std::string( "vertex" ) , std::string( "edge" ) };
 		PlyFile *ply = PlyFile::Write( fileName , elem_names , file_type , version );
 		if( !ply ) MK_THROW( "Could not create ply file for writing: " , fileName );
-		BufferedPlyWriter writer( ply );
 
 		vertexStream.reset();
 		edgeStream.reset();
@@ -579,6 +541,6 @@ namespace PLY
 			ply->put_element( (void *)&ply_edge );
 		}  // for, write edges
 
-		writer.close( fileName );
+		delete ply;
 	}
 }

@@ -9,12 +9,9 @@
 #include "colmap/util/testing.h"
 
 #include <filesystem>
-#include <memory>
-#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
-#include <vector>
 
 #include <Eigen/Geometry>
 #include <gmock/gmock.h>
@@ -90,138 +87,6 @@ TEST_P(ParameterizedDatabaseTests, TransactionMultiThreaded) {
   for (auto& thread : threads) {
     thread.join();
   }
-}
-
-void WriteSavepointTestCamera(Database& database, camera_t camera_id) {
-  const Camera camera = Camera::CreateFromModelId(
-      camera_id, CameraModelId::kSimplePinhole, 1.0, 1, 1);
-  EXPECT_EQ(database.WriteCamera(camera, /*use_camera_id=*/true), camera_id);
-}
-
-TEST(DatabaseSavepoint, TopLevelReleaseAndRollback) {
-  auto database = OpenSqliteDatabase(kInMemorySqliteDatabasePath);
-  {
-    auto savepoint = database->CreateSavepoint();
-    WriteSavepointTestCamera(*database, 1);
-    savepoint->Release();
-    EXPECT_THROW(savepoint->Release(), std::exception);
-  }
-  EXPECT_TRUE(database->ExistsCamera(1));
-
-  {
-    auto savepoint = database->CreateSavepoint();
-    WriteSavepointTestCamera(*database, 2);
-    savepoint->Rollback();
-    EXPECT_THROW(savepoint->Rollback(), std::exception);
-  }
-  EXPECT_TRUE(database->ExistsCamera(1));
-  EXPECT_FALSE(database->ExistsCamera(2));
-}
-
-TEST(DatabaseSavepoint, InvalidatedScopeReportsReleaseAndRollbackErrors) {
-  auto database = OpenSqliteDatabase(kInMemorySqliteDatabasePath);
-  {
-    auto savepoint = database->CreateSavepoint();
-    WriteSavepointTestCamera(*database, 1);
-    // Deliberately end the underlying SQLite transaction outside the
-    // savepoint owner. The write is committed, so neither close operation can
-    // claim to roll it back.
-    database->EndTransaction();
-    EXPECT_THROW(savepoint->Release(), std::runtime_error);
-  }
-  EXPECT_TRUE(database->ExistsCamera(1));
-
-  {
-    auto savepoint = database->CreateSavepoint();
-    WriteSavepointTestCamera(*database, 2);
-    database->EndTransaction();
-    EXPECT_THROW(savepoint->Rollback(), std::runtime_error);
-  }
-  EXPECT_TRUE(database->ExistsCamera(1));
-  EXPECT_TRUE(database->ExistsCamera(2));
-}
-
-TEST(DatabaseSavepoint, CleanupReportsFailureWithoutReplacingOriginalError) {
-  auto database = OpenSqliteDatabase(kInMemorySqliteDatabasePath);
-  testing::internal::CaptureStderr();
-  std::string original_message;
-  try {
-    auto savepoint = database->CreateSavepoint();
-    EXPECT_NE(savepoint, nullptr);
-    // Invalidate the SQL scope, then make cleanup run during exception unwind.
-    database->EndTransaction();
-    throw std::runtime_error("original operation failure");
-  } catch (const std::runtime_error& error) {
-    original_message = error.what();
-  } catch (...) {
-    testing::internal::GetCapturedStderr();
-    throw;
-  }
-  const std::string diagnostic = testing::internal::GetCapturedStderr();
-  EXPECT_EQ(original_message, "original operation failure");
-  EXPECT_NE(diagnostic.find("database recovery is unconfirmed"),
-            std::string::npos);
-}
-
-TEST(DatabaseSavepoint, ExceptionScopeRollsBack) {
-  auto database = OpenSqliteDatabase(kInMemorySqliteDatabasePath);
-  EXPECT_THROW(
-      {
-        auto savepoint = database->CreateSavepoint();
-        WriteSavepointTestCamera(*database, 1);
-        throw std::runtime_error("test failure after write");
-      },
-      std::runtime_error);
-  EXPECT_FALSE(database->ExistsCamera(1));
-}
-
-TEST(DatabaseSavepoint, CallerTransactionPreservesOuterWrites) {
-  auto database = OpenSqliteDatabase(kInMemorySqliteDatabasePath);
-  {
-    DatabaseTransaction outer(database.get());
-    WriteSavepointTestCamera(*database, 1);
-    {
-      auto savepoint = database->CreateSavepoint();
-      WriteSavepointTestCamera(*database, 2);
-      savepoint->Release();
-    }
-    EXPECT_THROW(
-        {
-          auto savepoint = database->CreateSavepoint();
-          WriteSavepointTestCamera(*database, 3);
-          throw std::runtime_error("inner failure");
-        },
-        std::runtime_error);
-    EXPECT_TRUE(database->ExistsCamera(1));
-    EXPECT_TRUE(database->ExistsCamera(2));
-    EXPECT_FALSE(database->ExistsCamera(3));
-  }
-  EXPECT_TRUE(database->ExistsCamera(1));
-  EXPECT_TRUE(database->ExistsCamera(2));
-  EXPECT_FALSE(database->ExistsCamera(3));
-}
-
-TEST(DatabaseSavepoint, NestedReleaseCanBeUndoneByOuterRollback) {
-  auto database = OpenSqliteDatabase(kInMemorySqliteDatabasePath);
-  auto outer = database->CreateSavepoint();
-  WriteSavepointTestCamera(*database, 1);
-  {
-    auto inner = database->CreateSavepoint();
-    WriteSavepointTestCamera(*database, 2);
-    inner->Release();
-  }
-  EXPECT_TRUE(database->ExistsCamera(2));
-  outer->Rollback();
-  EXPECT_FALSE(database->ExistsCamera(1));
-  EXPECT_FALSE(database->ExistsCamera(2));
-}
-
-TEST(DatabaseSavepoint, UnsupportedBaseAndClosedConnection) {
-  auto database = OpenSqliteDatabase(kInMemorySqliteDatabasePath);
-  EXPECT_THROW(database->Database::CreateSavepoint(), std::runtime_error);
-  EXPECT_EQ(database->NumCameras(), 0);
-  database->Close();
-  EXPECT_THROW(database->CreateSavepoint(), std::exception);
 }
 
 TEST_P(ParameterizedDatabaseTests, Empty) {
@@ -1236,6 +1101,32 @@ TEST_P(ParameterizedDatabaseTests, Merge) {
   EXPECT_EQ(merged_database->NumMatches(), 0);
 }
 
+TEST_P(ParameterizedDatabaseTests, MergePreservesFeatureRecordPresence) {
+  const Camera camera = Camera::CreateFromModelId(
+      kInvalidCameraId, CameraModelId::kSimplePinhole, 1.0, 1, 1);
+  const auto database1 = GetParam()(kInMemorySqliteDatabasePath);
+  Image image1;
+  image1.SetCameraId(database1->WriteCamera(camera));
+  image1.SetName("no_features");
+  database1->WriteImage(image1);
+  const auto database2 = GetParam()(kInMemorySqliteDatabasePath);
+  Image image2;
+  image2.SetCameraId(database2->WriteCamera(camera));
+  image2.SetName("empty_keypoints");
+  database2->WriteKeypoints(database2->WriteImage(image2), FeatureKeypoints());
+
+  const auto merged_database = GetParam()(kInMemorySqliteDatabasePath);
+  Database::Merge(*database1, *database2, merged_database.get());
+  const image_t merged_image_id1 =
+      merged_database->ReadImageWithName("no_features").value().ImageId();
+  const image_t merged_image_id2 =
+      merged_database->ReadImageWithName("empty_keypoints").value().ImageId();
+  EXPECT_FALSE(merged_database->ExistsKeypoints(merged_image_id1));
+  EXPECT_FALSE(merged_database->ExistsDescriptors(merged_image_id1));
+  EXPECT_TRUE(merged_database->ExistsKeypoints(merged_image_id2));
+  EXPECT_FALSE(merged_database->ExistsDescriptors(merged_image_id2));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     DatabaseTests,
     ParameterizedDatabaseTests,
@@ -1601,117 +1492,6 @@ TEST(Database, RejectsNegativeCameraDimensions) {
 
   auto database = Database::Open(database_path);
   EXPECT_THROW(database->ReadCamera(camera_id), std::invalid_argument);
-}
-
-std::vector<CameraModelId> RegisteredCameraModelIds() {
-  return {
-#define CAMERA_MODEL_CASE(CameraModel) CameraModel::model_id,
-      CAMERA_MODEL_CASES
-#undef CAMERA_MODEL_CASE
-  };
-}
-
-TEST(Database, CameraParameterBytesMatchRegisteredModels) {
-  auto database = OpenSqliteDatabase(kInMemorySqliteDatabasePath);
-  for (const CameraModelId model_id : RegisteredCameraModelIds()) {
-    SCOPED_TRACE(CameraModelIdToName(model_id));
-    Camera camera =
-        Camera::CreateFromModelId(kInvalidCameraId, model_id, 100.0, 640, 480);
-    camera.source = CameraSource::USER;
-    camera.camera_id = database->WriteCamera(camera);
-    ASSERT_EQ(camera.params.size(), CameraModelNumParams(model_id));
-    EXPECT_EQ(database->ReadCamera(camera.camera_id), camera);
-    EXPECT_EQ(database->ReadCamera(camera.camera_id, CameraSource::USER),
-              camera);
-    EXPECT_EQ(
-        database->ReadAllCameraSources(camera.camera_id).at(CameraSource::USER),
-        camera);
-  }
-  EXPECT_EQ(database->ReadAllCameras().size(),
-            RegisteredCameraModelIds().size());
-}
-
-// Qualify malformed rows only against production with the exact-byte guard.
-TEST(Database, RejectsCameraParameterByteCountAndReusesStatements) {
-  const auto database_path = CreateTestDir() / "camera_parameter_bytes.db";
-  for (const CameraModelId model_id : RegisteredCameraModelIds()) {
-    SCOPED_TRACE(CameraModelIdToName(model_id));
-    Camera camera = Camera::CreateFromModelId(1, model_id, 100.0, 640, 480);
-    camera.source = CameraSource::USER;
-    Camera guess = camera;
-    guess.source = CameraSource::GUESS;
-    Camera other = camera;
-    other.camera_id = 2;
-    constexpr int kDoubleBytes = sizeof(double);
-    const int expected_bytes =
-        static_cast<int>(CameraModelNumParams(model_id)) * kDoubleBytes;
-    ASSERT_GT(expected_bytes, 0);
-    std::vector<int> invalid_sizes = {
-        0, expected_bytes - 1, expected_bytes + kDoubleBytes};
-    for (int extra = 1; extra < kDoubleBytes; ++extra) {
-      invalid_sizes.push_back(expected_bytes + extra);
-    }
-    for (const int num_bytes : invalid_sizes) {
-      SCOPED_TRACE(num_bytes);
-      {
-        auto database = OpenSqliteDatabase(database_path);
-        database->ClearCameras();
-        database->WriteCamera(camera, /*use_camera_id=*/true);
-        database->UpdateCamera(guess);
-        database->WriteCamera(other, /*use_camera_id=*/true);
-        database->Close();
-      }
-      {
-        sqlite3* raw_database = nullptr;
-        const int open_result =
-            sqlite3_open(database_path.string().c_str(), &raw_database);
-        const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> connection(
-            raw_database, sqlite3_close);
-        ASSERT_EQ(open_result, SQLITE_OK);
-        sqlite3_stmt* raw_statement = nullptr;
-        const int prepare_result =
-            sqlite3_prepare_v2(connection.get(),
-                               "UPDATE cameras SET params=zeroblob(?) "
-                               "WHERE camera_id=1 AND source=?;",
-                               -1,
-                               &raw_statement,
-                               nullptr);
-        const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>
-            statement(raw_statement, sqlite3_finalize);
-        ASSERT_EQ(prepare_result, SQLITE_OK);
-        ASSERT_EQ(sqlite3_bind_int(statement.get(), 1, num_bytes), SQLITE_OK);
-        ASSERT_EQ(
-            sqlite3_bind_int64(statement.get(),
-                               2,
-                               static_cast<sqlite3_int64>(CameraSource::USER)),
-            SQLITE_OK);
-        ASSERT_EQ(sqlite3_step(statement.get()), SQLITE_DONE);
-        ASSERT_EQ(sqlite3_changes(connection.get()), 1);
-      }
-      auto database = OpenSqliteDatabase(database_path);
-      EXPECT_THROW(database->ReadCamera(1), std::invalid_argument);
-      EXPECT_EQ(database->ReadCamera(2), other);
-      EXPECT_THROW(database->ReadCamera(1, CameraSource::USER),
-                   std::invalid_argument);
-      EXPECT_EQ(database->ReadCamera(1, CameraSource::GUESS), guess);
-      EXPECT_THROW(database->ReadAllCameras(), std::invalid_argument);
-      EXPECT_THROW(database->ReadAllCameras(CameraSource::USER),
-                   std::invalid_argument);
-      EXPECT_EQ(database->ReadAllCameras(CameraSource::GUESS),
-                std::vector<Camera>{guess});
-      EXPECT_THROW(database->ReadAllCameraSources(1), std::invalid_argument);
-      EXPECT_THROW(database->ReadAllCameraSources(), std::invalid_argument);
-      database->UpdateCamera(camera);
-      EXPECT_EQ(database->ReadCamera(1), camera);
-      EXPECT_EQ(database->ReadCamera(1, CameraSource::USER), camera);
-      EXPECT_EQ(database->ReadAllCameras().size(), 2);
-      EXPECT_EQ(database->ReadAllCameras(CameraSource::USER).size(), 2);
-      EXPECT_EQ(database->ReadAllCameraSources(1).at(CameraSource::USER),
-                camera);
-      EXPECT_EQ(database->ReadAllCameraSources().at(1).at(CameraSource::USER),
-                camera);
-    }
-  }
 }
 
 }  // namespace

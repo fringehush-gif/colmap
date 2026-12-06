@@ -128,11 +128,16 @@ AutomaticReconstructionController::AutomaticReconstructionController(
   option_manager_.delaunay_meshing->num_threads = options_.num_threads;
 #endif
 
-  option_manager_.vocab_tree_pairing->vocab_tree_path =
-      GetVocabTreeUriForFeatureType(option_manager_.feature_extraction->type);
-  option_manager_.sequential_pairing->vocab_tree_path =
-      GetVocabTreeUriForFeatureType(option_manager_.feature_extraction->type);
-  option_manager_.sequential_pairing->loop_detection = true;
+  // Use the given vocabulary tree or otherwise the default one for the
+  // feature type, which is empty if downloads are disabled.
+  const std::filesystem::path& vocab_tree_path =
+      options_.vocab_tree_path.empty()
+          ? GetVocabTreeUriForFeatureType(
+                option_manager_.feature_extraction->type)
+          : options_.vocab_tree_path;
+  option_manager_.vocab_tree_pairing->vocab_tree_path = vocab_tree_path;
+  option_manager_.sequential_pairing->vocab_tree_path = vocab_tree_path;
+  option_manager_.sequential_pairing->loop_detection = !vocab_tree_path.empty();
 
   // Apply mapper-appropriate two-view geometry defaults.
   // Global uses stricter thresholds; Incremental/Hierarchical use standard.
@@ -153,6 +158,17 @@ AutomaticReconstructionController::AutomaticReconstructionController(
   }
 
   option_manager_.mapper->random_seed = options_.random_seed;
+
+  if (!options_.refine_intrinsics) {
+    option_manager_.mapper->ba_refine_focal_length = false;
+    option_manager_.mapper->ba_refine_principal_point = false;
+    option_manager_.mapper->ba_refine_extra_params = false;
+    BundleAdjustmentOptions& global_ba_options =
+        option_manager_.global_mapper->mapper.bundle_adjustment;
+    global_ba_options.refine_focal_length = false;
+    global_ba_options.refine_principal_point = false;
+    global_ba_options.refine_extra_params = false;
+  }
 
 #if defined(COLMAP_MVS_ENABLED)
   if (!options_.mask_path.empty()) {
@@ -239,7 +255,7 @@ void AutomaticReconstructionController::Setup() {
                                        *option_manager_.two_view_geometry,
                                        *option_manager_.database_path);
 
-    if (!options_.vocab_tree_path.empty()) {
+    if (!option_manager_.vocab_tree_pairing->vocab_tree_path.empty()) {
       vocab_tree_matcher_ =
           CreateVocabTreeFeatureMatcher(*option_manager_.vocab_tree_pairing,
                                         *option_manager_.feature_matching,
@@ -330,7 +346,7 @@ void AutomaticReconstructionController::RunFeatureMatching() {
              options_.data_type == DataType::INTERNET) {
     auto database = Database::Open(*option_manager_.database_path);
     const size_t num_images = database->NumImages();
-    if (options_.vocab_tree_path.empty() || num_images < 200) {
+    if (vocab_tree_matcher_ == nullptr || num_images < 200) {
       matcher = exhaustive_matcher_.get();
     } else {
       matcher = vocab_tree_matcher_.get();
@@ -384,10 +400,14 @@ void AutomaticReconstructionController::RunSparseMapper() {
       break;
     }
     case Mapper::GLOBAL: {
-      ViewGraphCalibrationOptions vgc_options;
-      vgc_options.random_seed = options_.random_seed;
-      vgc_options.solver_options.num_threads = options_.num_threads;
-      CalibrateViewGraph(vgc_options, database.get());
+      // View graph calibration would estimate the focal lengths of cameras
+      // without a prior focal length.
+      if (options_.refine_intrinsics) {
+        ViewGraphCalibrationOptions vgc_options;
+        vgc_options.random_seed = options_.random_seed;
+        vgc_options.solver_options.num_threads = options_.num_threads;
+        CalibrateViewGraph(vgc_options, database.get());
+      }
       GlobalPipelineOptions global_options = *option_manager_.global_mapper;
       global_options.image_path = *option_manager_.image_path;
       global_options.num_threads = options_.num_threads;
@@ -427,9 +447,6 @@ void AutomaticReconstructionController::RunDenseMapper() {
     const auto dense_path =
         options_.workspace_path / "dense" / std::to_string(i);
     const auto fused_path = dense_path / "fused.ply";
-    const auto visibility_path = AddFileExtension(fused_path, ".vis");
-    const bool fusion_complete =
-        ExistsFile(fused_path) && ExistsFile(visibility_path);
 
     std::filesystem::path meshing_path;
     if (options_.mesher == Mesher::POISSON) {
@@ -440,7 +457,7 @@ void AutomaticReconstructionController::RunDenseMapper() {
       meshing_path = dense_path / "meshed-advancing-front.ply";
     }
 
-    if (fusion_complete && ExistsFile(meshing_path)) {
+    if (ExistsFile(fused_path) && ExistsFile(meshing_path)) {
       LOG(INFO) << "Skipping dense reconstruction for model " << i
                 << " as it already exists.";
       continue;
@@ -491,7 +508,7 @@ void AutomaticReconstructionController::RunDenseMapper() {
 
     // Stereo fusion.
 
-    if (!fusion_complete) {
+    if (!ExistsFile(fused_path)) {
       auto fusion_options = *option_manager_.stereo_fusion;
       const int num_reg_images =
           reconstruction_manager_->Get(i)->NumRegImages();
@@ -506,23 +523,11 @@ void AutomaticReconstructionController::RunDenseMapper() {
                                                                : "photometric");
       fuser.SetCheckIfStoppedFunc([&]() { return IsStopped(); });
       fuser.Run();
-      if (IsStopped()) return;
 
-      // All meshes depend on this fusion result, even if another mesher is
-      // selected for this invocation. Invalidate them before publication.
-      for (const auto* name : {"meshed-poisson.ply",
-                               "meshed-delaunay.ply",
-                               "meshed-advancing-front.ply"}) {
-        const auto old_mesh = dense_path / name;
-        if (std::filesystem::exists(old_mesh)) {
-          THROW_CHECK(std::filesystem::is_regular_file(old_mesh))
-              << "Refusing to remove non-file mesh: " << old_mesh;
-          std::filesystem::remove(old_mesh);
-        }
-      }
       LOG(INFO) << "Writing output: " << fused_path;
-      mvs::WriteFusedPointCloud(
-          fused_path, fuser.GetFusedPoints(), fuser.GetFusedPointsVisibility());
+      WriteBinaryPlyPoints(fused_path, fuser.GetFusedPoints());
+      mvs::WritePointsVisibility(AddFileExtension(fused_path, ".vis"),
+                                 fuser.GetFusedPointsVisibility());
     }
 
     if (IsStopped()) {
@@ -533,8 +538,8 @@ void AutomaticReconstructionController::RunDenseMapper() {
 
     if (!ExistsFile(meshing_path)) {
       if (options_.mesher == Mesher::POISSON) {
-        THROW_CHECK(mvs::PoissonMeshing(
-            *option_manager_.poisson_meshing, fused_path, meshing_path));
+        mvs::PoissonMeshing(
+            *option_manager_.poisson_meshing, fused_path, meshing_path);
       } else if (options_.mesher == Mesher::DELAUNAY) {
 #if defined(COLMAP_CGAL_ENABLED)
         mvs::DenseDelaunayMeshing(

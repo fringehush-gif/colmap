@@ -10,6 +10,7 @@
 #include "colmap/util/logging.h"
 #include "colmap/util/threading.h"
 
+#include <exception>
 #include <fstream>
 
 #include <Eigen/Core>
@@ -26,6 +27,35 @@
 namespace colmap {
 namespace retrieval {
 namespace {
+
+template <typename Func>
+void RunFaissWithNumThreads([[maybe_unused]] const int num_threads,
+                            const Func& func) {
+  std::exception_ptr error;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(1)
+#endif
+  {
+#ifdef _OPENMP
+    omp_set_num_threads(GetEffectiveNumThreads(num_threads));
+#ifdef _MSC_VER
+    omp_set_nested(1);
+#else
+    omp_set_max_active_levels(1);
+#endif
+#endif
+    // Exceptions cannot cross an OpenMP region. Rethrow after restoring the
+    // caller's OpenMP settings on leaving the region.
+    try {
+      func();
+    } catch (...) {
+      error = std::current_exception();
+    }
+  }
+  if (error) {
+    std::rethrow_exception(error);
+  }
+}
 
 std::unique_ptr<faiss::IndexIVF> BuildFaissIndex(
     const VisualIndex::BuildOptions& options,
@@ -44,20 +74,10 @@ std::unique_ptr<faiss::IndexIVF> BuildFaissIndex(
       faiss::index_factory(visual_words.cols(), index_type.str().c_str())));
   faiss::index_factory_verbose = index_factory_verbose;
 
-#pragma omp parallel num_threads(1)
-  {
-#ifdef _OPENMP
-    omp_set_num_threads(GetEffectiveNumThreads(options.num_threads));
-#ifdef _MSC_VER
-    omp_set_nested(1);
-#else
-    omp_set_max_active_levels(1);
-#endif
-#endif
-
+  RunFaissWithNumThreads(options.num_threads, [&] {
     index->train(visual_words.rows(), visual_words.data());
     index->add(visual_words.rows(), visual_words.data());
-  }
+  });
 
   return index;
 }
@@ -193,8 +213,6 @@ class FaissVisualIndex : public VisualIndex {
 
     for (Eigen::Index i = 0; i < descriptors.data.rows(); ++i) {
       const auto& descriptor = descriptors.data.row(i);
-      typename InvertedIndexType::ProjDescType projected_descriptor;
-      bool has_projection = false;
 
       EntryType query_entry;
       query_entry.feature_idx = i;
@@ -213,13 +231,8 @@ class FaissVisualIndex : public VisualIndex {
         const int word_id = word_ids(i, j);
 
         if (word_id != InvertedIndexType::kInvalidWordId) {
-          if (!has_projection) {
-            projected_descriptor =
-                inverted_index_.ProjectDescriptor(descriptor);
-            has_projection = true;
-          }
-          inverted_index_.ConvertProjectedToBinaryDescriptor(
-              word_id, projected_descriptor, &query_entries[i].descriptor);
+          inverted_index_.ConvertToBinaryDescriptor(
+              word_id, descriptor, &query_entries[i].descriptor);
 
           const float squared_idf_weight =
               inverted_index_.SquaredIDFWeight(word_id);
@@ -240,7 +253,7 @@ class FaissVisualIndex : public VisualIndex {
                   feature_matches.find(match->feature_idx);
 
               if (feature_match == feature_matches.end() ||
-                  feature_match->second.first < dist) {
+                  feature_match->first < dist) {
                 feature_matches[match->feature_idx] =
                     std::make_pair(dist, match);
               }
@@ -285,25 +298,33 @@ class FaissVisualIndex : public VisualIndex {
           query_heap_handles;
       NodeHashMap<int, typename FibonacciHeapType::handle_type> db_heap_handles;
 
+      // Sort by descending score and break ties by feature indices instead
+      // of entry addresses, which vary between runs.
+      const auto ScoredFeatureMatchGreater =
+          [](const typename OrderedMatchListType::value_type& a,
+             const typename OrderedMatchListType::value_type& b) {
+            if (a.first != b.first) {
+              return a.first > b.first;
+            }
+            return std::make_pair(a.second.first->feature_idx,
+                                  a.second.second->feature_idx) >
+                   std::make_pair(b.second.first->feature_idx,
+                                  b.second.second->feature_idx);
+          };
+
       for (auto& match_data : query_matches) {
-        std::sort(
-            match_data.second.begin(),
-            match_data.second.end(),
-            std::greater<
-                std::pair<float,
-                          std::pair<const EntryType*, const EntryType*>>>());
+        std::sort(match_data.second.begin(),
+                  match_data.second.end(),
+                  ScoredFeatureMatchGreater);
 
         query_heap_handles[match_data.first] = query_heap.push(std::make_pair(
             -static_cast<int>(match_data.second.size()), match_data.first));
       }
 
       for (auto& match_data : db_matches) {
-        std::sort(
-            match_data.second.begin(),
-            match_data.second.end(),
-            std::greater<
-                std::pair<float,
-                          std::pair<const EntryType*, const EntryType*>>>());
+        std::sort(match_data.second.begin(),
+                  match_data.second.end(),
+                  ScoredFeatureMatchGreater);
 
         db_heap_handles[match_data.first] = db_heap.push(std::make_pair(
             -static_cast<int>(match_data.second.size()), match_data.first));
@@ -428,6 +449,8 @@ class FaissVisualIndex : public VisualIndex {
 
     // Initialize a new inverted index.
     inverted_index_ = InvertedIndexType();
+    image_ids_.clear();
+    prepared_ = false;
     inverted_index_.Initialize(index_->ntotal);
     VLOG(2) << "Initialized inverted index";
 
@@ -532,7 +555,9 @@ class FaissVisualIndex : public VisualIndex {
     clustering.verbose = VLOG_IS_ON(3);
 
     faiss::IndexFlatL2 index(kDescDim);
-    clustering.train(descriptors.rows(), descriptors.data(), index);
+    RunFaissWithNumThreads(options.num_threads, [&] {
+      clustering.train(descriptors.rows(), descriptors.data(), index);
+    });
 
     VLOG(2) << "Quantized into " << options.num_visual_words
             << " visual words with error "
@@ -610,24 +635,14 @@ class FaissVisualIndex : public VisualIndex {
     faiss::IVFSearchParameters search_params;
     search_params.nprobe = num_checks;
 
-#pragma omp parallel num_threads(1)
-    {
-#ifdef _OPENMP
-      omp_set_num_threads(GetEffectiveNumThreads(num_threads));
-#ifdef _MSC_VER
-      omp_set_nested(1);
-#else
-      omp_set_max_active_levels(1);
-#endif
-#endif
-
+    RunFaissWithNumThreads(num_threads, [&] {
       index_->search(descriptors.rows(),
                      descriptors.data(),
                      num_neighbors,
                      distances.data(),
                      word_ids.data(),
                      &search_params);
-    }
+    });
 
     return word_ids;
   }

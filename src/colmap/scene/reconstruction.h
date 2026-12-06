@@ -14,8 +14,6 @@
 #include "colmap/util/types.h"
 
 #include <filesystem>
-#include <functional>
-#include <optional>
 #include <vector>
 
 #include <Eigen/Core>
@@ -23,9 +21,7 @@
 namespace colmap {
 
 struct PlyPoint;
-struct RigConfig;
 class DatabaseCache;
-class Bitmap;
 
 // Reconstruction class holds all information about a single reconstructed
 // model. It is used by the mapping and bundle adjustment classes and can be
@@ -250,16 +246,6 @@ class Reconstruction {
   bool ExtractColorsForImage(image_t image_id,
                              const std::filesystem::path& path);
 
-  // Apply already decoded pixels using the same first-nonblack color rule.
-  void ExtractColorsForImageFromBitmap(image_t image_id, const Bitmap& bitmap);
-
-  // Apply samples in observation order using current point associations/colors.
-  // Return false, without writing, if coordinates or sample counts changed.
-  bool ExtractColorsForImageFromSamples(
-      image_t image_id,
-      const std::vector<Eigen::Vector2d>& coordinates,
-      const std::vector<std::optional<Eigen::Vector3ub>>& colors);
-
   // Extract colors for all 3D points by computing the mean color of all images.
   //
   // @param path          Absolute or relative path to root folder of image.
@@ -273,19 +259,6 @@ class Reconstruction {
   void CreateImageDirs(const std::filesystem::path& path) const;
 
  private:
-  friend void ApplyRigConfig(const std::vector<RigConfig>& configs,
-                             Database& database,
-                             Reconstruction* reconstruction);
-
-  // Complete throwing preparation before the caller releases its DB scope.
-  // The callback must not mutate this reconstruction. On return, publish only
-  // prevalidated pointers and nonthrowing value/container swaps.
-  void SetRigsAndFramesPrepared(
-      std::vector<class Rig> rigs,
-      std::vector<class Frame> frames,
-      NodeHashMap<camera_t, struct Camera> camera_replacements,
-      const std::function<void()>& before_publish);
-
   // Reset all reconstruction data and bookkeeping state, so that this object
   // can be reused to load a replacement model (see ReadText and ReadBinary).
   void Clear();

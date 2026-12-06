@@ -860,48 +860,7 @@ for CUDA-enabled GPUs, e.g., ``--PatchMatchStereo.gpu_index=0,1,2,3`` runs the d
 reconstruction on 4 GPUs in parallel. You can also run multiple dense
 reconstruction threads on the same GPU by specifying the same GPU index twice,
 e.g., ``--PatchMatchStereo.gpu_index=0,0,1,1,2,3``. By default, COLMAP runs one
-dense reconstruction thread per CUDA-enabled GPU. The default GPU index ``-1``
-selects every visible CUDA device; an explicit list restricts that selection.
-
-Each GPU worker processes a complete reference-image problem on its own device.
-The GPUs do not pool their memory, so every selected device must fit the images
-and intermediate buffers needed by its assigned problems. A slower GPU can
-still improve throughput by processing problems concurrently with a faster GPU.
-The benefit depends on the workload, device memory, and transfer costs.
-
-For example, compare ``--PatchMatchStereo.gpu_index 0`` with
-``--PatchMatchStereo.gpu_index 0,1`` with identical inputs and settings.
-Use equivalent fresh output workspaces for timing: completed depth/normal maps
-are skipped on subsequent runs.
-``--PatchMatchStereo.num_threads`` controls the separate CPU input-loading pool;
-it does not set the number of GPU workers. More concurrent GPU workers can
-increase host memory use and CPU work, even when elapsed time decreases.
-
-The CUDA options ``--PatchMatchStereo.rotation_buffer_reuse 1`` and
-``--PatchMatchStereo.checkpoint_hmm 1`` can change this tradeoff without changing
-the reconstruction settings. Rotation reuse retains additional GPU buffers to
-avoid repeated allocation. With one CUDA worker, eligible references can also
-be paired while rotation reuse is enabled. Pairing requires enough device
-occupancy and available memory; other references run individually.
-HMM checkpointing reduces retained message storage
-but adds recurrence replay and source-plane copies. Rotation reuse defaults to
-false; HMM checkpointing defaults to true in CUDA builds excluding HIP.
-Measure elapsed time and peak memory on the intended workload and hardware.
-Keep these options fixed when comparing GPU worker counts. For example::
-
-    colmap patch_match_stereo \
-        --workspace_path path/to/fresh-workspace \
-        --PatchMatchStereo.num_threads 12 \
-        --PatchMatchStereo.gpu_index 0,0 \
-        --PatchMatchStereo.rotation_buffer_reuse 1 \
-        --PatchMatchStereo.checkpoint_hmm 0
-
-Change only ``--PatchMatchStereo.gpu_index`` to ``0`` for the single-worker
-comparison. Concurrent workers need enough device memory for their combined
-problems; the faster configuration depends on the hardware and scene.
-Checkpointing is not required for this comparison. To evaluate worker counts
-with checkpointing enabled, use ``--PatchMatchStereo.checkpoint_hmm 1`` in
-both runs; keep rotation reuse fixed as well.
+dense reconstruction thread per CUDA-enabled GPU.
 
 
 .. _faq-dense-timeout:
@@ -955,18 +914,3 @@ Finally, you can restart your desktop environment with the following command::
 
 If the dense reconstruction still crashes after these changes, the reason is
 probably insufficient GPU memory, as discussed in a separate item in this list.
-
-Blocking CUDA waits during dense stereo
----------------------------------------
-
-The command-line option ``PatchMatchStereo.blocking_cuda_wait=1`` selects
-blocking host synchronization for the primary CUDA contexts of the selected
-GPUs before PatchMatch workers start. It requires CUDA 12 or newer and defaults
-to off. It does not change PatchMatch arithmetic, reconstruction parameters or
-the scheduling policy of other processes. It applies to ``patch_match_stereo``
-only, not automatic reconstruction, the GUI or Python calls.
-
-This can reduce CPU work while waiting for the GPU on native Windows, but may
-increase wake-up latency. WSL can instead shift work from user mode into kernel
-mode without reducing total process CPU time. Compare wall time and total
-user-plus-kernel CPU time on the target system before enabling it.

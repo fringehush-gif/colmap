@@ -16,56 +16,33 @@ Thread::Thread()
       pausing_(false),
       finished_(false),
       setup_(false),
-      setup_valid_(false),
-      starting_(false),
-      stop_pending_(false) {
+      setup_valid_(false) {
   RegisterCallback(STARTED_CALLBACK);
   RegisterCallback(FINISHED_CALLBACK);
-  RegisterCallback(SUCCEEDED_CALLBACK);
 }
 
 void Thread::Start() {
   std::unique_lock<std::mutex> lock(mutex_);
-  THROW_CHECK(!starting_);
   THROW_CHECK(!started_ || finished_);
-  starting_ = true;
-  stop_pending_ = false;
-  // A finishing callback can need mutex_; never join while holding it.
-  lock.unlock();
-  try {
-    if (thread_.joinable()) thread_.join();
-  } catch (...) {
-    lock.lock();
-    starting_ = false;
-    stop_pending_ = false;
-    throw;
+  if (thread_.joinable()) {
+    thread_.join();
   }
-  lock.lock();
-  try {
-    error_ = nullptr;
-    timer_.Restart();
-    thread_ = std::thread(&Thread::RunFunc, this);
-    started_ = true;
-    stopped_ = stop_pending_;
-    stop_pending_ = false;
-    paused_ = false;
-    pausing_ = false;
-    finished_ = false;
-    setup_ = false;
-    setup_valid_ = false;
-  } catch (...) {
-    starting_ = false;
-    stop_pending_ = false;
-    throw;
-  }
-  starting_ = false;
+  error_ = nullptr;
+  timer_.Restart();
+  thread_ = std::thread(&Thread::RunFunc, this);
+  started_ = true;
+  stopped_ = false;
+  paused_ = false;
+  pausing_ = false;
+  finished_ = false;
+  setup_ = false;
+  setup_valid_ = false;
 }
 
 void Thread::Stop() {
   {
     std::unique_lock<std::mutex> lock(mutex_);
     stopped_ = true;
-    if (starting_) stop_pending_ = true;
   }
   Resume();
 }
@@ -176,7 +153,10 @@ bool Thread::CheckValidSetup() {
 }
 
 void Thread::RunFunc() {
-  const auto record_error = [this]() {
+  Callback(STARTED_CALLBACK);
+  try {
+    Run();
+  } catch (...) {
     // Rethrown by Wait in the calling thread, instead of terminating.
     try {
       throw;
@@ -186,57 +166,29 @@ void Thread::RunFunc() {
       LOG(ERROR) << "Thread failed with an unknown exception.";
     }
     std::unique_lock<std::mutex> lock(mutex_);
-    if (!error_) error_ = std::current_exception();
+    error_ = std::current_exception();
     // Unblock CheckValidSetup if the thread failed before signaling its setup.
     if (!setup_) {
       setup_ = true;
       setup_valid_ = false;
       setup_condition_.notify_all();
     }
-  };
-  try {
-    Callback(STARTED_CALLBACK);
-    Run();
-    if (!IsStopped()) Callback(SUCCEEDED_CALLBACK);
-  } catch (...) {
-    record_error();
   }
   {
     std::unique_lock<std::mutex> lock(mutex_);
     finished_ = true;
     timer_.Pause();
   }
-  // Completion notifications must still run after a sibling callback fails.
-  for (const auto& callback : callbacks_.at(FINISHED_CALLBACK)) {
-    try {
-      callback();
-    } catch (...) {
-      record_error();
-    }
-  }
+  Callback(FINISHED_CALLBACK);
 }
 
 ThreadPool::ThreadPool(const int num_threads)
     : stopped_(false), num_active_workers_(0) {
   const int num_effective_threads = GetEffectiveNumThreads(num_threads);
-  try {
-    for (int index = 0; index < num_effective_threads; ++index) {
-      std::function<void(void)> worker =
-          std::bind(&ThreadPool::WorkerFunc, this, index);
-      workers_.emplace_back(worker);
-    }
-  } catch (...) {
-    // A failed constructor does not run the destructor. Wake and join the
-    // workers already created before their joinable threads are destroyed.
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      stopped_ = true;
-    }
-    task_condition_.notify_all();
-    for (auto& worker : workers_) {
-      worker.join();
-    }
-    throw;
+  for (int index = 0; index < num_effective_threads; ++index) {
+    std::function<void(void)> worker =
+        std::bind(&ThreadPool::WorkerFunc, this, index);
+    workers_.emplace_back(worker);
   }
 }
 
@@ -260,12 +212,13 @@ void ThreadPool::Stop() {
       return;
     }
 
+    CheckFinishedTasks();
+
     stopped_ = true;
 
-    // Discard pending tasks without constructing a replacement queue.
-    while (!tasks_.empty()) {
-      tasks_.pop();
-    }
+    // Clear the queues.
+    tasks_ = {};
+    finished_task_checkers_ = {};
   }
 
   task_condition_.notify_all();
@@ -275,9 +228,6 @@ void ThreadPool::Stop() {
   }
 
   finished_condition_.notify_all();
-
-  std::unique_lock<std::mutex> lock(mutex_);
-  CheckFinishedTasks();
 }
 
 void ThreadPool::Wait() {

@@ -36,9 +36,6 @@ DAMAGE.
 #include "PointExtent.h"
 #include "Reconstructors.streams.h"
 
-#include <memory>
-#include <mutex>
-
 namespace PoissonRecon
 {
 
@@ -649,7 +646,7 @@ namespace PoissonRecon
 		template< typename Real , unsigned int Dim , unsigned int ... FEMSigs , typename ... AuxData >
 		Implicit< Real , Dim , UIntPack< FEMSigs... > , AuxData... > *Poisson::Solver< Real , Dim , UIntPack< FEMSigs... > , AuxData... >::Solve( InputOrientedSampleStream< Real , Dim , AuxData... > &pointStream , SolutionParameters< Real > params , AuxData ... zero , const EnvelopeMesh< Real , Dim > *envelopeMesh , InputValuedSampleStream< Real , Dim > *valueInterpolationStream )
 		{
-			auto implicitPtr = std::make_unique< Implicit< Real , Dim , UIntPack< FEMSigs... > , AuxData... > >( zero... );
+			Implicit< Real , Dim , UIntPack< FEMSigs... > , AuxData... > *implicitPtr = new Implicit< Real , Dim , UIntPack< FEMSigs... > , AuxData... >( zero... );
 			Implicit< Real , Dim , UIntPack< FEMSigs... > , AuxData... > &implicit = *implicitPtr;
 
 			if( params.valueInterpolationWeight<0 )
@@ -692,12 +689,12 @@ namespace PoissonRecon
 			size_t pointCount;
 
 			ProjectiveData< Point< Real , 2 > , Real > pointDepthAndWeight;
-			std::unique_ptr< std::vector< typename FEMTree< Dim , Real >::PointSample > > valueInterpolationSamples;
-			std::unique_ptr< std::vector< Real > > valueInterpolationSampleData;
+			std::vector< typename FEMTree< Dim , Real >::PointSample > *valueInterpolationSamples = nullptr;
+			std::vector< Real > *valueInterpolationSampleData = nullptr;
 			DenseNodeData< GeometryNodeType , IsotropicUIntPack< Dim , FEMTrivialSignature > > geometryNodeDesignators;
-			std::unique_ptr< SparseNodeData< Point< Real , Dim > , NormalSigs > > normalInfo;
-			auto samples = std::make_unique< std::vector< typename FEMTree< Dim , Real >::PointSample > >();
-			auto sampleNormalAndAuxData = std::make_unique< std::vector< InternalNormalAndAuxData > >();
+			SparseNodeData< Point< Real , Dim > , NormalSigs > *normalInfo = nullptr;
+			std::vector< typename FEMTree< Dim , Real >::PointSample > *samples = new std::vector< typename FEMTree< Dim , Real >::PointSample >();
+			std::vector< InternalNormalAndAuxData > *sampleNormalAndAuxData = new std::vector< InternalNormalAndAuxData >();
 
 			Real targetValue = (Real)0.5;
 
@@ -769,8 +766,8 @@ namespace PoissonRecon
 
 			if( valueInterpolationStream && params.valueInterpolationWeight )
 			{
-				valueInterpolationSamples = std::make_unique< std::vector< typename FEMTree< Dim , Real >::PointSample > >();
-				valueInterpolationSampleData = std::make_unique< std::vector< Real > >();
+				valueInterpolationSamples = new std::vector< typename FEMTree< Dim , Real >::PointSample >();
+				valueInterpolationSampleData = new std::vector< Real >();
 				// Wrap the point stream in a transforming stream
 				TransformedInputValuedSampleStream< Real , Dim > _valueInterpolationStream( modelToUnitCube , *valueInterpolationStream );
 
@@ -782,9 +779,9 @@ namespace PoissonRecon
 			}
 
 			{
-				std::unique_ptr< InterpolationInfo > valueInterpolationInfo;
+				InterpolationInfo *valueInterpolationInfo = NULL;
 				DenseNodeData< Real , Sigs > constraints;
-				std::unique_ptr< InterpolationInfo > iInfo;
+				InterpolationInfo *iInfo = NULL;
 				int solveDepth = params.depth;
 
 				implicit.tree.resetNodeIndices( 0 , std::make_tuple() );
@@ -799,7 +796,7 @@ namespace PoissonRecon
 				// Transform the Hermite samples into a vector field
 				{
 					profiler.reset();
-					normalInfo = std::make_unique< SparseNodeData< Point< Real , Dim > , NormalSigs > >();
+					normalInfo = new SparseNodeData< Point< Real , Dim > , NormalSigs >();
 
 					std::function< bool ( InternalNormalAndAuxData , Point< Real , Dim > & ) > ConversionFunction;
 					std::function< bool ( InternalNormalAndAuxData , Point< Real , Dim > & , Real & ) > ConversionAndBiasFunction;
@@ -812,43 +809,7 @@ namespace PoissonRecon
 							out = n / l;
 							return true;
 						};
-#if defined(POISSON_NORMAL_NATIVE_GPU)
-					PoissonNormalGpu::Stats normal_gpu_admission{};
-					const bool use_normal_gpu =
-						Dim==3 && std::is_same_v<Real,float> && implicit.density &&
-						samples->size()>=400000 && samples->size()<=4000000 &&
-						PoissonNormalGpu::Available( normal_gpu_admission );
-					PoissonNormalCapture::Scope normal_gpu_scope( use_normal_gpu );
-#endif
-					// Keep the original dynamic-data arithmetic for the normal-field splat.
-					// Static RGB storage is retained for input and the remaining reconstruction.
-					if constexpr( Dim==3 && std::is_same_v< std::tuple< AuxData... > , std::tuple< Point< Real , 3 > > > )
-					{
-						using DynamicAuxData = DirectSum< Real , Point< Real > >;
-						using DynamicNormalAndAuxData = DirectSum< Real , Normal< Real , Dim > , DynamicAuxData >;
-						std::vector< DynamicNormalAndAuxData > normalSamples( sampleNormalAndAuxData->size() );
-						ThreadPool::ParallelFor( 0 , normalSamples.size() , [&]( unsigned int , size_t i )
-						{
-							const auto &input = (*sampleNormalAndAuxData)[i];
-							Point< Real > rgb( 3 );
-							for( unsigned int c=0 ; c<3 ; c++ ) rgb[c] = input.template get<1>().template get<0>()[c];
-							normalSamples[i] = DynamicNormalAndAuxData( input.template get<0>() , DynamicAuxData( rgb ) );
-						} );
-						std::function< bool ( DynamicNormalAndAuxData , Point< Real , Dim > & ) > DynamicConversionFunction =
-							[]( DynamicNormalAndAuxData in , Normal< Real , Dim > &out )
-							{
-								Normal< Real , Dim > n = in.template get<0>();
-								Real l = (Real)Length( n );
-								if( !l ) return false;
-								out = n / l;
-								return true;
-							};
-						*normalInfo = implicit.tree.setInterpolatedDataField( Point< Real , Dim >() , NormalSigs() , *samples , normalSamples , implicit.density , params.baseDepth , params.depth , params.lowDepthCutOff , pointDepthAndWeight , DynamicConversionFunction );
-					}
-					else
-					{
 					*normalInfo = implicit.tree.setInterpolatedDataField( Point< Real , Dim >() , NormalSigs() , *samples , *sampleNormalAndAuxData , implicit.density , params.baseDepth , params.depth , params.lowDepthCutOff , pointDepthAndWeight , ConversionFunction );
-					}
 
 					ThreadPool::ParallelFor( 0 , normalInfo->size() , [&]( unsigned int , size_t i ){ (*normalInfo)[i] *= (Real)-1.; } );
 					if( params.verbose )
@@ -873,14 +834,12 @@ namespace PoissonRecon
 						// Make nodes in the support of the vector field @{ExactDepth} interior
 						if( params.dirichletErode )
 						{
-							std::mutex scratchMutex;
 							// What to do if we find a node in the support of the vector field
 							auto SetScratchFlag = [&]( FEMTreeNode *node )
 								{
 									if( node )
 									{
 										while( node->depth()>(int)params.baseDepth ) node = node->parent;
-										std::lock_guard< std::mutex > lock( scratchMutex );
 										node->nodeData.setScratchFlag( true );
 									}
 								};
@@ -892,7 +851,7 @@ namespace PoissonRecon
 								};
 
 							// Flags indicating if a node contains a non-zero vector field coefficient
-							std::vector< unsigned char > isVectorFieldElement( implicit.tree.nodeCount() , false );
+							std::vector< bool > isVectorFieldElement( implicit.tree.nodeCount() , false );
 
 							// Get the set of base nodes
 							std::vector< FEMTreeNode * > baseNodes;
@@ -941,7 +900,7 @@ namespace PoissonRecon
 #ifdef SHOW_WARNINGS
 #pragma message( "[WARNING] In principal, we should unlock finite elements whose support overlaps the vector field" )
 #endif // SHOW_WARNINGS
-							implicit.tree.template processNeighboringLeaves< -BSplineSupportSizes< Poisson::NormalDegree >::SupportStart , BSplineSupportSizes< Poisson::NormalDegree >::SupportEnd >( vectorFieldElements.data() , vectorFieldElements.size() , SetScratchFlag , false );
+							implicit.tree.template processNeighboringLeaves< -BSplineSupportSizes< Poisson::NormalDegree >::SupportStart , BSplineSupportSizes< Poisson::NormalDegree >::SupportEnd >( &vectorFieldElements[0] , vectorFieldElements.size() , SetScratchFlag , false );
 
 							// Set sub-trees rooted at interior nodes @ ExactDepth to interior
 							ThreadPool::ParallelFor( 0 , baseNodes.size() , [&]( unsigned int , size_t  i ){ if( baseNodes[i]->nodeData.getScratchFlag() ) PropagateToLeaves( baseNodes[i] ); } );
@@ -957,9 +916,6 @@ namespace PoissonRecon
 				if constexpr( sizeof...(AuxData) )
 				{
 					profiler.reset();
-#if defined(POISSON_AUX_NATIVE_GPU)
-					::AuxNativeScale::Scope aux_scale_scope( &implicit.tree , ::AuxNativeGuard::DefaultScale(params.perLevelDataScaleFactor) );
-#endif
 					auto PointSampleFunctor = [&]( size_t i ) -> const typename FEMTree< Dim , Real >::PointSample & { return (*samples)[i]; };
 					auto AuxDataSampleFunctor = [&]( size_t i ) -> const typename Reconstructor::Implicit< Real , Dim , UIntPack< FEMSigs... > , AuxData... >::InternalAuxData & { return (*sampleNormalAndAuxData)[i].template get<1>(); };
 					implicit._auxData = new SparseNodeData< ProjectiveData< InternalAuxData , Real > , IsotropicUIntPack< Dim , DataSig > >
@@ -978,21 +934,18 @@ namespace PoissonRecon
 							ProjectiveData< InternalAuxData , Real >* clr = (*implicit._auxData)( n );
 							if( clr ) (*clr) *= (Real)pow( (Real)params.perLevelDataScaleFactor , implicit.tree.depth( n ) );
 						};
-#if defined(POISSON_AUX_NATIVE_GPU)
-					if( !aux_scale_scope.template Apply< RegularTreeNode< Dim , FEMTreeNodeData , depth_and_offset_type > >( implicit.tree , *implicit._auxData , nodeFunctor ) )
-#endif
 					implicit.tree.tree().processNodes( nodeFunctor );
 					if( params.verbose ) std::cout << "#         Got aux data: " << profiler << std::endl;
 				}
 
-				sampleNormalAndAuxData.reset();
+				delete sampleNormalAndAuxData;
 
 				// Add the interpolation constraints
 				if( params.pointWeight>0 )
 				{
 					profiler.reset();
-					if( params.exactInterpolation ) iInfo.reset( FEMTree< Dim , Real >::template       InitializeExactPointInterpolationInfo< Real , 0 > ( implicit.tree , *samples , Poisson::ConstraintDual< Dim , Real >( targetValue , params.pointWeight * pointDepthAndWeight.value()[1] ) , Poisson::SystemDual< Dim , Real >( params.pointWeight * pointDepthAndWeight.value()[1] ) , true , false ) );
-					else                            iInfo.reset( FEMTree< Dim , Real >::template InitializeApproximatePointInterpolationInfo< Real , 0 > ( implicit.tree , *samples , Poisson::ConstraintDual< Dim , Real >( targetValue , params.pointWeight * pointDepthAndWeight.value()[1] ) , Poisson::SystemDual< Dim , Real >( params.pointWeight * pointDepthAndWeight.value()[1] ) , true , params.depth , 1 ) );
+					if( params.exactInterpolation ) iInfo = FEMTree< Dim , Real >::template       InitializeExactPointInterpolationInfo< Real , 0 > ( implicit.tree , *samples , Poisson::ConstraintDual< Dim , Real >( targetValue , params.pointWeight * pointDepthAndWeight.value()[1] ) , Poisson::SystemDual< Dim , Real >( params.pointWeight * pointDepthAndWeight.value()[1] ) , true , false );
+					else                            iInfo = FEMTree< Dim , Real >::template InitializeApproximatePointInterpolationInfo< Real , 0 > ( implicit.tree , *samples , Poisson::ConstraintDual< Dim , Real >( targetValue , params.pointWeight * pointDepthAndWeight.value()[1] ) , Poisson::SystemDual< Dim , Real >( params.pointWeight * pointDepthAndWeight.value()[1] ) , true , params.depth , 1 );
 					if( params.verbose ) std::cout <<  "#Initialized point interpolation constraints: " << profiler << std::endl;
 				}
 
@@ -1005,13 +958,13 @@ namespace PoissonRecon
 					auto addNodeFunctor = [&]( int d , const int off[Dim] ){ return d<=(int)params.fullDepth; };
 					if constexpr( sizeof...(AuxData) )
 					{
-						if( geometryNodeDesignators.size() ) implicit.tree.template finalizeForMultigridWithDirichlet< MaxDegree , Degrees::Max() >( params.baseDepth , addNodeFunctor , hasDataFunctor , [&]( const FEMTreeNode *node ){ return node->nodeData.nodeIndex<(node_index_type)geometryNodeDesignators.size() && geometryNodeDesignators[node]==GeometryNodeType::EXTERIOR; } , std::make_tuple( iInfo.get() ) , std::make_tuple( normalInfo.get() , implicit.density , implicit._auxData , &geometryNodeDesignators ) );
-						else                                 implicit.tree.template finalizeForMultigrid             < MaxDegree , Degrees::Max() >( params.baseDepth , addNodeFunctor , hasDataFunctor ,                                                                                                                                                                                   std::make_tuple( iInfo.get() ) , std::make_tuple( normalInfo.get() , implicit.density , implicit._auxData ) );
+						if( geometryNodeDesignators.size() ) implicit.tree.template finalizeForMultigridWithDirichlet< MaxDegree , Degrees::Max() >( params.baseDepth , addNodeFunctor , hasDataFunctor , [&]( const FEMTreeNode *node ){ return node->nodeData.nodeIndex<(node_index_type)geometryNodeDesignators.size() && geometryNodeDesignators[node]==GeometryNodeType::EXTERIOR; } , std::make_tuple( iInfo ) , std::make_tuple( normalInfo , implicit.density , implicit._auxData , &geometryNodeDesignators ) );
+						else                                 implicit.tree.template finalizeForMultigrid             < MaxDegree , Degrees::Max() >( params.baseDepth , addNodeFunctor , hasDataFunctor ,                                                                                                                                                                                   std::make_tuple( iInfo ) , std::make_tuple( normalInfo , implicit.density , implicit._auxData ) );
 					}
 					else
 					{
-						if( geometryNodeDesignators.size() ) implicit.tree.template finalizeForMultigridWithDirichlet< MaxDegree , Degrees::Max() >( params.baseDepth , addNodeFunctor , hasDataFunctor , [&]( const FEMTreeNode *node ){ return node->nodeData.nodeIndex<(node_index_type)geometryNodeDesignators.size() && geometryNodeDesignators[node]==GeometryNodeType::EXTERIOR; } , std::make_tuple( iInfo.get() ) , std::make_tuple( normalInfo.get() , implicit.density , &geometryNodeDesignators ) );
-						else                                 implicit.tree.template finalizeForMultigrid             < MaxDegree , Degrees::Max() >( params.baseDepth , addNodeFunctor , hasDataFunctor ,                                                                                                                                                                                   std::make_tuple( iInfo.get() ) , std::make_tuple( normalInfo.get() , implicit.density ) );
+						if( geometryNodeDesignators.size() ) implicit.tree.template finalizeForMultigridWithDirichlet< MaxDegree , Degrees::Max() >( params.baseDepth , addNodeFunctor , hasDataFunctor , [&]( const FEMTreeNode *node ){ return node->nodeData.nodeIndex<(node_index_type)geometryNodeDesignators.size() && geometryNodeDesignators[node]==GeometryNodeType::EXTERIOR; } , std::make_tuple( iInfo ) , std::make_tuple( normalInfo , implicit.density , &geometryNodeDesignators ) );
+						else                                 implicit.tree.template finalizeForMultigrid             < MaxDegree , Degrees::Max() >( params.baseDepth , addNodeFunctor , hasDataFunctor ,                                                                                                                                                                                   std::make_tuple( iInfo ) , std::make_tuple( normalInfo , implicit.density ) );
 					}
 
 					if( params.verbose ) std::cout << "#       Finalized tree: " << profiler << std::endl;
@@ -1041,24 +994,24 @@ namespace PoissonRecon
 				}
 
 				// Free up the normal info
-				normalInfo.reset();
+				delete normalInfo , normalInfo = NULL;
 
 				if( params.pointWeight>0 )
 				{
 					profiler.reset();
-					implicit.tree.addInterpolationConstraints( constraints , solveDepth , std::make_tuple( iInfo.get() ) );
+					implicit.tree.addInterpolationConstraints( constraints , solveDepth , std::make_tuple( iInfo ) );
 					if( params.verbose ) std::cout << "#Set point constraints: " << profiler << std::endl;
 				}
 
 				if( valueInterpolationSamples && params.valueInterpolationWeight )
 				{
 					profiler.reset();
-					if( params.exactInterpolation ) valueInterpolationInfo.reset( FEMTree< Dim , Real >::template       InitializeExactPointAndDataInterpolationInfo< Real , Real , 0 > ( implicit.tree , *valueInterpolationSamples , GetPointer( *valueInterpolationSampleData ) , Poisson::ValueInterpolationConstraintDual< Dim , Real >( params.valueInterpolationWeight ) , Poisson::ValueInterpolationSystemDual< Dim , Real >( params.valueInterpolationWeight ) , true , false ) );
-					else                            valueInterpolationInfo.reset( FEMTree< Dim , Real >::template InitializeApproximatePointAndDataInterpolationInfo< Real , Real , 0 > ( implicit.tree , *valueInterpolationSamples , GetPointer( *valueInterpolationSampleData ) , Poisson::ValueInterpolationConstraintDual< Dim , Real >( params.valueInterpolationWeight ) , Poisson::ValueInterpolationSystemDual< Dim , Real >( params.valueInterpolationWeight ) , true , params.depth , 1 ) );
-					valueInterpolationSamples.reset();
-					valueInterpolationSampleData.reset();
+					if( params.exactInterpolation ) valueInterpolationInfo = FEMTree< Dim , Real >::template       InitializeExactPointAndDataInterpolationInfo< Real , Real , 0 > ( implicit.tree , *valueInterpolationSamples , GetPointer( *valueInterpolationSampleData ) , Poisson::ValueInterpolationConstraintDual< Dim , Real >( params.valueInterpolationWeight ) , Poisson::ValueInterpolationSystemDual< Dim , Real >( params.valueInterpolationWeight ) , true , false );
+					else                            valueInterpolationInfo = FEMTree< Dim , Real >::template InitializeApproximatePointAndDataInterpolationInfo< Real , Real , 0 > ( implicit.tree , *valueInterpolationSamples , GetPointer( *valueInterpolationSampleData ) , Poisson::ValueInterpolationConstraintDual< Dim , Real >( params.valueInterpolationWeight ) , Poisson::ValueInterpolationSystemDual< Dim , Real >( params.valueInterpolationWeight ) , true , params.depth , 1 );
+					delete valueInterpolationSamples , valueInterpolationSamples = NULL;
+					delete valueInterpolationSampleData , valueInterpolationSampleData = NULL;
 
-					implicit.tree.addInterpolationConstraints( constraints , solveDepth , std::make_tuple( valueInterpolationInfo.get() ) );
+					implicit.tree.addInterpolationConstraints( constraints , solveDepth , std::make_tuple( valueInterpolationInfo ) );
 					if( params.verbose ) std::cout << "#Set value interpolation constraints: " << profiler << std::endl;
 				}
 
@@ -1072,11 +1025,11 @@ namespace PoissonRecon
 					_sInfo.cgDepth = 0 , _sInfo.cascadic = true , _sInfo.vCycles = 1 , _sInfo.iters = params.iters , _sInfo.cgAccuracy = params.cgSolverAccuracy , _sInfo.verbose = params.verbose , _sInfo.showResidual = params.showResidual , _sInfo.showGlobalResidual = SHOW_GLOBAL_RESIDUAL_NONE , _sInfo.sliceBlockSize = 1;
 					_sInfo.baseVCycles = params.baseVCycles;
 					typename FEMIntegrator::template System< Sigs , IsotropicUIntPack< Dim , 1 > > F( { 0. , 1. } );
-					if( valueInterpolationInfo ) implicit.solution = implicit.tree.solveSystem( Sigs() , F , constraints , params.baseDepth , params.solveDepth , _sInfo , std::make_tuple( iInfo.get() , valueInterpolationInfo.get() ) );
-					else                         implicit.solution = implicit.tree.solveSystem( Sigs() , F , constraints , params.baseDepth , params.solveDepth , _sInfo , std::make_tuple( iInfo.get() ) );
+					if( valueInterpolationInfo ) implicit.solution = implicit.tree.solveSystem( Sigs() , F , constraints , params.baseDepth , params.solveDepth , _sInfo , std::make_tuple( iInfo , valueInterpolationInfo ) );
+					else                         implicit.solution = implicit.tree.solveSystem( Sigs() , F , constraints , params.baseDepth , params.solveDepth , _sInfo , std::make_tuple( iInfo ) );
 					if( params.verbose ) std::cout << "# Linear system solved: " << profiler << std::endl;
-					iInfo.reset();
-					valueInterpolationInfo.reset();
+					if( iInfo ) delete iInfo , iInfo = NULL;
+					if( valueInterpolationInfo ) delete valueInterpolationInfo , valueInterpolationInfo = NULL;
 				}
 			}
 
@@ -1100,8 +1053,8 @@ namespace PoissonRecon
 					std::cout << "Iso-Value: " << implicit.isoValue << " = " << valueSum << " / " << weightSum << std::endl;
 				}
 			}
-			samples.reset();
-			return implicitPtr.release();
+			delete samples;
+			return implicitPtr;
 		}
 
 		// Implementation of the derived Poisson::Implicit's constructor
@@ -1258,9 +1211,6 @@ namespace PoissonRecon
 				if constexpr( sizeof...(AuxData) )
 				{
 					profiler.reset();
-#if defined(POISSON_AUX_NATIVE_GPU)
-					::AuxNativeScale::Scope aux_scale_scope( &implicit.tree , ::AuxNativeGuard::DefaultScale(params.perLevelDataScaleFactor) );
-#endif
 					auto PointSampleFunctor = [&]( size_t i ) -> const typename FEMTree< Dim , Real >::PointSample & { return (*samples)[i]; };
 					auto AuxDataSampleFunctor = [&]( size_t i ) -> const typename Reconstructor::Implicit< Real , Dim , UIntPack< FEMSigs... > , AuxData... >::InternalAuxData & { return (*sampleNormalAndAuxData)[i].template get<1>(); };
 					implicit._auxData = new SparseNodeData< ProjectiveData< InternalAuxData , Real > , IsotropicUIntPack< Dim , DataSig > >
@@ -1279,9 +1229,6 @@ namespace PoissonRecon
 							ProjectiveData< InternalAuxData , Real >* clr = (*implicit._auxData)( n );
 							if( clr ) (*clr) *= (Real)pow( (Real)params.perLevelDataScaleFactor , implicit.tree.depth( n ) );
 						};
-#if defined(POISSON_AUX_NATIVE_GPU)
-					if( !aux_scale_scope.template Apply< RegularTreeNode< Dim , FEMTreeNodeData , depth_and_offset_type > >( implicit.tree , *implicit._auxData , nodeFunctor ) )
-#endif
 					implicit.tree.tree().processNodes( nodeFunctor );
 					if( params.verbose ) std::cout << "#         Got aux data: " << profiler << std::endl;
 				}

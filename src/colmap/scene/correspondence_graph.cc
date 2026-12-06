@@ -84,14 +84,14 @@ void CorrespondenceGraph::AddTwoViewGeometry(
   struct Image& image1 = images_.at(image_id1);
   struct Image& image2 = images_.at(image_id2);
 
-  // Set the number of all correspondences for this image pair. Further below,
-  // we will make sure that only unique correspondences are counted.
   const image_pair_t pair_id = ImagePairToPairId(image_id1, image_id2);
   auto [image_pair_it, inserted] = image_pairs_.try_emplace(pair_id);
   THROW_CHECK(inserted)
       << "Two view geometry for image pair was already added: image_id1="
       << image_id1 << ", image_id2=" << image_id2;
 
+  // Set the number of all correspondences for this image pair. Further below,
+  // we will make sure that only unique correspondences are counted.
   image_pair_it->second.num_matches =
       static_cast<point2D_t>(two_view_geometry.inlier_matches.size());
 
@@ -112,17 +112,15 @@ void CorrespondenceGraph::AddTwoViewGeometry(
       auto& corrs1 = image1.corrs[match.point2D_idx1];
       auto& corrs2 = image2.corrs[match.point2D_idx2];
 
-      // Each image pair is added once, so only the trailing run from this
-      // call can contain duplicates. Earlier entries target other images.
-      bool duplicate = false;
-      for (auto it = corrs1.rbegin();
-           it != corrs1.rend() && it->image_id == image_id2;
-           ++it) {
-        if (it->point2D_idx == match.point2D_idx2) {
-          duplicate = true;
-          break;
-        }
-      }
+      // We add valid correspondences bidirectionally, so checking from only one
+      // side is sufficient to detect duplicated matches.
+      const bool duplicate =
+          std::find_if(corrs1.begin(),
+                       corrs1.end(),
+                       [image_id2, &match](const Correspondence& corr) {
+                         return corr.image_id == image_id2 &&
+                                corr.point2D_idx == match.point2D_idx2;
+                       }) != corrs1.end();
 
       if (duplicate) {
         image1.num_correspondences -= 1;
@@ -179,7 +177,12 @@ void CorrespondenceGraph::AddTwoViewGeometry(
 CorrespondenceGraph::CorrespondenceRange
 CorrespondenceGraph::FindCorrespondences(const image_t image_id,
                                          const point2D_t point2D_idx) const {
-  const Image& image = images_.at(image_id);
+  return FindCorrespondencesInImage(images_.at(image_id), point2D_idx);
+}
+
+CorrespondenceGraph::CorrespondenceRange
+CorrespondenceGraph::FindCorrespondencesInImage(
+    const Image& image, const point2D_t point2D_idx) const {
   if (!finalized_) {
     const auto& corrs = image.corrs.at(point2D_idx);
     return CorrespondenceRange{corrs.data(), corrs.data() + corrs.size()};
@@ -286,7 +289,7 @@ void CorrespondenceGraph::ExtractMatchesBetweenImages(
   for (point2D_t point2D_idx1 = 0; point2D_idx1 < num_points2D1;
        ++point2D_idx1) {
     const CorrespondenceRange range =
-        FindCorrespondences(image_id1, point2D_idx1);
+        FindCorrespondencesInImage(image1, point2D_idx1);
     for (const Correspondence* corr = range.beg; corr < range.end; ++corr) {
       if (corr->image_id == image_id2) {
         matches.emplace_back(point2D_idx1, corr->point2D_idx);

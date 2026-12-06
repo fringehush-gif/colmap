@@ -43,22 +43,12 @@ struct PatchMatchOptions {
   // to be geometrically consistent.
   double filter_geom_consistency_max_cost = 1.0f;
 
-  // Cache size in gigabytes for bitmaps, depth maps, and normal maps. A higher
-  // value can reduce disk access at the cost of increased memory usage.
+  // Cache size in gigabytes for patch match, which keeps the bitmaps, depth
+  // maps, and normal maps of this number of images in memory. A higher value
+  // leads to less disk access and faster computation, while a lower value
+  // leads to reduced memory usage. Note that a single image can consume a lot
+  // of memory, if the consistency graph is dense.
   double cache_size = 32.0;
-
-  // Upload each source image/depth slice directly instead of constructing a
-  // padded host stack. Disabled by default; true selects direct uploads.
-  bool direct_source_upload = false;
-
-  // Share immutable source texture storage within an admitted CUDA batch.
-  // False disables only sparse source sharing, preserving batch scheduling.
-  bool sparse_source_sharing = true;
-
-  // During geometric PatchMatch, source normals are unused by the CUDA path.
-  // Validate them without creating decoded CPU arrays; false restores the
-  // ordinary materialization path. Reference normals are always materialized.
-  bool reference_only_normal_materialization = true;
 
   // Index of the GPU used for patch match. For multi-GPU usage,
   // you should separate multiple GPU indices by comma, e.g., "0,1,2,3".
@@ -103,20 +93,6 @@ struct PatchMatchOptions {
 
   // Whether to write the consistency graph.
   bool write_consistency_graph = false;
-
-  // Retain rotated GPU buffers between sweeps to avoid repeated allocations.
-  // Uses additional GPU memory proportional to image size and source count.
-  // CUDA only; leave disabled when GPU memory is limited.
-  bool rotation_buffer_reuse = false;
-
-  // Save GPU memory by checkpointing backward HMM messages and replaying
-  // each stripe. Adds recurrence work and rotation copies. Non-HIP CUDA builds
-  // enable this by default; set false to retain the full probability volumes.
-#if defined(COLMAP_CUDA_ENABLED) && !defined(COLMAP_HIP_ENABLED)
-  bool checkpoint_hmm = true;
-#else
-  bool checkpoint_hmm = false;
-#endif
 
   void Print() const;
   bool Check() const;

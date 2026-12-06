@@ -172,8 +172,6 @@ ExtractMatchedImagePoints(const std::vector<Eigen::Vector2d>& points1,
   std::vector<Eigen::Vector2d> matched_points1(matches.size());
   std::vector<Eigen::Vector2d> matched_points2(matches.size());
   for (size_t i = 0; i < matches.size(); ++i) {
-    THROW_CHECK_LT(matches[i].point2D_idx1, points1.size());
-    THROW_CHECK_LT(matches[i].point2D_idx2, points2.size());
     matched_points1[i] = points1[matches[i].point2D_idx1];
     matched_points2[i] = points2[matches[i].point2D_idx2];
   }
@@ -196,8 +194,6 @@ ExtractMatchedCamRaysWithJac(const Camera& camera1,
   for (size_t i = 0; i < matches.size(); ++i) {
     const point2D_t idx1 = matches[i].point2D_idx1;
     const point2D_t idx2 = matches[i].point2D_idx2;
-    THROW_CHECK_LT(idx1, points1.size());
-    THROW_CHECK_LT(idx2, points2.size());
     const std::optional<CamRayWithJac> ray1 =
         camera1.CamRayFromImgWithJac(points1[idx1]);
     const std::optional<CamRayWithJac> ray2 =
@@ -573,9 +569,7 @@ TwoViewGeometry EstimateSphericalTwoViewGeometry(
   LORANSAC<EssentialMatrixTangentSampsonEstimator,
            EssentialMatrixTangentSampsonEstimator,
            MEstimatorSupportMeasurer>
-      E_ransac(RansacOptionsWithMinInlierRatio(options),
-               EssentialMatrixTangentSampsonEstimator(
-                   options.use_optimistic_essential_scoring));
+      E_ransac(RansacOptionsWithMinInlierRatio(options));
   const auto E_report =
       E_ransac.Estimate(matched_cam_rays1_with_jac, matched_cam_rays2_with_jac);
   geometry.E = E_report.model;
@@ -1126,9 +1120,7 @@ TwoViewGeometry EstimateCalibratedTwoViewGeometry(
   LORANSAC<EssentialMatrixTangentSampsonEstimator,
            EssentialMatrixTangentSampsonEstimator,
            MEstimatorSupportMeasurer>
-      E_ransac(ransac_options,
-               EssentialMatrixTangentSampsonEstimator(
-                   options.use_optimistic_essential_scoring));
+      E_ransac(ransac_options);
   const auto E_report =
       E_ransac.Estimate(matched_cam_rays1_with_jac, matched_cam_rays2_with_jac);
   geometry.E = E_report.model;
@@ -1802,7 +1794,7 @@ void MaybeDecomposeRelativePoses(DatabaseCache* database_cache) {
 
     TwoViewGeometry two_view_geometry =
         correspondence_graph->ExtractTwoViewGeometry(
-            image_id1, image_id2, /*extract_inlier_matches=*/true);
+            image_id1, image_id2, /*extract_inlier_matches=*/false);
 
     if (two_view_geometry.cam2_from_cam1.has_value()) {
       continue;
@@ -1818,6 +1810,8 @@ void MaybeDecomposeRelativePoses(DatabaseCache* database_cache) {
       continue;
     }
 
+    correspondence_graph->ExtractMatchesBetweenImages(
+        image_id1, image_id2, two_view_geometry.inlier_matches);
     if (two_view_geometry.inlier_matches.empty()) {
       decompose_count++;
       decompose_failed_count++;

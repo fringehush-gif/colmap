@@ -86,7 +86,6 @@ template< class T , class IndexType >
 template< class T2 , class IndexType2 >
 SparseMatrix< T , IndexType , 0 >& SparseMatrix< T , IndexType , 0 >::copy( const SparseMatrix< T2 , IndexType2 , 0 >& M  )
 {
-	if( static_cast< const void* >(this)==static_cast< const void* >(&M) ) return *this;
 	resize( M.rowNum );
 	for ( size_t i=0 ; i<rowNum ; i++)
 	{
@@ -109,7 +108,6 @@ SparseMatrix< T , IndexType , 0 >& SparseMatrix< T , IndexType , 0 >::operator =
 template< class T , class IndexType >
 SparseMatrix< T , IndexType , 0 >& SparseMatrix< T , IndexType , 0 >::operator = ( const SparseMatrix< T , IndexType , 0 >& M )
 {
-	if( this==&M ) return *this;
 	resize( M.rowNum );
 	for( size_t i=0 ; i<rowNum ; i++ )
 	{
@@ -122,7 +120,6 @@ template< class T , class IndexType >
 template< class T2 , class IndexType2 >
 SparseMatrix< T , IndexType , 0 >& SparseMatrix< T , IndexType , 0 >::operator = (const SparseMatrix< T2 , IndexType2 , 0 >& M)
 {
-	if( static_cast< const void* >(this)==static_cast< const void* >(&M) ) return *this;
 	resize( M.rowNum );
 	for( size_t i=0 ; i<rowNum ; i++ )
 	{
@@ -199,7 +196,7 @@ SparseMatrix< T , IndexType , 0 >& SparseMatrix< T , IndexType , 0 >::operator *
 	return *this;
 }
 template< class T , class IndexType >
-SparseMatrix< T , IndexType , 0 >& SparseMatrix< T , IndexType , 0 >::operator /= ( T s ){ return (*this) *= ( (T)1./s ); }
+SparseMatrix< T , IndexType , 0 >& SparseMatrix< T , IndexType , 0 >::operator /= ( T s ){ return (*this) * ( (T)1./s ); }
 template< class T , class IndexType >
 SparseMatrix< T , IndexType , 0 >& SparseMatrix< T , IndexType , 0 >::operator *= ( const SparseMatrix< T , IndexType , 0 >& B )
 {
@@ -543,7 +540,7 @@ SparseMatrix< T , IndexType , MaxRowSize >::SparseMatrix( const SparseMatrix& M 
 	for( size_t i=0 ; i<_rowNum ; i++ )
 	{
 		_rowSizes[i] = M._rowSizes[i];
-		for( size_t j=0 ; j<_rowSizes[i] ; j++ ) _entries[ MaxRowSize*i + j ] = M._entries[ MaxRowSize*i + j ];
+		for( size_t j=0 ; j<_rowSizes[i] ; j++ ) _entries[ i + MaxRowSize*j ] = M._rowEntries[ i + MaxRowSize*j ];
 	}
 }
 template< class T , class IndexType , size_t MaxRowSize >
@@ -555,11 +552,11 @@ template< class T , class IndexType , size_t MaxRowSize >
 template< class T2 , class IndexType2 >
 SparseMatrix< T , IndexType , MaxRowSize >::SparseMatrix( const SparseMatrix< T2 , IndexType2 , MaxRowSize >& M ) : SparseMatrix()
 {
-	resize( M.rows() );
+	resize( M._rowNum );
 	for( size_t i=0 ; i<_rowNum ; i++ )
 	{
-		_rowSizes[i] = M.rowSize(i);
-		for( size_t j=0 ; j<_rowSizes[i] ; j++ ) _entries[ MaxRowSize*i + j ] = MatrixEntry< T , IndexType >( M[i][j].N , T( M[i][j].Value ) );
+		_rowSizes[i] = M._rowSizes[i];
+		for( size_t j=0 ; j<_rowSizes[i] ; j++ ) _entries[ i + MaxRowSize*j ] = MatrixEntry< T , IndexType >( M._rowEntries[i][j].N , T( M._entries[ i + MaxRowSize*j ].Value ) );
 	}
 }
 
@@ -573,12 +570,11 @@ SparseMatrix< T , IndexType , MaxRowSize >& SparseMatrix< T , IndexType , MaxRow
 template< class T , class IndexType , size_t MaxRowSize >
 SparseMatrix< T , IndexType , MaxRowSize >& SparseMatrix< T , IndexType , MaxRowSize >::operator = ( const SparseMatrix< T , IndexType , MaxRowSize >& M )
 {
-	if( this==&M ) return *this;
 	resize( M._rowNum );
 	for( size_t i=0 ; i<_rowNum ; i++ )
 	{
 		_rowSizes[i] = M._rowSizes[i];
-		for( size_t j=0 ; j<_rowSizes[i] ; j++ ) _entries[ MaxRowSize*i + j ] = M._entries[ MaxRowSize*i + j ];
+		for( size_t j=0 ; j<_rowSizes[i] ; j++ ) _entries[ i + MaxRowSize*j ] = M._entries[ i + MaxRowSize*j ];
 	}
 	return *this;
 }
@@ -587,12 +583,11 @@ template< class T , class IndexType , size_t MaxRowSize >
 template< class T2 , class IndexType2 >
 SparseMatrix< T , IndexType , MaxRowSize >& SparseMatrix< T , IndexType , MaxRowSize >::operator = ( const SparseMatrix< T2 , IndexType2 , MaxRowSize >& M )
 {
-	if( static_cast< const void* >(this)==static_cast< const void* >(&M) ) return *this;
-	resize( M.rows() );
+	resize( M._rowNum );
 	for( size_t i=0 ; i<_rowNum ; i++ )
 	{
-		_rowSizes[i] = M.rowSize(i);
-		for( size_t j=0 ; j<_rowSizes[i] ; j++ ) _entries[ MaxRowSize*i + j ] = MatrixEntry< T , IndexType >( M[i][j].N , T( M[i][j].Value ) );
+		_rowSizes[i] = M._rowSizes[i];
+		for( size_t j=0 ; j<_rowSizes[i] ; j++ ) _entries[ i + MaxRowSize*j ] = MatrixEntry< T , IndexType >( M._entries[ i + MaxRowSize*j ].N , T( M._entries[ i + MaxRowSize*j ].Value ) );
 	}
 	return *this;
 }
@@ -650,7 +645,7 @@ SparseMatrix< T , IndexType , MaxRowSize >& SparseMatrix< T , IndexType , MaxRow
 }
 
 template< class T , class IndexType , size_t MaxRowSize >
-SparseMatrix< T , IndexType , MaxRowSize >& SparseMatrix< T , IndexType , MaxRowSize >::operator /= ( T s ){ return (*this) *= ( (T)1./s ); }
+SparseMatrix< T , IndexType , MaxRowSize >& SparseMatrix< T , IndexType , MaxRowSize >::operator /= ( T s ){ return (*this) * ( (T)1./s ); }
 
 template< class T , class IndexType , size_t MaxRowSize >
 SparseMatrix< T , IndexType , MaxRowSize > SparseMatrix< T , IndexType , MaxRowSize >::operator * ( T s ) const

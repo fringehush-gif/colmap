@@ -34,8 +34,6 @@ DAMAGE.
 #include <vector>
 #include <stdlib.h>
 #include <unordered_map>
-#include <utility>
-#include <type_traits>
 #include <string.h>
 #ifdef _WIN32
 #include <io.h>
@@ -199,7 +197,7 @@ namespace PoissonRecon
 	public:
 		Real coords[Dim];
 		Point( void ) { memset( coords , 0 , sizeof(Real)*Dim ); }
-		Point( const Point& p ) noexcept { memcpy( coords , p.coords , sizeof(Real)*Dim ); }
+		Point( const Point& p ){ memcpy( coords , p.coords , sizeof(Real)*Dim ); }
 		template< class ... _Reals > Point( _Reals ... values ){ static_assert( sizeof...(values)==Dim || sizeof...(values)==0 , "[ERROR] Point::Point: Invalid number of coefficients" ) ; _init( 0 , values... ); }
 		template< class _Real > Point( const Point< _Real , Dim >& p ){ for( unsigned int d=0 ; d<Dim ; d++ ) coords[d] = (Real) p.coords[d]; }
 		Point( Real *values ){ for( unsigned int d=0 ; d<Dim ; d++ ) coords[d] = values[d]; }
@@ -272,7 +270,6 @@ namespace PoissonRecon
 		Point( void ) : _coords( NullPointer(Real) ) , _dim(0){}
 		Point( size_t dim ) : _coords( NullPointer(Real) ) , _dim(0) { if( dim ){ _resize( (unsigned int)dim ) ; memset( _coords , 0 , sizeof(Real)*_dim ); } }
 		Point( const Point &p ) : _coords( NullPointer(Real) ) , _dim(0) { if( p._dim ){ _resize( p._dim ) ; memcpy( _coords , p._coords , sizeof(Real)*_dim ); } }
-		Point( Point &&p ) noexcept : _coords( p._coords ) , _dim( p._dim ) { p._coords = NullPointer(Real) ; p._dim = 0; }
 		~Point( void ){ DeletePointer( _coords ); }
 
 		Point &operator = ( const Point &p )
@@ -280,17 +277,6 @@ namespace PoissonRecon
 			if( !_dim || !p._dim ){ _resize( p._dim ) ; memcpy( _coords , p._coords , sizeof(Real)*_dim ); }
 			else if( _dim==p._dim ) memcpy( _coords , p._coords , sizeof(Real)*_dim );
 			else MK_THROW( "Dimensions don't match: " , _dim , " != " , p._dim );
-			return *this;
-		}
-		Point &operator = ( Point &&p )
-		{
-			if( this!=&p )
-			{
-				if( _dim && p._dim && _dim!=p._dim ) MK_THROW( "Dimensions don't match: " , _dim , " != " , p._dim );
-				DeletePointer( _coords );
-				_coords = p._coords , _dim = p._dim;
-				p._coords = NullPointer(Real) , p._dim = 0;
-			}
 			return *this;
 		}
 
@@ -330,7 +316,7 @@ namespace PoissonRecon
 
 		static Real Dot( const Point &p1 , const Point &p2 )
 		{
-			Real dot = {};
+			Real dot;
 			if( p1._dim!=p2._dim ) MK_THROW( "Dimensions differ: " , p1._dim , " != " , p2._dim );
 			for( size_t d=0 ; d<p1._dim ; d++ ) dot += p1[d] * p2[d];
 			return dot;
@@ -634,17 +620,14 @@ namespace PoissonRecon
 
 	template< class Real , unsigned int Dim > Real SquareArea( Point< Real , Dim > p1 , Point< Real , Dim > p2 , Point< Real , Dim > p3 )
 	{
-		using Accumulator = std::conditional_t< std::is_same_v< Real , float > , double , Real >;
-		const Point< Accumulator , Dim > v1 = Point< Accumulator , Dim >( p2 ) - Point< Accumulator , Dim >( p1 );
-		const Point< Accumulator , Dim > v2 = Point< Accumulator , Dim >( p3 ) - Point< Accumulator , Dim >( p1 );
-		// Sum squared minors instead of subtracting nearly equal Gram products.
-		Accumulator squareArea = 0;
-		for( unsigned int i=0 ; i<Dim ; i++ ) for( unsigned int j=i+1 ; j<Dim ; j++ )
-		{
-			const Accumulator minor = v1[i]*v2[j] - v1[j]*v2[i];
-			squareArea += minor*minor;
-		}
-		return (Real)( squareArea / 4 );
+		Point< Real , Dim > v1 = p2-p1 , v2 = p3-p1;
+		// Area^2 = ( |v1|^2 * |v2|^2 * sin^2( < v1 ,v2 ) ) / 4
+		//        = ( |v1|^2 * |v2|^2 * ( 1 - cos^2( < v1 ,v2 ) ) ) / 4
+		//        = ( |v1|^2 * |v2|^2 * ( 1 - < v1 , v2 >^2 / ( |v1|^2 * |v2|^2 ) ) ) / 4
+		//        = ( |v1|^2 * |v2|^2 - < v1 , v2 >^2 ) / 4
+		Real dot = Point< Real , Dim >::Dot( v1 , v2 );
+		Real l1 = Point< Real , Dim >::SquareNorm( v1 ) , l2 = Point< Real , Dim >::SquareNorm( v2 );
+		return ( l1 * l2 - dot * dot ) / 4;
 	}
 	template< class Real , unsigned int Dim > Real Area( Point< Real , Dim > p1 , Point< Real , Dim > p2 , Point< Real , Dim > p3 ){ return (Real)sqrt( SquareArea( p1 , p2 , p3 ) ); }
 

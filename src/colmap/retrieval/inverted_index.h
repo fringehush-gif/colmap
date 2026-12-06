@@ -74,14 +74,6 @@ class InvertedIndex {
       const DescType& descriptor,
       std::bitset<kEmbeddingDim>* binary_descriptor) const;
 
-  // The projection is independent of the visual word; thresholds are not.
-  ProjDescType ProjectDescriptor(
-      const Eigen::Ref<const DescType>& descriptor) const;
-  void ConvertProjectedToBinaryDescriptor(
-      int64_t word_id,
-      const ProjDescType& projected_descriptor,
-      std::bitset<kEmbeddingDim>* binary_descriptor) const;
-
   float SquaredIDFWeight(int64_t word_id) const;
 
   void FindMatches(int64_t word_id,
@@ -284,24 +276,9 @@ void InvertedIndex<kDescType, kDescDim, kEmbeddingDim>::
         const int64_t word_id,
         const DescType& descriptor,
         std::bitset<kEmbeddingDim>* binary_descriptor) const {
-  ConvertProjectedToBinaryDescriptor(
-      word_id, ProjectDescriptor(descriptor), binary_descriptor);
-}
-
-template <typename kDescType, int kDescDim, int kEmbeddingDim>
-typename InvertedIndex<kDescType, kDescDim, kEmbeddingDim>::ProjDescType
-InvertedIndex<kDescType, kDescDim, kEmbeddingDim>::ProjectDescriptor(
-    const Eigen::Ref<const DescType>& descriptor) const {
-  return proj_matrix_ * descriptor.transpose().template cast<float>();
-}
-
-template <typename kDescType, int kDescDim, int kEmbeddingDim>
-void InvertedIndex<kDescType, kDescDim, kEmbeddingDim>::
-    ConvertProjectedToBinaryDescriptor(
-        const int64_t word_id,
-        const ProjDescType& projected_descriptor,
-        std::bitset<kEmbeddingDim>* binary_descriptor) const {
-  inverted_files_.at(word_id).ConvertToBinaryDescriptor(projected_descriptor,
+  const ProjDescType proj_desc =
+      proj_matrix_ * descriptor.transpose().template cast<float>();
+  inverted_files_.at(word_id).ConvertToBinaryDescriptor(proj_desc,
                                                         binary_descriptor);
 }
 
@@ -317,11 +294,7 @@ void InvertedIndex<kDescType, kDescDim, kEmbeddingDim>::FindMatches(
     const FlatHashSet<int>& image_ids,
     std::vector<const EntryType*>* matches) const {
   matches->clear();
-  const auto& inverted_file = inverted_files_.at(word_id);
-  if (!inverted_file.IsUsable()) {
-    return;
-  }
-  const auto& entries = inverted_file.Entries();
+  const auto& entries = inverted_files_.at(word_id).Entries();
   for (const auto& entry : entries) {
     if (image_ids.count(entry.image_id)) {
       matches->emplace_back(&entry);

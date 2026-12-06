@@ -26,10 +26,9 @@ namespace pycolmap {
 // existing memory (e.g., Rigid3d.params). This enables zero-copy access
 // to rotation data while providing the full quaternion interface.
 struct Rotation3dWrapper {
-  using Array =
-      pybind11::array_t<double,
-                        pybind11::array::c_style | pybind11::array::forcecast>;
-  Array data;
+  pybind11::array_t<double,
+                    pybind11::array::c_style | pybind11::array::forcecast>
+      data;
 
   // Default constructor - creates owned identity quaternion
   Rotation3dWrapper() : data(4) { map() = Eigen::Quaterniond::Identity(); }
@@ -55,8 +54,9 @@ struct Rotation3dWrapper {
         Eigen::AngleAxisd(axis_angle.norm(), axis_angle.normalized()));
   }
 
-  // View constructor - borrows contiguous arrays, copies strided arrays.
-  explicit Rotation3dWrapper(Array arr) : data(std::move(arr)) {}
+  // View constructor - borrows contiguous arrays and copies strided inputs.
+  explicit Rotation3dWrapper(pybind11::array_t<double> arr)
+      : data(std::move(arr)) {}
 
   Eigen::Map<Eigen::Quaterniond> map() {
     return Eigen::Map<Eigen::Quaterniond>(data.mutable_data());
@@ -77,7 +77,8 @@ namespace detail {
 // Rotation3dWrapper.
 template <>
 struct type_caster<Eigen::Quaterniond> {
-  PYBIND11_TYPE_CASTER(Eigen::Quaterniond, const_name("Rotation3d"));
+  PYBIND11_TYPE_CASTER(Eigen::Quaterniond,
+                       const_name<pycolmap::Rotation3dWrapper>());
 
   // Python -> C++ (when calling functions that take Eigen::Quaterniond)
   bool load(handle src, bool) {
@@ -88,16 +89,12 @@ struct type_caster<Eigen::Quaterniond> {
     }
     // Also accept raw numpy arrays
     try {
-      auto arr = src.cast<pybind11::array_t<double>>();
-      if (arr.size() != 4) return false;
-      auto contiguous =
-          (arr.flags() & pybind11::array::c_style) == pybind11::array::c_style
-              ? pybind11::reinterpret_borrow<
-                    pycolmap::Rotation3dWrapper::Array>(arr)
-              : pycolmap::Rotation3dWrapper::Array::ensure(arr);
-      if (!contiguous) return false;
-      value = Eigen::Map<const Eigen::Quaterniond>(contiguous.data());
-      return true;
+      auto arr = src.cast<
+          pybind11::array_t<double, array::c_style | array::forcecast>>();
+      if (arr.size() == 4) {
+        value = Eigen::Map<const Eigen::Quaterniond>(arr.data());
+        return true;
+      }
     } catch (...) {
     }
     return false;

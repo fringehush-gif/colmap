@@ -2,9 +2,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
-#include <limits>
-#include <string>
 #include <stdexcept>
 
 #include "caspar_mappings.h"
@@ -252,13 +249,6 @@
 
 namespace {
 
-void CheckReadbackCuda(cudaError_t status, const char* operation) {
-  if (status != cudaSuccess) {
-    throw std::runtime_error(std::string(operation) +
-                             " failed: " + cudaGetErrorString(status));
-  }
-}
-
 void make_aligned(size_t &offset, size_t alignment_bytes) {
   offset = ((offset + alignment_bytes - 1) / alignment_bytes) * alignment_bytes;
 }
@@ -446,8 +436,12 @@ GraphSolver::GraphSolver(
       pinhole_split_fixed_focal_fixed_principal_point_fixed_point_num_max_(
           pinhole_split_fixed_focal_fixed_principal_point_fixed_point_num_max) {
   indices_valid_ = false;
-  set_params(params);
-
+  if (params.pcg_rel_error_exit <= 0.0f) {
+    throw std::runtime_error("params.pcg_rel_error_exit must be positive");
+  }
+  if (params.diag_init < 0.0f) {
+    throw std::runtime_error("params.diag_init must be positive");
+  }
   allocation_size_ = get_nbytes();
 
   if (device_id_ < 0) {
@@ -1896,15 +1890,6 @@ GraphSolver::~GraphSolver() {
 }
 
 void GraphSolver::set_params(const SolverParams<double> &params) {
-  if (params.pcg_rel_error_exit <= 0.0f) {
-    throw std::runtime_error("params.pcg_rel_error_exit must be positive");
-  }
-  if (params.diag_init < 0.0f) {
-    throw std::runtime_error("params.diag_init must be positive");
-  }
-  if (params.pcg_iter_max < 1) {
-    throw std::runtime_error("params.pcg_iter_max must be at least 1");
-  }
   this->params_ = params;
 }
 
@@ -1917,8 +1902,8 @@ SolveResult GraphSolver::solve(bool print_progress, bool verbose_logging) {
   float score_best;
   float score_best_pcg;
   float diag = params_.diag_init;
-  cudaMemcpy(
-      solver__current_diag_, &diag, sizeof(float), cudaMemcpyHostToDevice);
+  cudaMemcpy(solver__current_diag_, &diag, sizeof(float),
+             cudaMemcpyHostToDevice);
 
   float up_scale = params_.diag_scaling_up;
   float quality;
@@ -1934,13 +1919,10 @@ SolveResult GraphSolver::solve(bool print_progress, bool verbose_logging) {
 
   for (solver_iter_ = 0; solver_iter_ < params_.solver_iter_max;
        solver_iter_++) {
-    if (solver_iter_ != 0) {
+    if (solver_iter_ != 0 && solver_iter_ < params_.solver_iter_max - 1) {
       DoResJac();
     }
     score_best_pcg = score_best;
-    // The inner loop can break before storing a proposal in storage_new_best_.
-    bool have_pcg_proposal = false;
-    float pred_decrease_best_pcg = 0;
     for (pcg_iter_ = 0; pcg_iter_ < params_.pcg_iter_max; pcg_iter_++) {
       DoNormalize();
 
@@ -1961,11 +1943,8 @@ SolveResult GraphSolver::solve(bool print_progress, bool verbose_logging) {
       }
       if (params_.pcg_rel_decrease_min != -1.0f ||
           params_.pcg_rel_score_exit != -1.0f) {
-        float predicted_decrease_pcg;
-        float score_new_pcg = DoRetractScore(&predicted_decrease_pcg);
-        if (!std::isfinite(score_new_pcg) ||
-            (params_.pcg_rel_decrease_min != -1.0f &&
-             !(score_new_pcg <= score_best_pcg * params_.pcg_rel_decrease_min))) {
+        float score_new_pcg = DoRetractScore();
+        if (!(score_new_pcg <= score_best_pcg * params_.pcg_rel_decrease_min)) {
           break;
         }
         std::swap(nodes__PinholeCalib__storage_check_,
@@ -1987,8 +1966,6 @@ SolveResult GraphSolver::solve(bool print_progress, bool verbose_logging) {
         std::swap(nodes__SimpleRadialPrincipalPoint__storage_check_,
                   nodes__SimpleRadialPrincipalPoint__storage_new_best_);
         score_best_pcg = score_new_pcg;
-        pred_decrease_best_pcg = predicted_decrease_pcg;
-        have_pcg_proposal = true;
         if (params_.pcg_rel_score_exit != -1.0f &&
             score_best_pcg < score_best * params_.pcg_rel_score_exit) {
           break;
@@ -2020,28 +1997,20 @@ SolveResult GraphSolver::solve(bool print_progress, bool verbose_logging) {
                 nodes__SimpleRadialPose__storage_new_best_);
       std::swap(nodes__SimpleRadialPrincipalPoint__storage_check_,
                 nodes__SimpleRadialPrincipalPoint__storage_new_best_);
-      have_pcg_proposal = true;
     }
 
     const float diag_current = diag;
     bool step_accepted = false;
-    if (have_pcg_proposal &&
-        score_best_pcg < score_best * params_.solver_rel_decrease_min) {
-      const float pred_decrease =
-          params_.pcg_rel_decrease_min == -1.0f &&
-                  params_.pcg_rel_score_exit == -1.0f
-              ? GetPredDecrease()
-              : pred_decrease_best_pcg;
-      quality = (score_best - score_best_pcg) / pred_decrease;
+    if (score_best_pcg < score_best * params_.solver_rel_decrease_min) {
+      quality = (score_best - score_best_pcg) / GetPredDecrease();
       const float quality_tmp = 2 * quality - 1;
       float scale = std::max(params_.diag_scaling_down,
                              1.0f - quality_tmp * quality_tmp * quality_tmp);
       diag = std::max(params_.diag_min, diag * scale);
-      cudaMemcpy(
-          solver__current_diag_, &diag, sizeof(float), cudaMemcpyHostToDevice);
+      cudaMemcpy(solver__current_diag_, &diag, sizeof(float),
+                 cudaMemcpyHostToDevice);
       up_scale = params_.diag_scaling_up;
       score_best = score_best_pcg;
-      step_accepted = true;
       std::swap(nodes__PinholeCalib__storage_current_,
                 nodes__PinholeCalib__storage_new_best_);
       std::swap(nodes__PinholeFocal__storage_current_,
@@ -2068,8 +2037,8 @@ SolveResult GraphSolver::solve(bool print_progress, bool verbose_logging) {
         result.exit_reason = ExitReason::CONVERGED_DIAG_EXIT;
         break;
       }
-      cudaMemcpy(
-          solver__current_diag_, &diag, sizeof(float), cudaMemcpyHostToDevice);
+      cudaMemcpy(solver__current_diag_, &diag, sizeof(float),
+                 cudaMemcpyHostToDevice);
       up_scale *= 2;
     }
     const auto t_now = std::chrono::steady_clock::now();
@@ -4208,7 +4177,6 @@ void GraphSolver::DoUpdateStep() {
 
 void GraphSolver::DoUpdateRFirst() {
   Zero(solver__r_0_norm2_tot_, solver__r_0_norm2_tot_ + 1);
-  Zero(solver__r_kp1_norm2_tot_, solver__r_kp1_norm2_tot_ + 1);
 
   PinholeCalibUpdateRFirst(nodes__PinholeCalib__r_k_, PinholeCalib_num_,
                            nodes__PinholeCalib__w_, PinholeCalib_num_,
@@ -4319,7 +4287,7 @@ void GraphSolver::DoUpdateR() {
   pcg_r_kp1_norm2_ = ReadCuMem(solver__r_kp1_norm2_tot_);
 }
 
-float GraphSolver::DoRetractScore(float* predicted_decrease) {
+float GraphSolver::DoRetractScore() {
   PinholeCalibRetract(nodes__PinholeCalib__storage_current_,
                       PinholeCalib_num_max_, nodes__PinholeCalib__step_,
                       PinholeCalib_num_, nodes__PinholeCalib__storage_check_,
@@ -4782,20 +4750,6 @@ float GraphSolver::DoRetractScore(float* predicted_decrease) {
       pinhole_split_fixed_focal_fixed_principal_point_fixed_point_num_max_,
       solver__res_tot_,
       pinhole_split_fixed_focal_fixed_principal_point_fixed_point_num_);
-  if (predicted_decrease != nullptr) {
-    // These two scratch scalars are allocated consecutively by the generator.
-    if (solver__res_tot_ != solver__pred_decrease_tot_ + 1) {
-      throw std::runtime_error("Caspar score/prediction scratch layout changed");
-    }
-    LaunchPredDecrease();
-    float values[2];
-    if (cudaMemcpy(values, solver__pred_decrease_tot_, sizeof(values),
-                   cudaMemcpyDeviceToHost) != cudaSuccess) {
-      throw std::runtime_error("Caspar score/prediction readback failed");
-    }
-    *predicted_decrease = 0.5 * values[0];
-    return 0.5 * values[1];
-  }
   return 0.5 * ReadCuMem(solver__res_tot_);
 }
 
@@ -4886,7 +4840,7 @@ void GraphSolver::DoUpdateP() {
       SimpleRadialPrincipalPoint_num_, SimpleRadialPrincipalPoint_num_);
 }
 
-void GraphSolver::LaunchPredDecrease() {
+float GraphSolver::GetPredDecrease() {
   Zero(solver__pred_decrease_tot_, solver__pred_decrease_tot_ + 1);
   PinholeCalibPredDecreaseTimesTwo(
       nodes__PinholeCalib__step_, PinholeCalib_num_,
@@ -4936,10 +4890,6 @@ void GraphSolver::LaunchPredDecrease() {
       SimpleRadialPrincipalPoint_num_, solver__current_diag_,
       nodes__SimpleRadialPrincipalPoint__r_0_, SimpleRadialPrincipalPoint_num_,
       solver__pred_decrease_tot_, SimpleRadialPrincipalPoint_num_);
-}
-
-float GraphSolver::GetPredDecrease() {
-  LaunchPredDecrease();
   return 0.5 * ReadCuMem(solver__pred_decrease_tot_);
 }
 
@@ -4980,65 +4930,31 @@ void GraphSolver::SetPinholeCalibNodesFromStackedDevice(const float *const data,
                               PinholeCalib_num_max_, offset, num);
 }
 
-void GraphSolver::GetPinholeCalibNodesToStackedHost(float* const data,
+void GraphSolver::GetPinholeCalibNodesToStackedHost(float *const data,
                                                     const size_t offset,
                                                     const size_t num) {
-  if (offset > PinholeCalib_num_ || num > PinholeCalib_num_ - offset) {
-    throw std::runtime_error("PinholeCalib readback range exceeds node count");
+  cudaSetDevice(device_id_);
+  if (offset + num > PinholeCalib_num_) {
+    throw std::runtime_error(std::to_string(offset + num) +
+                             " > PinholeCalib_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 4;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (PinholeCalib_num_max_ > limit || offset > limit || num > limit - 31 ||
-      kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error(
-        "PinholeCalib readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(
-      PinholeCalibCasparToStacked(nodes__PinholeCalib__storage_current_,
-                                  marker__scratch_inout_,
-                                  PinholeCalib_num_max_,
-                                  offset,
-                                  num),
-      "PinholeCalibCasparToStacked");
-  CheckReadbackCuda(cudaMemcpy(data,
-                               marker__scratch_inout_,
-                               kDimension * num * sizeof(float),
-                               cudaMemcpyDeviceToHost),
-                    "cudaMemcpy device-to-host");
+  PinholeCalibCasparToStacked(nodes__PinholeCalib__storage_current_,
+                              marker__scratch_inout_, PinholeCalib_num_max_,
+                              offset, num);
+  cudaMemcpy(data, marker__scratch_inout_, 4 * num * sizeof(float),
+             cudaMemcpyDeviceToHost);
 }
 
-void GraphSolver::GetPinholeCalibNodesToStackedDevice(float* const data,
+void GraphSolver::GetPinholeCalibNodesToStackedDevice(float *const data,
                                                       const size_t offset,
                                                       const size_t num) {
-  if (offset > PinholeCalib_num_ || num > PinholeCalib_num_ - offset) {
-    throw std::runtime_error("PinholeCalib readback range exceeds node count");
+  cudaSetDevice(device_id_);
+  if (offset + num > PinholeCalib_num_) {
+    throw std::runtime_error(std::to_string(offset + num) +
+                             " > PinholeCalib_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 4;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (PinholeCalib_num_max_ > limit || offset > limit || num > limit - 31 ||
-      kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error(
-        "PinholeCalib readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(
-      PinholeCalibCasparToStacked(nodes__PinholeCalib__storage_current_,
-                                  data,
-                                  PinholeCalib_num_max_,
-                                  offset,
-                                  num),
-      "PinholeCalibCasparToStacked");
+  PinholeCalibCasparToStacked(nodes__PinholeCalib__storage_current_, data,
+                              PinholeCalib_num_max_, offset, num);
 }
 
 void GraphSolver::SetPinholeFocalNum(const size_t num) {
@@ -5076,65 +4992,31 @@ void GraphSolver::SetPinholeFocalNodesFromStackedDevice(const float *const data,
                               PinholeFocal_num_max_, offset, num);
 }
 
-void GraphSolver::GetPinholeFocalNodesToStackedHost(float* const data,
+void GraphSolver::GetPinholeFocalNodesToStackedHost(float *const data,
                                                     const size_t offset,
                                                     const size_t num) {
-  if (offset > PinholeFocal_num_ || num > PinholeFocal_num_ - offset) {
-    throw std::runtime_error("PinholeFocal readback range exceeds node count");
+  cudaSetDevice(device_id_);
+  if (offset + num > PinholeFocal_num_) {
+    throw std::runtime_error(std::to_string(offset + num) +
+                             " > PinholeFocal_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 2;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (PinholeFocal_num_max_ > limit || offset > limit || num > limit - 31 ||
-      kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error(
-        "PinholeFocal readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(
-      PinholeFocalCasparToStacked(nodes__PinholeFocal__storage_current_,
-                                  marker__scratch_inout_,
-                                  PinholeFocal_num_max_,
-                                  offset,
-                                  num),
-      "PinholeFocalCasparToStacked");
-  CheckReadbackCuda(cudaMemcpy(data,
-                               marker__scratch_inout_,
-                               kDimension * num * sizeof(float),
-                               cudaMemcpyDeviceToHost),
-                    "cudaMemcpy device-to-host");
+  PinholeFocalCasparToStacked(nodes__PinholeFocal__storage_current_,
+                              marker__scratch_inout_, PinholeFocal_num_max_,
+                              offset, num);
+  cudaMemcpy(data, marker__scratch_inout_, 2 * num * sizeof(float),
+             cudaMemcpyDeviceToHost);
 }
 
-void GraphSolver::GetPinholeFocalNodesToStackedDevice(float* const data,
+void GraphSolver::GetPinholeFocalNodesToStackedDevice(float *const data,
                                                       const size_t offset,
                                                       const size_t num) {
-  if (offset > PinholeFocal_num_ || num > PinholeFocal_num_ - offset) {
-    throw std::runtime_error("PinholeFocal readback range exceeds node count");
+  cudaSetDevice(device_id_);
+  if (offset + num > PinholeFocal_num_) {
+    throw std::runtime_error(std::to_string(offset + num) +
+                             " > PinholeFocal_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 2;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (PinholeFocal_num_max_ > limit || offset > limit || num > limit - 31 ||
-      kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error(
-        "PinholeFocal readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(
-      PinholeFocalCasparToStacked(nodes__PinholeFocal__storage_current_,
-                                  data,
-                                  PinholeFocal_num_max_,
-                                  offset,
-                                  num),
-      "PinholeFocalCasparToStacked");
+  PinholeFocalCasparToStacked(nodes__PinholeFocal__storage_current_, data,
+                              PinholeFocal_num_max_, offset, num);
 }
 
 void GraphSolver::SetPinholePoseNum(const size_t num) {
@@ -5172,65 +5054,31 @@ void GraphSolver::SetPinholePoseNodesFromStackedDevice(const float *const data,
                              PinholePose_num_max_, offset, num);
 }
 
-void GraphSolver::GetPinholePoseNodesToStackedHost(float* const data,
+void GraphSolver::GetPinholePoseNodesToStackedHost(float *const data,
                                                    const size_t offset,
                                                    const size_t num) {
-  if (offset > PinholePose_num_ || num > PinholePose_num_ - offset) {
-    throw std::runtime_error("PinholePose readback range exceeds node count");
+  cudaSetDevice(device_id_);
+  if (offset + num > PinholePose_num_) {
+    throw std::runtime_error(std::to_string(offset + num) +
+                             " > PinholePose_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 7;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (PinholePose_num_max_ > limit || offset > limit || num > limit - 31 ||
-      kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error(
-        "PinholePose readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(
-      PinholePoseCasparToStacked(nodes__PinholePose__storage_current_,
-                                 marker__scratch_inout_,
-                                 PinholePose_num_max_,
-                                 offset,
-                                 num),
-      "PinholePoseCasparToStacked");
-  CheckReadbackCuda(cudaMemcpy(data,
-                               marker__scratch_inout_,
-                               kDimension * num * sizeof(float),
-                               cudaMemcpyDeviceToHost),
-                    "cudaMemcpy device-to-host");
+  PinholePoseCasparToStacked(nodes__PinholePose__storage_current_,
+                             marker__scratch_inout_, PinholePose_num_max_,
+                             offset, num);
+  cudaMemcpy(data, marker__scratch_inout_, 7 * num * sizeof(float),
+             cudaMemcpyDeviceToHost);
 }
 
-void GraphSolver::GetPinholePoseNodesToStackedDevice(float* const data,
+void GraphSolver::GetPinholePoseNodesToStackedDevice(float *const data,
                                                      const size_t offset,
                                                      const size_t num) {
-  if (offset > PinholePose_num_ || num > PinholePose_num_ - offset) {
-    throw std::runtime_error("PinholePose readback range exceeds node count");
+  cudaSetDevice(device_id_);
+  if (offset + num > PinholePose_num_) {
+    throw std::runtime_error(std::to_string(offset + num) +
+                             " > PinholePose_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 7;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (PinholePose_num_max_ > limit || offset > limit || num > limit - 31 ||
-      kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error(
-        "PinholePose readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(
-      PinholePoseCasparToStacked(nodes__PinholePose__storage_current_,
-                                 data,
-                                 PinholePose_num_max_,
-                                 offset,
-                                 num),
-      "PinholePoseCasparToStacked");
+  PinholePoseCasparToStacked(nodes__PinholePose__storage_current_, data,
+                             PinholePose_num_max_, offset, num);
 }
 
 void GraphSolver::SetPinholePrincipalPointNum(const size_t num) {
@@ -5269,66 +5117,29 @@ void GraphSolver::SetPinholePrincipalPointNodesFromStackedDevice(
 }
 
 void GraphSolver::GetPinholePrincipalPointNodesToStackedHost(
-    float* const data, const size_t offset, const size_t num) {
-  if (offset > PinholePrincipalPoint_num_ ||
-      num > PinholePrincipalPoint_num_ - offset) {
-    throw std::runtime_error(
-        "PinholePrincipalPoint readback range exceeds node count");
+    float *const data, const size_t offset, const size_t num) {
+  cudaSetDevice(device_id_);
+  if (offset + num > PinholePrincipalPoint_num_) {
+    throw std::runtime_error(std::to_string(offset + num) +
+                             " > PinholePrincipalPoint_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 2;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (PinholePrincipalPoint_num_max_ > limit || offset > limit ||
-      num > limit - 31 || kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error(
-        "PinholePrincipalPoint readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(PinholePrincipalPointCasparToStacked(
-                        nodes__PinholePrincipalPoint__storage_current_,
-                        marker__scratch_inout_,
-                        PinholePrincipalPoint_num_max_,
-                        offset,
-                        num),
-                    "PinholePrincipalPointCasparToStacked");
-  CheckReadbackCuda(cudaMemcpy(data,
-                               marker__scratch_inout_,
-                               kDimension * num * sizeof(float),
-                               cudaMemcpyDeviceToHost),
-                    "cudaMemcpy device-to-host");
+  PinholePrincipalPointCasparToStacked(
+      nodes__PinholePrincipalPoint__storage_current_, marker__scratch_inout_,
+      PinholePrincipalPoint_num_max_, offset, num);
+  cudaMemcpy(data, marker__scratch_inout_, 2 * num * sizeof(float),
+             cudaMemcpyDeviceToHost);
 }
 
 void GraphSolver::GetPinholePrincipalPointNodesToStackedDevice(
-    float* const data, const size_t offset, const size_t num) {
-  if (offset > PinholePrincipalPoint_num_ ||
-      num > PinholePrincipalPoint_num_ - offset) {
-    throw std::runtime_error(
-        "PinholePrincipalPoint readback range exceeds node count");
+    float *const data, const size_t offset, const size_t num) {
+  cudaSetDevice(device_id_);
+  if (offset + num > PinholePrincipalPoint_num_) {
+    throw std::runtime_error(std::to_string(offset + num) +
+                             " > PinholePrincipalPoint_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 2;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (PinholePrincipalPoint_num_max_ > limit || offset > limit ||
-      num > limit - 31 || kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error(
-        "PinholePrincipalPoint readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(PinholePrincipalPointCasparToStacked(
-                        nodes__PinholePrincipalPoint__storage_current_,
-                        data,
-                        PinholePrincipalPoint_num_max_,
-                        offset,
-                        num),
-                    "PinholePrincipalPointCasparToStacked");
+  PinholePrincipalPointCasparToStacked(
+      nodes__PinholePrincipalPoint__storage_current_, data,
+      PinholePrincipalPoint_num_max_, offset, num);
 }
 
 void GraphSolver::SetPointNum(const size_t num) {
@@ -5363,59 +5174,28 @@ void GraphSolver::SetPointNodesFromStackedDevice(const float *const data,
                        offset, num);
 }
 
-void GraphSolver::GetPointNodesToStackedHost(float* const data,
+void GraphSolver::GetPointNodesToStackedHost(float *const data,
                                              const size_t offset,
                                              const size_t num) {
-  if (offset > Point_num_ || num > Point_num_ - offset) {
-    throw std::runtime_error("Point readback range exceeds node count");
+  cudaSetDevice(device_id_);
+  if (offset + num > Point_num_) {
+    throw std::runtime_error(std::to_string(offset + num) + " > Point_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 3;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (Point_num_max_ > limit || offset > limit || num > limit - 31 ||
-      kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error("Point readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(PointCasparToStacked(nodes__Point__storage_current_,
-                                         marker__scratch_inout_,
-                                         Point_num_max_,
-                                         offset,
-                                         num),
-                    "PointCasparToStacked");
-  CheckReadbackCuda(cudaMemcpy(data,
-                               marker__scratch_inout_,
-                               kDimension * num * sizeof(float),
-                               cudaMemcpyDeviceToHost),
-                    "cudaMemcpy device-to-host");
+  PointCasparToStacked(nodes__Point__storage_current_, marker__scratch_inout_,
+                       Point_num_max_, offset, num);
+  cudaMemcpy(data, marker__scratch_inout_, 3 * num * sizeof(float),
+             cudaMemcpyDeviceToHost);
 }
 
-void GraphSolver::GetPointNodesToStackedDevice(float* const data,
+void GraphSolver::GetPointNodesToStackedDevice(float *const data,
                                                const size_t offset,
                                                const size_t num) {
-  if (offset > Point_num_ || num > Point_num_ - offset) {
-    throw std::runtime_error("Point readback range exceeds node count");
+  cudaSetDevice(device_id_);
+  if (offset + num > Point_num_) {
+    throw std::runtime_error(std::to_string(offset + num) + " > Point_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 3;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (Point_num_max_ > limit || offset > limit || num > limit - 31 ||
-      kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error("Point readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(
-      PointCasparToStacked(
-          nodes__Point__storage_current_, data, Point_num_max_, offset, num),
-      "PointCasparToStacked");
+  PointCasparToStacked(nodes__Point__storage_current_, data, Point_num_max_,
+                       offset, num);
 }
 
 void GraphSolver::SetSimpleRadialCalibNum(const size_t num) {
@@ -5453,69 +5233,32 @@ void GraphSolver::SetSimpleRadialCalibNodesFromStackedDevice(
                                    SimpleRadialCalib_num_max_, offset, num);
 }
 
-void GraphSolver::GetSimpleRadialCalibNodesToStackedHost(float* const data,
+void GraphSolver::GetSimpleRadialCalibNodesToStackedHost(float *const data,
                                                          const size_t offset,
                                                          const size_t num) {
-  if (offset > SimpleRadialCalib_num_ ||
-      num > SimpleRadialCalib_num_ - offset) {
-    throw std::runtime_error(
-        "SimpleRadialCalib readback range exceeds node count");
+  cudaSetDevice(device_id_);
+  if (offset + num > SimpleRadialCalib_num_) {
+    throw std::runtime_error(std::to_string(offset + num) +
+                             " > SimpleRadialCalib_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 4;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (SimpleRadialCalib_num_max_ > limit || offset > limit ||
-      num > limit - 31 || kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error(
-        "SimpleRadialCalib readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(SimpleRadialCalibCasparToStacked(
-                        nodes__SimpleRadialCalib__storage_current_,
-                        marker__scratch_inout_,
-                        SimpleRadialCalib_num_max_,
-                        offset,
-                        num),
-                    "SimpleRadialCalibCasparToStacked");
-  CheckReadbackCuda(cudaMemcpy(data,
-                               marker__scratch_inout_,
-                               kDimension * num * sizeof(float),
-                               cudaMemcpyDeviceToHost),
-                    "cudaMemcpy device-to-host");
+  SimpleRadialCalibCasparToStacked(nodes__SimpleRadialCalib__storage_current_,
+                                   marker__scratch_inout_,
+                                   SimpleRadialCalib_num_max_, offset, num);
+  cudaMemcpy(data, marker__scratch_inout_, 4 * num * sizeof(float),
+             cudaMemcpyDeviceToHost);
 }
 
-void GraphSolver::GetSimpleRadialCalibNodesToStackedDevice(float* const data,
+void GraphSolver::GetSimpleRadialCalibNodesToStackedDevice(float *const data,
                                                            const size_t offset,
                                                            const size_t num) {
-  if (offset > SimpleRadialCalib_num_ ||
-      num > SimpleRadialCalib_num_ - offset) {
-    throw std::runtime_error(
-        "SimpleRadialCalib readback range exceeds node count");
+  cudaSetDevice(device_id_);
+  if (offset + num > SimpleRadialCalib_num_) {
+    throw std::runtime_error(std::to_string(offset + num) +
+                             " > SimpleRadialCalib_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 4;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (SimpleRadialCalib_num_max_ > limit || offset > limit ||
-      num > limit - 31 || kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error(
-        "SimpleRadialCalib readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(SimpleRadialCalibCasparToStacked(
-                        nodes__SimpleRadialCalib__storage_current_,
-                        data,
-                        SimpleRadialCalib_num_max_,
-                        offset,
-                        num),
-                    "SimpleRadialCalibCasparToStacked");
+  SimpleRadialCalibCasparToStacked(nodes__SimpleRadialCalib__storage_current_,
+                                   data, SimpleRadialCalib_num_max_, offset,
+                                   num);
 }
 
 void GraphSolver::SetSimpleRadialFocalAndExtraNum(const size_t num) {
@@ -5555,66 +5298,29 @@ void GraphSolver::SetSimpleRadialFocalAndExtraNodesFromStackedDevice(
 }
 
 void GraphSolver::GetSimpleRadialFocalAndExtraNodesToStackedHost(
-    float* const data, const size_t offset, const size_t num) {
-  if (offset > SimpleRadialFocalAndExtra_num_ ||
-      num > SimpleRadialFocalAndExtra_num_ - offset) {
-    throw std::runtime_error(
-        "SimpleRadialFocalAndExtra readback range exceeds node count");
+    float *const data, const size_t offset, const size_t num) {
+  cudaSetDevice(device_id_);
+  if (offset + num > SimpleRadialFocalAndExtra_num_) {
+    throw std::runtime_error(std::to_string(offset + num) +
+                             " > SimpleRadialFocalAndExtra_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 2;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (SimpleRadialFocalAndExtra_num_max_ > limit || offset > limit ||
-      num > limit - 31 || kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error(
-        "SimpleRadialFocalAndExtra readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(SimpleRadialFocalAndExtraCasparToStacked(
-                        nodes__SimpleRadialFocalAndExtra__storage_current_,
-                        marker__scratch_inout_,
-                        SimpleRadialFocalAndExtra_num_max_,
-                        offset,
-                        num),
-                    "SimpleRadialFocalAndExtraCasparToStacked");
-  CheckReadbackCuda(cudaMemcpy(data,
-                               marker__scratch_inout_,
-                               kDimension * num * sizeof(float),
-                               cudaMemcpyDeviceToHost),
-                    "cudaMemcpy device-to-host");
+  SimpleRadialFocalAndExtraCasparToStacked(
+      nodes__SimpleRadialFocalAndExtra__storage_current_,
+      marker__scratch_inout_, SimpleRadialFocalAndExtra_num_max_, offset, num);
+  cudaMemcpy(data, marker__scratch_inout_, 2 * num * sizeof(float),
+             cudaMemcpyDeviceToHost);
 }
 
 void GraphSolver::GetSimpleRadialFocalAndExtraNodesToStackedDevice(
-    float* const data, const size_t offset, const size_t num) {
-  if (offset > SimpleRadialFocalAndExtra_num_ ||
-      num > SimpleRadialFocalAndExtra_num_ - offset) {
-    throw std::runtime_error(
-        "SimpleRadialFocalAndExtra readback range exceeds node count");
+    float *const data, const size_t offset, const size_t num) {
+  cudaSetDevice(device_id_);
+  if (offset + num > SimpleRadialFocalAndExtra_num_) {
+    throw std::runtime_error(std::to_string(offset + num) +
+                             " > SimpleRadialFocalAndExtra_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 2;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (SimpleRadialFocalAndExtra_num_max_ > limit || offset > limit ||
-      num > limit - 31 || kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error(
-        "SimpleRadialFocalAndExtra readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(SimpleRadialFocalAndExtraCasparToStacked(
-                        nodes__SimpleRadialFocalAndExtra__storage_current_,
-                        data,
-                        SimpleRadialFocalAndExtra_num_max_,
-                        offset,
-                        num),
-                    "SimpleRadialFocalAndExtraCasparToStacked");
+  SimpleRadialFocalAndExtraCasparToStacked(
+      nodes__SimpleRadialFocalAndExtra__storage_current_, data,
+      SimpleRadialFocalAndExtra_num_max_, offset, num);
 }
 
 void GraphSolver::SetSimpleRadialPoseNum(const size_t num) {
@@ -5652,67 +5358,31 @@ void GraphSolver::SetSimpleRadialPoseNodesFromStackedDevice(
                                   SimpleRadialPose_num_max_, offset, num);
 }
 
-void GraphSolver::GetSimpleRadialPoseNodesToStackedHost(float* const data,
+void GraphSolver::GetSimpleRadialPoseNodesToStackedHost(float *const data,
                                                         const size_t offset,
                                                         const size_t num) {
-  if (offset > SimpleRadialPose_num_ || num > SimpleRadialPose_num_ - offset) {
-    throw std::runtime_error(
-        "SimpleRadialPose readback range exceeds node count");
+  cudaSetDevice(device_id_);
+  if (offset + num > SimpleRadialPose_num_) {
+    throw std::runtime_error(std::to_string(offset + num) +
+                             " > SimpleRadialPose_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 7;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (SimpleRadialPose_num_max_ > limit || offset > limit || num > limit - 31 ||
-      kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error(
-        "SimpleRadialPose readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(
-      SimpleRadialPoseCasparToStacked(nodes__SimpleRadialPose__storage_current_,
-                                      marker__scratch_inout_,
-                                      SimpleRadialPose_num_max_,
-                                      offset,
-                                      num),
-      "SimpleRadialPoseCasparToStacked");
-  CheckReadbackCuda(cudaMemcpy(data,
-                               marker__scratch_inout_,
-                               kDimension * num * sizeof(float),
-                               cudaMemcpyDeviceToHost),
-                    "cudaMemcpy device-to-host");
+  SimpleRadialPoseCasparToStacked(nodes__SimpleRadialPose__storage_current_,
+                                  marker__scratch_inout_,
+                                  SimpleRadialPose_num_max_, offset, num);
+  cudaMemcpy(data, marker__scratch_inout_, 7 * num * sizeof(float),
+             cudaMemcpyDeviceToHost);
 }
 
-void GraphSolver::GetSimpleRadialPoseNodesToStackedDevice(float* const data,
+void GraphSolver::GetSimpleRadialPoseNodesToStackedDevice(float *const data,
                                                           const size_t offset,
                                                           const size_t num) {
-  if (offset > SimpleRadialPose_num_ || num > SimpleRadialPose_num_ - offset) {
-    throw std::runtime_error(
-        "SimpleRadialPose readback range exceeds node count");
+  cudaSetDevice(device_id_);
+  if (offset + num > SimpleRadialPose_num_) {
+    throw std::runtime_error(std::to_string(offset + num) +
+                             " > SimpleRadialPose_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 7;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (SimpleRadialPose_num_max_ > limit || offset > limit || num > limit - 31 ||
-      kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error(
-        "SimpleRadialPose readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(
-      SimpleRadialPoseCasparToStacked(nodes__SimpleRadialPose__storage_current_,
-                                      data,
-                                      SimpleRadialPose_num_max_,
-                                      offset,
-                                      num),
-      "SimpleRadialPoseCasparToStacked");
+  SimpleRadialPoseCasparToStacked(nodes__SimpleRadialPose__storage_current_,
+                                  data, SimpleRadialPose_num_max_, offset, num);
 }
 
 void GraphSolver::SetSimpleRadialPrincipalPointNum(const size_t num) {
@@ -5752,66 +5422,29 @@ void GraphSolver::SetSimpleRadialPrincipalPointNodesFromStackedDevice(
 }
 
 void GraphSolver::GetSimpleRadialPrincipalPointNodesToStackedHost(
-    float* const data, const size_t offset, const size_t num) {
-  if (offset > SimpleRadialPrincipalPoint_num_ ||
-      num > SimpleRadialPrincipalPoint_num_ - offset) {
-    throw std::runtime_error(
-        "SimpleRadialPrincipalPoint readback range exceeds node count");
+    float *const data, const size_t offset, const size_t num) {
+  cudaSetDevice(device_id_);
+  if (offset + num > SimpleRadialPrincipalPoint_num_) {
+    throw std::runtime_error(std::to_string(offset + num) +
+                             " > SimpleRadialPrincipalPoint_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 2;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (SimpleRadialPrincipalPoint_num_max_ > limit || offset > limit ||
-      num > limit - 31 || kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error(
-        "SimpleRadialPrincipalPoint readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(SimpleRadialPrincipalPointCasparToStacked(
-                        nodes__SimpleRadialPrincipalPoint__storage_current_,
-                        marker__scratch_inout_,
-                        SimpleRadialPrincipalPoint_num_max_,
-                        offset,
-                        num),
-                    "SimpleRadialPrincipalPointCasparToStacked");
-  CheckReadbackCuda(cudaMemcpy(data,
-                               marker__scratch_inout_,
-                               kDimension * num * sizeof(float),
-                               cudaMemcpyDeviceToHost),
-                    "cudaMemcpy device-to-host");
+  SimpleRadialPrincipalPointCasparToStacked(
+      nodes__SimpleRadialPrincipalPoint__storage_current_,
+      marker__scratch_inout_, SimpleRadialPrincipalPoint_num_max_, offset, num);
+  cudaMemcpy(data, marker__scratch_inout_, 2 * num * sizeof(float),
+             cudaMemcpyDeviceToHost);
 }
 
 void GraphSolver::GetSimpleRadialPrincipalPointNodesToStackedDevice(
-    float* const data, const size_t offset, const size_t num) {
-  if (offset > SimpleRadialPrincipalPoint_num_ ||
-      num > SimpleRadialPrincipalPoint_num_ - offset) {
-    throw std::runtime_error(
-        "SimpleRadialPrincipalPoint readback range exceeds node count");
+    float *const data, const size_t offset, const size_t num) {
+  cudaSetDevice(device_id_);
+  if (offset + num > SimpleRadialPrincipalPoint_num_) {
+    throw std::runtime_error(std::to_string(offset + num) +
+                             " > SimpleRadialPrincipalPoint_num_");
   }
-  if (num == 0) {
-    return;
-  }
-  constexpr size_t kDimension = 2;
-  // The current mapper rounds up unsigned counts in blocks of 32.
-  const size_t limit = std::numeric_limits<unsigned int>::max();
-  if (SimpleRadialPrincipalPoint_num_max_ > limit || offset > limit ||
-      num > limit - 31 || kDimension == 0 ||
-      num > std::numeric_limits<size_t>::max() / sizeof(float) / kDimension) {
-    throw std::runtime_error(
-        "SimpleRadialPrincipalPoint readback exceeds mapping argument limits");
-  }
-  CheckReadbackCuda(cudaSetDevice(device_id_), "cudaSetDevice");
-  CheckReadbackCuda(SimpleRadialPrincipalPointCasparToStacked(
-                        nodes__SimpleRadialPrincipalPoint__storage_current_,
-                        data,
-                        SimpleRadialPrincipalPoint_num_max_,
-                        offset,
-                        num),
-                    "SimpleRadialPrincipalPointCasparToStacked");
+  SimpleRadialPrincipalPointCasparToStacked(
+      nodes__SimpleRadialPrincipalPoint__storage_current_, data,
+      SimpleRadialPrincipalPoint_num_max_, offset, num);
 }
 
 void GraphSolver::SetSimpleRadialNum(const size_t num) {
@@ -12527,37 +12160,7 @@ size_t GraphSolver::get_nbytes() {
                          4 * SimpleRadialCalib_num_max_,
                          2 * SimpleRadialFocalAndExtra_num_max_,
                          7 * SimpleRadialPose_num_max_,
-                         2 * SimpleRadialPrincipalPoint_num_max_,
-                         7 * simple_radial_num_max_,
-                         7 * simple_radial_fixed_pose_num_max_,
-                         7 * simple_radial_fixed_point_num_max_,
-                         7 * simple_radial_fixed_pose_fixed_point_num_max_,
-                         7 * pinhole_num_max_,
-                         7 * pinhole_fixed_pose_num_max_,
-                         7 * pinhole_fixed_point_num_max_,
-                         7 * pinhole_fixed_pose_fixed_point_num_max_,
-                         7 * simple_radial_split_fixed_focal_and_extra_num_max_,
-                         7 * simple_radial_split_fixed_principal_point_num_max_,
-                         7 * simple_radial_split_fixed_pose_fixed_focal_and_extra_num_max_,
-                         7 * simple_radial_split_fixed_pose_fixed_principal_point_num_max_,
-                         7 * simple_radial_split_fixed_focal_and_extra_fixed_principal_point_num_max_,
-                         7 * simple_radial_split_fixed_focal_and_extra_fixed_point_num_max_,
-                         7 * simple_radial_split_fixed_principal_point_fixed_point_num_max_,
-                         7 * simple_radial_split_fixed_pose_fixed_focal_and_extra_fixed_principal_point_num_max_,
-                         7 * simple_radial_split_fixed_pose_fixed_focal_and_extra_fixed_point_num_max_,
-                         7 * simple_radial_split_fixed_pose_fixed_principal_point_fixed_point_num_max_,
-                         7 * simple_radial_split_fixed_focal_and_extra_fixed_principal_point_fixed_point_num_max_,
-                         7 * pinhole_split_fixed_focal_num_max_,
-                         7 * pinhole_split_fixed_principal_point_num_max_,
-                         7 * pinhole_split_fixed_pose_fixed_focal_num_max_,
-                         7 * pinhole_split_fixed_pose_fixed_principal_point_num_max_,
-                         7 * pinhole_split_fixed_focal_fixed_principal_point_num_max_,
-                         7 * pinhole_split_fixed_focal_fixed_point_num_max_,
-                         7 * pinhole_split_fixed_principal_point_fixed_point_num_max_,
-                         7 * pinhole_split_fixed_pose_fixed_focal_fixed_principal_point_num_max_,
-                         7 * pinhole_split_fixed_pose_fixed_focal_fixed_point_num_max_,
-                         7 * pinhole_split_fixed_pose_fixed_principal_point_fixed_point_num_max_,
-                         7 * pinhole_split_fixed_focal_fixed_principal_point_fixed_point_num_max_}) *
+                         2 * SimpleRadialPrincipalPoint_num_max_}) *
                    sizeof(float));
   increment_offset<float>(offset, 0 * 0, 4);
   increment_offset<float>(offset, 2 * simple_radial_num_, 4);

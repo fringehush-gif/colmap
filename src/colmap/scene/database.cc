@@ -7,7 +7,6 @@
 #include "colmap/util/hash_containers.h"
 
 #include <numeric>
-#include <stdexcept>
 
 namespace colmap {
 
@@ -172,10 +171,14 @@ void Database::Merge(const Database& database1,
         << image.Name() << " in both databases";
     const image_t new_image_id = merged_database->WriteImage(image);
     new_image_ids1.emplace(image.ImageId(), new_image_id);
-    const auto keypoints = database1.ReadKeypoints(image.ImageId());
-    const auto descriptors = database1.ReadDescriptors(image.ImageId());
-    merged_database->WriteKeypoints(new_image_id, keypoints);
-    merged_database->WriteDescriptors(new_image_id, descriptors);
+    if (database1.ExistsKeypoints(image.ImageId())) {
+      merged_database->WriteKeypoints(new_image_id,
+                                      database1.ReadKeypoints(image.ImageId()));
+    }
+    if (database1.ExistsDescriptors(image.ImageId())) {
+      merged_database->WriteDescriptors(
+          new_image_id, database1.ReadDescriptors(image.ImageId()));
+    }
   }
 
   NodeHashMap<image_t, image_t> new_image_ids2;
@@ -188,10 +191,14 @@ void Database::Merge(const Database& database1,
         << image.Name() << " in both databases";
     const image_t new_image_id = merged_database->WriteImage(image);
     new_image_ids2.emplace(image.ImageId(), new_image_id);
-    const auto keypoints = database2.ReadKeypoints(image.ImageId());
-    const auto descriptors = database2.ReadDescriptors(image.ImageId());
-    merged_database->WriteKeypoints(new_image_id, keypoints);
-    merged_database->WriteDescriptors(new_image_id, descriptors);
+    if (database2.ExistsKeypoints(image.ImageId())) {
+      merged_database->WriteKeypoints(new_image_id,
+                                      database2.ReadKeypoints(image.ImageId()));
+    }
+    if (database2.ExistsDescriptors(image.ImageId())) {
+      merged_database->WriteDescriptors(
+          new_image_id, database2.ReadDescriptors(image.ImageId()));
+    }
   }
 
   // Merge the frames.
@@ -306,13 +313,6 @@ void Database::Merge(const Database& database1,
         new_image_id1, new_image_id2, two_view_geometry);
   }
 }
-
-std::unique_ptr<DatabaseSavepoint> Database::CreateSavepoint() {
-  throw std::runtime_error("This database does not support savepoints");
-}
-
-DatabaseSavepoint::DatabaseSavepoint(Database* database)
-    : database_lock_(THROW_CHECK_NOTNULL(database)->transaction_mutex_) {}
 
 DatabaseTransaction::DatabaseTransaction(Database* database)
     : database_(database), database_lock_(database->transaction_mutex_) {

@@ -5,7 +5,6 @@
 #include "colmap/math/graph_cut.h"
 #include "colmap/math/math.h"
 #include "colmap/math/random.h"
-#include "colmap/mvs/delaunay_meshing_worker.h"
 #include "colmap/mvs/fusion.h"
 #include "colmap/scene/reconstruction.h"
 #include "colmap/util/file.h"
@@ -14,7 +13,6 @@
 
 #include <cmath>
 #include <fstream>
-#include <mutex>
 #include <vector>
 
 #include <omp.h>
@@ -229,22 +227,17 @@ class DelaunayMeshingInput {
 
       const K::Point_3 point_position = EigenToCGAL(point.position);
 
-      // Insert point into triangulation until there is one cell.
-      if (triangulation.number_of_vertices() < 4) {
+      // Insert points until the triangulation contains a 3D cell.
+      if (triangulation.dimension() < 3) {
         triangulation.insert(point_position);
         continue;
       }
 
-      Delaunay::Locate_type locate_type;
-      int locate_i = -1;
-      int locate_j = -1;
-      const Delaunay::Cell_handle cell =
-          triangulation.locate(point_position, locate_type, locate_i, locate_j);
+      const Delaunay::Cell_handle cell = triangulation.locate(point_position);
 
       // If the point is outside the current hull, then extend the hull.
       if (triangulation.is_infinite(cell)) {
-        triangulation.insert(
-            point_position, locate_type, cell, locate_i, locate_j);
+        triangulation.insert(point_position);
         continue;
       }
 
@@ -301,8 +294,7 @@ class DelaunayMeshingInput {
       }
 
       if (insert_point) {
-        triangulation.insert(
-            point_position, locate_type, cell, locate_i, locate_j);
+        triangulation.insert(point_position);
       }
     }
 
@@ -318,7 +310,8 @@ struct DelaunayMeshingEdgeWeightComputer {
   DelaunayMeshingEdgeWeightComputer(const Delaunay& triangulation,
                                     const double visibility_sigma,
                                     const double distance_sigma_factor)
-      : visibility_normalization_(-0.5 /
+      : visibility_threshold_(5 * visibility_sigma),
+        visibility_normalization_(-0.5 /
                                   (visibility_sigma * visibility_sigma)) {
     std::vector<float> edge_lengths;
     edge_lengths.reserve(triangulation.number_of_finite_edges());
@@ -333,36 +326,35 @@ struct DelaunayMeshingEdgeWeightComputer {
 
     distance_sigma_ = distance_sigma_factor *
                       std::max(std::sqrt(Percentile(edge_lengths, 25)), 1e-7);
+    distance_threshold_ = 5 * distance_sigma_;
     distance_normalization_ = -0.5 / (distance_sigma_ * distance_sigma_);
   }
 
   double DistanceSigma() const { return distance_sigma_; }
 
   double ComputeVisibilityProb(const double visibility_squared) const {
-    return ComputeProbability(visibility_squared, visibility_normalization_);
+    if (visibility_squared < visibility_threshold_) {
+      return std::max(
+          0.0, 1.0 - std::exp(visibility_squared * visibility_normalization_));
+    } else {
+      return 1.0;
+    }
   }
 
   double ComputeDistanceProb(const double distance_squared) const {
-    return ComputeProbability(distance_squared, distance_normalization_);
+    if (distance_squared < distance_threshold_) {
+      return std::max(
+          0.0, 1.0 - std::exp(distance_squared * distance_normalization_));
+    } else {
+      return 1.0;
+    }
   }
 
  private:
-  static double ComputeProbability(const double squared,
-                                   const double normalization) {
-    // Preserve zero probability even if sigma squared underflows and the
-    // normalization becomes negative infinity.
-    if (squared == 0.0) return 0.0;
-    const double exponent = squared * normalization;
-    // Saturate beyond five standard deviations in dimensionless units.
-    constexpr double kSaturationExponent = -0.5 * 5.0 * 5.0;
-    if (exponent > kSaturationExponent) {
-      return std::max(0.0, 1.0 - std::exp(exponent));
-    }
-    return 1.0;
-  }
-
+  double visibility_threshold_;
   double visibility_normalization_;
   double distance_sigma_;
+  double distance_threshold_;
   double distance_normalization_;
 };
 
@@ -612,6 +604,13 @@ PlyMesh DelaunayMeshing(const DelaunayMeshingOptions& options,
   const auto triangulation = input_data.CreateSubSampledDelaunayTriangulation(
       options.max_proj_dist, options.max_depth_dist);
 
+  // Ray traversal and graph construction require three-dimensional cells.
+  if (triangulation.dimension() < 3) {
+    LOG(WARNING) << "Input points do not form a 3D triangulation; returning "
+                    "an empty mesh.";
+    return {};
+  }
+
   // Helper class to efficiently trace rays through the triangulation.
   LOG(INFO) << "Initializing ray tracer...";
   const DelaunayTriangulationRayCaster ray_caster(triangulation);
@@ -635,13 +634,13 @@ PlyMesh DelaunayMeshing(const DelaunayMeshingOptions& options,
     cell_graph_data.emplace(it, DelaunayCellData(cell_graph_data.size()));
   }
 
-  // Merge one completed image at a time. Each worker retains at most one
-  // image's sparse weights; no separate result transport or queue is needed.
-  std::mutex integration_mutex;
-  size_t num_integrated_images = 0;
+  // Spawn threads for parallelized integration of images.
+  const int num_threads = GetEffectiveNumThreads(options.num_threads);
+  ThreadPool thread_pool(num_threads);
+  JobQueue<CellGraphData> result_queue(num_threads);
 
   // Function that accumulates edge weights in the s-t graph for a single image.
-  auto IntegrateImage = [&](const size_t image_idx) {
+  auto IntegreateImage = [&](const size_t image_idx) {
     // Accumulated weights for the current image only.
     CellGraphData image_cell_graph_data;
 
@@ -722,6 +721,9 @@ PlyMesh DelaunayMeshing(const DelaunayMeshingOptions& options,
         int behind_neighbor_idx = -1;
         double behind_distance_squared = 0.0;
         for (int neighbor_idx = 0; neighbor_idx < 4; ++neighbor_idx) {
+          if (triangulation.is_infinite(behind_point_cell, neighbor_idx)) {
+            continue;
+          }
           const K::Triangle_3 triangle =
               triangulation.triangle(behind_point_cell, neighbor_idx);
 
@@ -750,7 +752,52 @@ PlyMesh DelaunayMeshing(const DelaunayMeshingOptions& options,
       }
     }
 
-    std::lock_guard<std::mutex> lock(integration_mutex);
+    THROW_CHECK(result_queue.Push(std::move(image_cell_graph_data)));
+  };
+
+  auto IntegrateImageTask = [&, IntegreateImage](const size_t image_idx) {
+    try {
+      IntegreateImage(image_idx);
+    } catch (...) {
+      result_queue.Stop();
+      throw;
+    }
+  };
+
+  // Add first batch of images to the thread job queue.
+  size_t image_idx = 0;
+  const size_t init_num_tasks =
+      std::min(input_data.images.size(), 2 * thread_pool.NumThreads());
+  for (; image_idx < init_num_tasks; ++image_idx) {
+    thread_pool.AddTask(IntegrateImageTask, image_idx);
+  }
+
+  // Pop the integrated images from the thread job queue and integrate their
+  // accumulated weights into the global graph.
+  for (size_t i = 0; i < input_data.images.size(); ++i) {
+    Timer timer;
+    timer.Start();
+
+    LOG(INFO) << StringPrintf("Integrating image [%d/%d]",
+                              i + 1,
+                              input_data.images.size())
+              << std::flush;
+
+    // Push the next image to the queue.
+    if (image_idx < input_data.images.size()) {
+      thread_pool.AddTask(IntegrateImageTask, image_idx);
+      image_idx += 1;
+    }
+
+    // Pop the next results from the queue.
+    auto result = result_queue.Pop();
+    if (!result.IsValid()) {
+      thread_pool.Wait();
+    }
+    THROW_CHECK(result.IsValid());
+
+    // Accumulate the weights of the image into the global graph.
+    const auto& image_cell_graph_data = result.Data();
     for (const auto& [cell_handle, cell_data] : image_cell_graph_data) {
       auto& global_cell_data = cell_graph_data.at(cell_handle);
       global_cell_data.sink_weight += cell_data.sink_weight;
@@ -759,17 +806,9 @@ PlyMesh DelaunayMeshing(const DelaunayMeshingOptions& options,
         global_cell_data.edge_weights[j] += cell_data.edge_weights[j];
       }
     }
-    ++num_integrated_images;
-    LOG(INFO) << StringPrintf("Integrated image [%zu/%zu]",
-                              num_integrated_images,
-                              input_data.images.size());
-  };
 
-  internal::RunDelaunayImageWorkers(
-      input_data.images.size(),
-      GetEffectiveNumThreads(options.num_threads),
-      IntegrateImage,
-      [](ThreadPool& pool, const auto& worker) { pool.AddTask(worker); });
+    LOG(INFO) << StringPrintf(" in %.3fs", timer.ElapsedSeconds());
+  }
 
   // Setup the min-cut (max-flow) graph optimization.
 
@@ -874,6 +913,9 @@ PlyMesh DelaunayMeshing(const DelaunayMeshingOptions& options,
   LOG(INFO) << "Creating surface mesh model...";
 
   PlyMesh mesh;
+  if (surface_facets.empty()) {
+    return mesh;
+  }
 
   NodeHashMap<const Delaunay::Vertex_handle, size_t> surface_vertex_indices;
   surface_vertex_indices.reserve(surface_vertices.size());

@@ -5,8 +5,6 @@
 #include "colmap/image/warp.h"
 #include "colmap/math/math.h"
 
-#include <utility>
-
 namespace colmap {
 namespace mvs {
 
@@ -23,17 +21,11 @@ DepthMap::DepthMap(const size_t width,
 DepthMap::DepthMap(const Mat<float>& mat,
                    const float depth_min,
                    const float depth_max)
-    : DepthMap(0, 0, depth_min, depth_max) {
+    : Mat<float>(mat.GetWidth(), mat.GetHeight(), mat.GetDepth()),
+      depth_min_(depth_min),
+      depth_max_(depth_max) {
   THROW_CHECK_EQ(mat.GetDepth(), 1);
-  Mat<float>::operator=(mat);
-}
-
-DepthMap::DepthMap(Mat<float>&& mat,
-                   const float depth_min,
-                   const float depth_max)
-    : DepthMap(0, 0, depth_min, depth_max) {
-  THROW_CHECK_EQ(mat.GetDepth(), 1);
-  Mat<float>::operator=(std::move(mat));
+  data_ = mat.GetData();
 }
 
 void DepthMap::Rescale(const float factor) {
@@ -47,9 +39,11 @@ void DepthMap::Rescale(const float factor) {
   DownsampleImage(
       data_.data(), height_, width_, new_height, new_width, new_data.data());
 
-  data_ = std::move(new_data);
+  data_ = new_data;
   width_ = new_width;
   height_ = new_height;
+
+  data_.shrink_to_fit();
 }
 
 void DepthMap::Downsize(const size_t max_width, const size_t max_height) {
@@ -91,8 +85,11 @@ Bitmap DepthMap::ToBitmap(const float min_percentile,
       if (depth > 0) {
         const float robust_depth =
             std::clamp(depth, robust_depth_min, robust_depth_max);
+        // Keep valid depths visible when the percentile range collapses.
         const float gray =
-            (robust_depth - robust_depth_min) / robust_depth_range;
+            robust_depth_range == 0.0f
+                ? 0.5f
+                : (robust_depth - robust_depth_min) / robust_depth_range;
         bitmap.SetPixel(x, y, JetColormap::ToBitmapColor(gray));
       } else {
         bitmap.SetPixel(x, y, BitmapColor<uint8_t>(0));

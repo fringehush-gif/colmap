@@ -408,13 +408,11 @@ RegularTreeNode< Dim , FEMTreeNodeData , depth_and_offset_type >* FEMTree< Dim ,
 	Real width = Real(1.0);
 	FEMTreeNode* node = _spaceRoot;
 	LocalDepth d = _localDepth( node );
-	while( d<0 || d<maxDepth )
+	while( ( d<0 && node->children ) || ( d>=0 && d<maxDepth ) )
 	{
-		FEMTreeNode* childNodes = node->template getChildren< ThreadSafe >();
-		if( d<0 && !childNodes ) break;
-		if( !childNodes ) childNodes = node->template getOrInitChildren< ThreadSafe >( nodeAllocator , _nodeInitializer );
+		if( !node->children ) node->template initChildren< ThreadSafe >( nodeAllocator , _nodeInitializer );
 		int cIndex = FEMTreeNode::ChildIndex( center , p );
-		node = childNodes + cIndex;
+		node = node->children + cIndex;
 		d++;
 		width /= 2;
 		for( int d=0 ; d<Dim ; d++ )
@@ -439,9 +437,9 @@ RegularTreeNode< Dim , FEMTreeNodeData , depth_and_offset_type >* FEMTree< Dim ,
 
 	while( depth<maxDepth )
 	{
-		FEMTreeNode* childNodes = node->template getOrInitChildren< ThreadSafe >( nodeAllocator , _nodeInitializer );
+		if( !node->children ) node->template initChildren< ThreadSafe >( nodeAllocator , _nodeInitializer );
 		int cIndex = FEMTreeNode::ChildIndex( center , p );
-		node = childNodes + cIndex;
+		node = node->children + cIndex;
 
 		depth++;
 		width /= 2;
@@ -670,7 +668,7 @@ void FEMTree< Dim , Real >::processNeighbors( ProcessingNodeFunctor processingNo
 	std::vector< FEMTreeNode * > nodes;
 	nodes.reserve( _spaceRoot->nodes() );
 	_spaceRoot->processNodes( [&]( FEMTreeNode *node ){ if( processingNode(node) ) nodes.push_back( node ); } );
-	processNeighbors< LeftRadius , RightRadius , CreateNodes >( nodes.data() , nodes.size() , data , initialize );
+	processNeighbors< LeftRadius , RightRadius , CreateNodes >( &nodes[0] , nodes.size() , data , initialize );
 }
 
 template< unsigned int Dim , class Real >
@@ -703,7 +701,7 @@ void FEMTree< Dim , Real >::processNeighboringLeaves( IsProcessingNodeFunctor is
 	std::vector< FEMTreeNode * > nodes;
 	nodes.reserve( _spaceRoot->nodes() );
 	_spaceRoot->processNodes( [&]( FEMTreeNode *node ){ if( isProcessingNode(node) ) nodes.push_back( node ); } );
-	processNeighboringLeaves< LeftRadius , RightRadius >( nodes.data() , nodes.size() , kernel , processSubTree );
+	processNeighboringLeaves< LeftRadius , RightRadius >( &nodes[0] , nodes.size() , kernel , processSubTree );
 }
 
 template< unsigned int Dim , class Real >
@@ -918,24 +916,8 @@ SparseNodeData< OutData , UIntPack< DataSigs ... > > FEMTree< Dim , Real >::setI
 	pointDepthAndWeight.weight = 0;
 	SparseNodeData< OutData , UIntPack< DataSigs ... > > dataField;
 	std::vector< Point< Real , 2 > > pointDepthAndWeightSums( ThreadPool::NumThreads() , Point< Real , 2 >() );
-#if defined(POISSON_NORMAL_NATIVE_GPU)
-    constexpr bool normal_shape=Dim==3 && std::is_same_v<Real,float> &&
-        std::is_same_v<OutData,Point<Real,Dim>> && DensityDegree==2 &&
-        DataDegrees::Min()==2 && DataDegrees::Max()==2;
-    bool normal_gpu=normal_shape && density && ThreadPool::NumThreads()>0 &&
-        ::PoissonNormalCapture::admitted &&
-        samples.size()>=400000 && samples.size()<=4000000;
-    std::vector<std::vector<PoissonNormalGpu::Record>> normal_records;
-    if(normal_gpu)
-        normal_gpu=::PoissonNormalCapture::Prepare(
-            normal_records,ThreadPool::NumThreads(),samples.size());
-#endif // POISSON_NORMAL_NATIVE_GPU
 	ThreadPool::ParallelFor( 0 , samples.size() , [&]( unsigned int thread , size_t i )
 		{
-#if defined(POISSON_NORMAL_NATIVE_GPU)
-            ::PoissonNormalCapture::ThreadScope normal_scope(
-                normal_gpu ? &normal_records[thread] : nullptr);
-#endif
 			DensityKey& densityKey = densityKeys[ thread ];
 			DataKey& dataKey = dataKeys[ thread ];
 			const ProjectiveData< Point< Real , Dim > , Real >& sample = samples[i].sample;
@@ -984,92 +966,6 @@ SparseNodeData< OutData , UIntPack< DataSigs ... > > FEMTree< Dim , Real >::setI
 	for( unsigned int i=0 ; i<depthAndWeightSums.size() ; i++ ) pointDepthAndWeight.data += pointDepthAndWeightSums[i];
 	pointDepthAndWeight.weight = 0;
 	for( unsigned int i=0 ; i<depthAndWeightSums.size() ; i++ ) pointDepthAndWeight.weight += depthAndWeightSums[i];
-#if defined(POISSON_NORMAL_NATIVE_GPU)
-    if constexpr(normal_shape) if(normal_gpu)
-    {
-        const std::size_t count=(std::size_t)_nodeCount;
-        std::vector<const PoissonNormalGpu::Record*> blocks;
-        std::vector<std::size_t> counts;
-        std::size_t record_count=0;
-        for(const auto& records:normal_records)
-        {
-            blocks.push_back(records.data());
-            counts.push_back(records.size());
-            record_count+=records.size();
-        }
-        bool completed=false;
-        if(count && count<=128000000 && record_count && record_count<=8000000)
-        {
-            // Bound host readback to 4 MiB and retire capture storage before
-            // allocating the final typed field; ascending slabs retain IDs.
-            static constexpr std::size_t kReadbackSlabNodes=262144;
-            SparseNodeData<OutData,UIntPack<DataSigs...>> assembled;
-            struct ImportState {
-                SparseNodeData<OutData,UIntPack<DataSigs...>>* field;
-                std::vector<std::vector<PoissonNormalGpu::Record>>* records;
-                std::size_t count;
-                OutData zero;
-            } state{&assembled,&normal_records,count,zero};
-            PoissonNormalGpu::SlabCallbacks callbacks{
-                &state,
-                [](void* context) {
-                    auto& s=*static_cast<ImportState*>(context);
-                    for(auto& records:*s.records) {
-                        std::vector<PoissonNormalGpu::Record>().swap(records);
-                    }
-                    // Release captures before allocating the final typed field.
-                    s.field->_indices.resize(s.count,-1);
-                },
-                [](void* context,std::size_t begin,std::size_t count,
-                   const float* field,const std::uint32_t* touched) {
-                    auto& s=*static_cast<ImportState*>(context);
-                    std::size_t entries=s.field->_data.size();
-                    for(std::size_t i=0;i<count;++i)
-                        if(touched[i])s.field->_indices[begin+i]=(node_index_type)entries++;
-                    s.field->_data.resize(entries,s.zero);
-                    ThreadPool::ParallelFor(0,count,[&](unsigned int,std::size_t i) {
-                        if(touched[i]) {
-                            OutData value;
-                            for(int c=0;c<3;++c)value[c]=field[3*i+c];
-                            s.field->_data[s.field->_indices[begin+i]]=value;
-                        }
-                    });
-                }
-            };
-            PoissonNormalGpu::Stats stats{};
-            completed=PoissonNormalGpu::ReduceSlabs(
-                blocks.data(),counts.data(),blocks.size(),count,kReadbackSlabNodes,
-                callbacks,stats);
-            if(completed)dataField=std::move(assembled);
-        }
-        if(!completed)
-        {
-            // The conversion callback and tree growth have already happened.
-            // Replay only captured splats, never the sample loop.
-            if(dataField.size())
-                throw std::runtime_error("normal GPU replay after native field write");
-            std::vector<FEMTreeNode*> raw_nodes(count,nullptr);
-            _tree.processNodes([&](FEMTreeNode* current){
-                const node_index_type index=current->nodeData.nodeIndex;
-                if(index>=0)
-                {
-                    if(std::uint64_t(index)>=count || raw_nodes[index])
-                        throw std::runtime_error("normal GPU replay node index map");
-                    raw_nodes[index]=current;
-                }
-            });
-            ::PoissonNormalCapture::Replay(
-                normal_records,count,
-                [&](std::uint32_t index){return raw_nodes[index];},
-                [&](FEMTreeNode* node,const float* components,float coefficient){
-                    OutData value;
-                    for(int c=0;c<3;++c)value[c]=components[c];
-                    Atomic<OutData>::Add(
-                        dataField.at(node,zero),value*(Real)coefficient);
-                });
-        }
-    }
-#endif // POISSON_NORMAL_NATIVE_GPU
 	return dataField;
 }
 
@@ -1189,10 +1085,6 @@ template< unsigned int Dim , class Real >
 template< unsigned int DataSig , bool CreateNodes , unsigned int DensityDegree , class Data , class SampleFunctor /* = std::function< const PointSample & (size_t) >*/ , class SampleDataFunctor /* = std::function< const Data & (size_t) > */ >
 void FEMTree< Dim , Real >::updateExtrapolatedDataField( Data zero , SparseNodeData< ProjectiveData< Data , Real > , IsotropicUIntPack< Dim , DataSig > > &dataField , size_t sampleNum , SampleFunctor sampleFunctor , SampleDataFunctor sampleDataFunctor , const DensityEstimator< DensityDegree >* density , bool nearest )
 {
-#define POISSON_AUX_NATIVE_BODY
-#include "native_aux.h.inc"
-#undef POISSON_AUX_NATIVE_BODY
-
 	Allocator< FEMTreeNode > *nodeAllocator = nodeAllocators.size() ? nodeAllocators[0] : NULL;
 	LocalDepth maxDepth = _spaceRoot->maxDepth();
 

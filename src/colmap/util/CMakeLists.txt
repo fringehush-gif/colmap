@@ -71,7 +71,7 @@ if(CUDA_ENABLED)
         NAME colmap_util_cuda
         SRCS
             cuda.h cuda.cc
-            cudacc.h cudacc.cc cuda_allocation.h
+            cudacc.h cudacc.cc
         PUBLIC_LINK_LIBS
             colmap_util
             CUDA::cudart
@@ -207,11 +207,6 @@ if(ONNX_ENABLED)
             colmap_util
             onnxruntime::onnxruntime
     )
-    if(TESTS_ENABLED AND CUDA_ENABLED)
-        # NOTE: plain signature to match COLMAP_ADD_TEST() above; mixing
-        # keyword and plain signatures for one target is a CMake error.
-        target_link_libraries(colmap_util_onnx_test colmap_util_cuda)
-    endif()
 endif()
 COLMAP_ADD_TEST(
     NAME string_test
@@ -235,21 +230,6 @@ COLMAP_ADD_TEST(
     SRCS threading_test.cc
     LINK_LIBS colmap_util
 )
-COLMAP_ADD_TEST(
-    NAME threadpool_constructor_test
-    SRCS threadpool_constructor_test.cc
-    LINK_LIBS colmap_util
-)
-if(TESTS_ENABLED)
-    # Interpose pthread calls from libstdc++; keep the ordinary task test portable.
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-        target_compile_definitions(colmap_util_threadpool_constructor_test
-            PRIVATE COLMAP_TEST_PTHREAD_INTERPOSITION)
-        target_link_libraries(colmap_util_threadpool_constructor_test
-            ${CMAKE_DL_LIBS})
-    endif()
-    set_tests_properties(util/threadpool_constructor_test PROPERTIES TIMEOUT 15)
-endif()
 COLMAP_ADD_TEST(
     NAME timer_test
     SRCS timer_test.cc
@@ -280,7 +260,7 @@ if(HIP_ENABLED)
         NAME colmap_util_cuda
         SRCS
             cuda.h cuda.cc
-            cudacc.h cudacc.cc cuda_allocation.h
+            cudacc.h cudacc.cc
             cuda_to_hip.h
         PUBLIC_LINK_LIBS
             colmap_util
@@ -289,8 +269,6 @@ if(HIP_ENABLED)
 endif()
 
 if(CUDA_ENABLED OR HIP_ENABLED)
-    # Placed after both colmap_util_cuda definitions above, which this
-    # test links against.
     COLMAP_ADD_TEST(
         NAME cuda_test
         SRCS cuda_test.cc
@@ -301,24 +279,4 @@ if(CUDA_ENABLED OR HIP_ENABLED)
         SRCS cudacc_test.cc
         LINK_LIBS colmap_util_cuda
     )
-
-    COLMAP_ADD_TEST(
-        NAME cudacc_allocation_test
-        SRCS cudacc_allocation_test.cc
-        LINK_LIBS colmap_util_cuda
-    )
-    # Test runtime error attribution without a GPU using GNU link wrapping.
-    if(TESTS_ENABLED AND CUDA_ENABLED AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
-       AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT BUILD_SHARED_LIBS)
-        COLMAP_ADD_TEST(
-            NAME cudacc_origin_test
-            SRCS cudacc_origin_test.cc
-            LINK_LIBS colmap_util_cuda
-        )
-        target_link_options(colmap_util_cudacc_origin_test PRIVATE
-            "LINKER:--wrap=cudaPeekAtLastError"
-            "LINKER:--wrap=cudaGetLastError"
-        )
-        set_tests_properties(util/cudacc_origin_test PROPERTIES TIMEOUT 15)
-    endif()
 endif()

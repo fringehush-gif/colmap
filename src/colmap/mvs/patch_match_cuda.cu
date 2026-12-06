@@ -9,25 +9,16 @@
 
 #define _USE_MATH_DEFINES
 
-#include "colmap/mvs/packed_consistency_mask.h"
 #include "colmap/mvs/patch_match_cuda.h"
-#include "colmap/mvs/patch_match_rng_perimeter.h"
-#include "colmap/mvs/patch_match_sampling.cuh"
-#include "colmap/mvs/patch_match_source_array.h"
 #include "colmap/util/cuda.h"
 #include "colmap/util/cudacc.h"
 #include "colmap/util/logging.h"
 
 #include <algorithm>
-#include <array>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
-#include <limits>
 #include <sstream>
-#include <type_traits>
-#include <vector>
 
 // The number of threads per Cuda thread block. Warning: Do not change this
 // value, since the templated window sizes rely on this value.
@@ -46,17 +37,14 @@ namespace {
 
 // An immutable value copied into each kernel launch's parameter state.
 struct RefCamera {
+  RefCamera(const float ref_K[4], const float ref_inv_K[4]) {
+    std::copy_n(ref_K, 4, K);
+    std::copy_n(ref_inv_K, 4, inv_K);
+  }
+
   float K[4];      // fx, cx, fy, cy
   float inv_K[4];  // 1/fx, -cx/fx, 1/fy, -cy/fy
 };
-static_assert(sizeof(RefCamera) == 8 * sizeof(float));
-
-RefCamera MakeRefCamera(const float K[4], const float inv_K[4]) {
-  RefCamera camera;
-  std::copy_n(K, 4, camera.K);
-  std::copy_n(inv_K, 4, camera.inv_K);
-  return camera;
-}
 
 }  // namespace
 
@@ -86,7 +74,7 @@ __device__ inline float GenerateRandomDepth(const float depth_min,
   return curand_uniform(rand_state) * (depth_max - depth_min) + depth_min;
 }
 
-__device__ inline void GenerateRandomNormal(const RefCamera& camera,
+__device__ inline void GenerateRandomNormal(const RefCamera& ref_camera,
                                             const int row,
                                             const int col,
                                             curandState* rand_state,
@@ -108,8 +96,8 @@ __device__ inline void GenerateRandomNormal(const RefCamera& camera,
   normal[2] = 1.0f - 2.0f * s;
 
   // Make sure normal is looking away from camera.
-  const float view_ray[3] = {camera.inv_K[0] * col + camera.inv_K[1],
-                             camera.inv_K[2] * row + camera.inv_K[3],
+  const float view_ray[3] = {ref_camera.inv_K[0] * col + ref_camera.inv_K[1],
+                             ref_camera.inv_K[2] * row + ref_camera.inv_K[3],
                              1.0f};
   if (DotProduct3(normal, view_ray) > 0) {
     normal[0] = -normal[0];
@@ -126,7 +114,7 @@ __device__ inline float PerturbDepth(const float perturbation,
   return GenerateRandomDepth(depth_min, depth_max, rand_state);
 }
 
-__device__ inline void PerturbNormal(const RefCamera& camera,
+__device__ inline void PerturbNormal(const RefCamera& ref_camera,
                                      const int row,
                                      const int col,
                                      const float perturbation,
@@ -163,13 +151,13 @@ __device__ inline void PerturbNormal(const RefCamera& camera,
 
   // Make sure the perturbed normal is still looking in the same direction as
   // the viewing direction, otherwise try again but with smaller perturbation.
-  const float view_ray[3] = {camera.inv_K[0] * col + camera.inv_K[1],
-                             camera.inv_K[2] * row + camera.inv_K[3],
+  const float view_ray[3] = {ref_camera.inv_K[0] * col + ref_camera.inv_K[1],
+                             ref_camera.inv_K[2] * row + ref_camera.inv_K[3],
                              1.0f};
   if (DotProduct3(perturbed_normal, view_ray) >= 0.0f) {
     const int kMaxNumTrials = 3;
     if (num_trials < kMaxNumTrials) {
-      PerturbNormal(camera,
+      PerturbNormal(ref_camera,
                     row,
                     col,
                     0.5f * perturbation,
@@ -193,40 +181,46 @@ __device__ inline void PerturbNormal(const RefCamera& camera,
   perturbed_normal[2] *= inv_norm;
 }
 
-__device__ inline void ComputePointAtDepth(const RefCamera& camera,
+__device__ inline void ComputePointAtDepth(const RefCamera& ref_camera,
                                            const float row,
                                            const float col,
                                            const float depth,
                                            float point[3]) {
-  point[0] = depth * (camera.inv_K[0] * col + camera.inv_K[1]);
-  point[1] = depth * (camera.inv_K[2] * row + camera.inv_K[3]);
+  point[0] = depth * (ref_camera.inv_K[0] * col + ref_camera.inv_K[1]);
+  point[1] = depth * (ref_camera.inv_K[2] * row + ref_camera.inv_K[3]);
   point[2] = depth;
 }
 
-// Transfer the plane depth between rows of the same image column. Retain
-// depth1 for nearly parallel rays or intersections without finite positive
-// depth; that fallback need not lie on the original plane at row2.
-__device__ inline float PropagateDepth(const RefCamera& camera,
+// Transfer depth on plane from viewing ray at row1 to row2. The returned
+// depth is the intersection of the viewing ray through row2 with the plane
+// at row1 defined by the given depth and normal.
+__device__ inline float PropagateDepth(const RefCamera& ref_camera,
                                        const float depth1,
                                        const float normal1[3],
                                        const float row1,
-                                       const float row2,
-                                       const float col) {
-  const float ray_x = camera.inv_K[0] * col + camera.inv_K[1];
-  const float ray_y1 = camera.inv_K[2] * row1 + camera.inv_K[3];
-  const float ray_y2 = camera.inv_K[2] * row2 + camera.inv_K[3];
-  // Along one image column, x = ray_x * z. The plane's effective z
-  // coefficient therefore includes the x component of its normal.
-  const float normal_z = normal1[0] * ray_x + normal1[2];
-  const float denom = normal1[1] * ray_y2 + normal_z;
+                                       const float row2) {
+  // Point along first viewing ray.
+  const float x1 = depth1 * (ref_camera.inv_K[2] * row1 + ref_camera.inv_K[3]);
+  const float y1 = depth1;
+  // Point on plane defined by point along first viewing ray and plane normal1.
+  const float x2 = x1 + normal1[2];
+  const float y2 = y1 - normal1[1];
+
+  // Origin of second viewing ray.
+  // const float x3 = 0.0f;
+  // const float y3 = 0.0f;
+  // Point on second viewing ray.
+  const float x4 = ref_camera.inv_K[2] * row2 + ref_camera.inv_K[3];
+  // const float y4 = 1.0f;
+
+  // Intersection of the lines ((x1, y1), (x2, y2)) and ((x3, y3), (x4, y4)).
+  const float denom = x2 - x1 + x4 * (y1 - y2);
   constexpr float kEps = 1e-5f;
   if (abs(denom) < kEps) {
     return depth1;
   }
-  const float depth2 = depth1 * ((normal1[1] * ray_y1 + normal_z) / denom);
-  // A plane horizon can put the adjacent intersection behind the camera.
-  // Retain the valid previous hypothesis when no finite forward depth exists.
-  return depth2 > 0.0f && depth2 <= FLT_MAX ? depth2 : depth1;
+  const float nom = y1 * x2 - x1 * y2;
+  return nom / denom;
 }
 
 // First, compute triangulation angle between reference and source image for 3D
@@ -263,7 +257,7 @@ __device__ inline void ComputeViewingAngles(
 }
 
 __device__ inline void ComposeHomography(
-    const RefCamera& camera,
+    const RefCamera& ref_camera,
     const cudaTextureObject_t poses_texture,
     const int image_idx,
     const int row,
@@ -291,9 +285,9 @@ __device__ inline void ComposeHomography(
 
   // Distance to the plane.
   const float dist =
-      depth *
-      (normal[0] * (camera.inv_K[0] * col + camera.inv_K[1]) +
-       normal[1] * (camera.inv_K[2] * row + camera.inv_K[3]) + normal[2]);
+      depth * (normal[0] * (ref_camera.inv_K[0] * col + ref_camera.inv_K[1]) +
+               normal[1] * (ref_camera.inv_K[2] * row + ref_camera.inv_K[3]) +
+               normal[2]);
   const float inv_dist = 1.0f / dist;
 
   const float inv_dist_N0 = inv_dist * normal[0];
@@ -301,49 +295,48 @@ __device__ inline void ComposeHomography(
   const float inv_dist_N2 = inv_dist * normal[2];
 
   // Homography as H = K * (R - T * n' / d) * Kref^-1.
-  H[0] = camera.inv_K[0] * (K[0] * (R[0] + inv_dist_N0 * T[0]) +
-                            K[1] * (R[6] + inv_dist_N0 * T[2]));
-  H[1] = camera.inv_K[2] * (K[0] * (R[1] + inv_dist_N1 * T[0]) +
-                            K[1] * (R[7] + inv_dist_N1 * T[2]));
+  H[0] = ref_camera.inv_K[0] * (K[0] * (R[0] + inv_dist_N0 * T[0]) +
+                                K[1] * (R[6] + inv_dist_N0 * T[2]));
+  H[1] = ref_camera.inv_K[2] * (K[0] * (R[1] + inv_dist_N1 * T[0]) +
+                                K[1] * (R[7] + inv_dist_N1 * T[2]));
   H[2] = K[0] * (R[2] + inv_dist_N2 * T[0]) +
          K[1] * (R[8] + inv_dist_N2 * T[2]) +
-         camera.inv_K[1] * (K[0] * (R[0] + inv_dist_N0 * T[0]) +
-                            K[1] * (R[6] + inv_dist_N0 * T[2])) +
-         camera.inv_K[3] * (K[0] * (R[1] + inv_dist_N1 * T[0]) +
-                            K[1] * (R[7] + inv_dist_N1 * T[2]));
-  H[3] = camera.inv_K[0] * (K[2] * (R[3] + inv_dist_N0 * T[1]) +
-                            K[3] * (R[6] + inv_dist_N0 * T[2]));
-  H[4] = camera.inv_K[2] * (K[2] * (R[4] + inv_dist_N1 * T[1]) +
-                            K[3] * (R[7] + inv_dist_N1 * T[2]));
+         ref_camera.inv_K[1] * (K[0] * (R[0] + inv_dist_N0 * T[0]) +
+                                K[1] * (R[6] + inv_dist_N0 * T[2])) +
+         ref_camera.inv_K[3] * (K[0] * (R[1] + inv_dist_N1 * T[0]) +
+                                K[1] * (R[7] + inv_dist_N1 * T[2]));
+  H[3] = ref_camera.inv_K[0] * (K[2] * (R[3] + inv_dist_N0 * T[1]) +
+                                K[3] * (R[6] + inv_dist_N0 * T[2]));
+  H[4] = ref_camera.inv_K[2] * (K[2] * (R[4] + inv_dist_N1 * T[1]) +
+                                K[3] * (R[7] + inv_dist_N1 * T[2]));
   H[5] = K[2] * (R[5] + inv_dist_N2 * T[1]) +
          K[3] * (R[8] + inv_dist_N2 * T[2]) +
-         camera.inv_K[1] * (K[2] * (R[3] + inv_dist_N0 * T[1]) +
-                            K[3] * (R[6] + inv_dist_N0 * T[2])) +
-         camera.inv_K[3] * (K[2] * (R[4] + inv_dist_N1 * T[1]) +
-                            K[3] * (R[7] + inv_dist_N1 * T[2]));
-  H[6] = camera.inv_K[0] * (R[6] + inv_dist_N0 * T[2]);
-  H[7] = camera.inv_K[2] * (R[7] + inv_dist_N1 * T[2]);
-  H[8] = R[8] + camera.inv_K[1] * (R[6] + inv_dist_N0 * T[2]) +
-         camera.inv_K[3] * (R[7] + inv_dist_N1 * T[2]) + inv_dist_N2 * T[2];
+         ref_camera.inv_K[1] * (K[2] * (R[3] + inv_dist_N0 * T[1]) +
+                                K[3] * (R[6] + inv_dist_N0 * T[2])) +
+         ref_camera.inv_K[3] * (K[2] * (R[4] + inv_dist_N1 * T[1]) +
+                                K[3] * (R[7] + inv_dist_N1 * T[2]));
+  H[6] = ref_camera.inv_K[0] * (R[6] + inv_dist_N0 * T[2]);
+  H[7] = ref_camera.inv_K[2] * (R[7] + inv_dist_N1 * T[2]);
+  H[8] = R[8] + ref_camera.inv_K[1] * (R[6] + inv_dist_N0 * T[2]) +
+         ref_camera.inv_K[3] * (R[7] + inv_dist_N1 * T[2]) + inv_dist_N2 * T[2];
 }
 
 // Each thread in the current warp / thread block reads in 3 columns of the
-// reference image. The shared memory holds 3 * kBlockWidth columns and
+// reference image. The shared memory holds 3 * THREADS_PER_BLOCK columns and
 // kWindowSize rows of the reference image. Each thread copies every
-// kBlockWidth-th column from global to shared memory offset by its ID.
-// For example, if kBlockWidth = 32, then thread 0 reads columns 0, 32, 64
+// THREADS_PER_BLOCK-th column from global to shared memory offset by its ID.
+// For example, if THREADS_PER_BLOCK = 32, then thread 0 reads columns 0, 32, 64
 // and thread 1 columns 1, 33, 65. When computing the photoconsistency, which is
 // shared among each thread block, each thread can then read the reference image
 // colors from shared memory. Note that this limits the window radius to a
-// maximum of kBlockWidth.
-template <int kWindowSize, int kBlockWidth = THREADS_PER_BLOCK>
+// maximum of THREADS_PER_BLOCK.
+template <int kWindowSize>
 struct LocalRefImage {
   const static int kWindowRadius = kWindowSize / 2;
-  static_assert(kWindowRadius <= kBlockWidth);
   const static int kThreadBlockRadius = 1;
   const static int kThreadBlockSize = 2 * kThreadBlockRadius + 1;
   const static int kNumRows = kWindowSize;
-  const static int kNumColumns = kThreadBlockSize * kBlockWidth;
+  const static int kNumColumns = kThreadBlockSize * THREADS_PER_BLOCK;
   const static int kDataSize = kNumRows * kNumColumns;
 
   __device__ explicit LocalRefImage(const cudaTextureObject_t ref_image_texture)
@@ -351,18 +344,22 @@ struct LocalRefImage {
 
   float* data = nullptr;
 
-  __device__ inline void Read(const int row, const bool stripe_start = false) {
-    // For the first row of a stripe, read the entire block into shared memory.
-    // Consecutive rows shift the tile up and read one new row at the bottom.
+  __device__ inline void Read(const int row) {
+    // For the first row, read the entire block into shared memory. For all
+    // consecutive rows, it is only necessary to shift the rows in shared memory
+    // up by one element and then read in a new row at the bottom of the shared
+    // memory. Note that this assumes that the calling loop starts with the
+    // first row and then consecutively reads in the next row.
 
     const int thread_id = threadIdx.x;
     const int thread_block_first_id = blockDim.x * blockIdx.x;
 
     const int local_col_start = thread_id;
-    const int global_col_start =
-        thread_block_first_id - kThreadBlockRadius * kBlockWidth + thread_id;
+    const int global_col_start = thread_block_first_id -
+                                 kThreadBlockRadius * THREADS_PER_BLOCK +
+                                 thread_id;
 
-    if (row == 0 || stripe_start) {
+    if (row == 0) {
       int global_row = row - kWindowRadius;
       for (int local_row = 0; local_row < kNumRows; ++local_row, ++global_row) {
         int local_col = local_col_start;
@@ -371,8 +368,8 @@ struct LocalRefImage {
         for (int block = 0; block < kThreadBlockSize; ++block) {
           data[local_row * kNumColumns + local_col] =
               tex2D<float>(ref_image_texture_, global_col, global_row);
-          local_col += kBlockWidth;
-          global_col += kBlockWidth;
+          local_col += THREADS_PER_BLOCK;
+          global_col += THREADS_PER_BLOCK;
         }
       }
     } else {
@@ -383,7 +380,7 @@ struct LocalRefImage {
         for (int block = 0; block < kThreadBlockSize; ++block) {
           data[(local_row - 1) * kNumColumns + local_col] =
               data[local_row * kNumColumns + local_col];
-          local_col += kBlockWidth;
+          local_col += THREADS_PER_BLOCK;
         }
       }
 
@@ -396,8 +393,8 @@ struct LocalRefImage {
       for (int block = 0; block < kThreadBlockSize; ++block) {
         data[local_row * kNumColumns + local_col] =
             tex2D<float>(ref_image_texture_, global_col, global_row);
-        local_col += kBlockWidth;
-        global_col += kBlockWidth;
+        local_col += THREADS_PER_BLOCK;
+        global_col += THREADS_PER_BLOCK;
       }
     }
   }
@@ -437,28 +434,19 @@ __device__ inline float SampleLayeredBilinear(const cudaTextureObject_t texture,
 
 // The return values is 1 - NCC, so the range is [0, 2], the smaller the
 // value, the better the color consistency.
-template <int kWindowSize, int kWindowStep, int kBlockWidth = THREADS_PER_BLOCK>
+template <int kWindowSize, int kWindowStep>
 struct PhotoConsistencyCostComputer {
   const static int kWindowRadius = kWindowSize / 2;
-  static constexpr int kNumTapsPerAxis = (kWindowSize - 1) / kWindowStep + 1;
-  static constexpr int kNumTaps = kNumTapsPerAxis * kNumTapsPerAxis;
-  static constexpr int kMaxCachedNumTaps = 121;
-  // At 32 threads, the 121-tap cache uses 15,488 shared bytes per block.
-  static constexpr bool kCacheWeights =
-      kWindowStep == 1 && kNumTaps <= kMaxCachedNumTaps;
-  static constexpr int kWeightCacheSize =
-      kCacheWeights ? kNumTaps * kBlockWidth : 1;
-  float* local_weights = nullptr;
 
   __device__ PhotoConsistencyCostComputer(
-      const RefCamera& camera,
+      const RefCamera& ref_camera,
       const cudaTextureObject_t ref_image_texture,
       const cudaTextureObject_t src_images_texture,
       const cudaTextureObject_t poses_texture,
       const float sigma_spatial,
       const float sigma_color)
       : local_ref_image(ref_image_texture),
-        camera_(camera),
+        ref_camera_(ref_camera),
         src_images_texture_(src_images_texture),
         poses_texture_(poses_texture),
         bilateral_weight_computer_(sigma_spatial, sigma_color) {}
@@ -467,7 +455,7 @@ struct PhotoConsistencyCostComputer {
   const float kMaxCost = 2.0f;
 
   // Thread warp local reference image data around current patch.
-  typedef LocalRefImage<kWindowSize, kBlockWidth> LocalRefImageType;
+  typedef LocalRefImage<kWindowSize> LocalRefImageType;
   LocalRefImageType local_ref_image;
 
   // Precomputed sum of raw and squared image intensities.
@@ -485,48 +473,21 @@ struct PhotoConsistencyCostComputer {
   float depth = 0.0f;
   const float* normal = nullptr;
 
-  __device__ inline void ReadRef(const int row,
-                                 const bool stripe_start = false) {
-    local_ref_image.Read(row, stripe_start);
-  }
-
-  __device__ inline void ReadWeights(const int first_row = 0,
-                                     const int row_stride = 1) {
-    if constexpr (kCacheWeights) {
-      const int thread_id = threadIdx.x;
-      int ref_image_idx = kBlockWidth - kWindowRadius + thread_id;
-      const float ref_center_color =
-          local_ref_image.data[ref_image_idx + kWindowRadius * 3 * kBlockWidth +
-                               kWindowRadius];
-      ref_image_idx += first_row * kWindowStep * 3 * kBlockWidth;
-      int tap = first_row * kNumTapsPerAxis;
-      for (int dy = -kWindowRadius + first_row * kWindowStep;
-           dy <= kWindowRadius;
-           dy += row_stride * kWindowStep) {
-        int idx = ref_image_idx;
-        for (int dx = -kWindowRadius; dx <= kWindowRadius; dx += kWindowStep) {
-          local_weights[tap * kBlockWidth + thread_id] =
-              bilateral_weight_computer_.Compute(
-                  dy, dx, ref_center_color, local_ref_image.data[idx]);
-          ++tap;
-          idx += kWindowStep;
-        }
-        tap += (row_stride - 1) * kNumTapsPerAxis;
-        ref_image_idx += row_stride * kWindowStep * 3 * kBlockWidth;
-      }
-    }
-  }
-
-  __device__ inline void Read(const int row, const bool stripe_start = false) {
-    ReadRef(row, stripe_start);
+  __device__ inline void Read(const int row) {
+    local_ref_image.Read(row);
     __syncthreads();
-    ReadWeights();
   }
 
   __device__ inline float Compute() const {
     float tform[9];
-    ComposeHomography(
-        camera_, poses_texture_, src_image_idx, row, col, depth, normal, tform);
+    ComposeHomography(ref_camera_,
+                      poses_texture_,
+                      src_image_idx,
+                      row,
+                      col,
+                      depth,
+                      normal,
+                      tform);
 
     float tform_step[8];
     for (int i = 0; i < 8; ++i) {
@@ -544,19 +505,19 @@ struct PhotoConsistencyCostComputer {
     float base_row_src = row_src;
     float base_z = z;
 
-    int ref_image_idx = kBlockWidth - kWindowRadius + thread_id;
+    int ref_image_idx = THREADS_PER_BLOCK - kWindowRadius + thread_id;
     int ref_image_base_idx = ref_image_idx;
 
     const float ref_center_color =
-        local_ref_image.data[ref_image_idx + kWindowRadius * 3 * kBlockWidth +
-                             kWindowRadius];
+        local_ref_image
+            .data[ref_image_idx + kWindowRadius * 3 * THREADS_PER_BLOCK +
+                  kWindowRadius];
     const float ref_color_sum = local_ref_sum;
     const float ref_color_squared_sum = local_ref_squared_sum;
     float src_color_sum = 0.0f;
     float src_color_squared_sum = 0.0f;
     float src_ref_color_sum = 0.0f;
     float bilateral_weight_sum = 0.0f;
-    int weight_tap = 0;
 
     for (int row = -kWindowRadius; row <= kWindowRadius; row += kWindowStep) {
       for (int col = -kWindowRadius; col <= kWindowRadius; col += kWindowStep) {
@@ -572,15 +533,8 @@ struct PhotoConsistencyCostComputer {
             src_images_texture_, norm_col_src, norm_row_src, src_image_idx);
 #endif
 
-        float bilateral_weight;
-        if constexpr (kCacheWeights) {
-          bilateral_weight =
-              local_weights[weight_tap * kBlockWidth + thread_id];
-          ++weight_tap;
-        } else {
-          bilateral_weight = bilateral_weight_computer_.Compute(
-              row, col, ref_center_color, ref_color);
-        }
+        const float bilateral_weight = bilateral_weight_computer_.Compute(
+            row, col, ref_center_color, ref_color);
 
         const float bilateral_weight_src = bilateral_weight * src_color;
 
@@ -600,7 +554,7 @@ struct PhotoConsistencyCostComputer {
         z += tform_step[6];
       }
 
-      ref_image_base_idx += kWindowStep * 3 * kBlockWidth;
+      ref_image_base_idx += kWindowStep * 3 * THREADS_PER_BLOCK;
       ref_image_idx = ref_image_base_idx;
 
       base_col_src += tform_step[1];
@@ -637,14 +591,14 @@ struct PhotoConsistencyCostComputer {
   }
 
  private:
-  const RefCamera& camera_;
+  const RefCamera& ref_camera_;
   const cudaTextureObject_t src_images_texture_;
   const cudaTextureObject_t poses_texture_;
   const BilateralWeightComputer bilateral_weight_computer_;
 };
 
 __device__ inline float ComputeGeomConsistencyCost(
-    const RefCamera& camera,
+    const RefCamera& ref_camera,
     const cudaTextureObject_t poses_texture,
     const cudaTextureObject_t src_depth_maps_texture,
     const float row,
@@ -664,7 +618,7 @@ __device__ inline float ComputeGeomConsistencyCost(
 
   // Project point in reference image to world.
   float forward_point[3];
-  ComputePointAtDepth(camera, row, col, depth, forward_point);
+  ComputePointAtDepth(ref_camera, row, col, depth, forward_point);
 
   // Project world point to source image.
   const float inv_forward_z =
@@ -700,10 +654,10 @@ __device__ inline float ComputeGeomConsistencyCost(
   // Project world point back to reference image.
   const float backward_col =
       inv_backward_point_z *
-      (camera.K[0] * backward_point_x + camera.K[1] * backward_point_z);
+      (ref_camera.K[0] * backward_point_x + ref_camera.K[1] * backward_point_z);
   const float backward_row =
       inv_backward_point_z *
-      (camera.K[2] * backward_point_y + camera.K[3] * backward_point_z);
+      (ref_camera.K[2] * backward_point_y + ref_camera.K[3] * backward_point_z);
 
   // Return truncated reprojection error between original observation and
   // the forward-backward projected observation.
@@ -724,6 +678,21 @@ __device__ inline int FindMinCost(const float costs[kNumCosts]) {
     }
   }
   return min_cost_idx;
+}
+
+__device__ inline void TransformPDFToCDF(float* probs, const int num_probs) {
+  float prob_sum = 0.0f;
+  for (int i = 0; i < num_probs; ++i) {
+    prob_sum += probs[i];
+  }
+  const float inv_prob_sum = 1.0f / prob_sum;
+
+  float cum_prob = 0.0f;
+  for (int i = 0; i < num_probs; ++i) {
+    const float prob = probs[i] * inv_prob_sum;
+    cum_prob += prob;
+    probs[i] = cum_prob;
+  }
 }
 
 class LikelihoodComputer {
@@ -862,42 +831,19 @@ class LikelihoodComputer {
   const float ncc_norm_factor_;
 };
 
-// Reproduce original block-major seeds, retaining only live perimeter state.
-__device__ size_t OriginalSeed(size_t r, size_t c, size_t w) {
-  return ((r / 16) * ((w + 31) / 32) + c / 32) * 512 + (r % 16) * 32 + c % 32;
-}
-
-__global__ void FusedInitialize(RefCamera camera,
-                                GpuMatView<float> depth,
-                                GpuMatView<float> normals,
-                                GpuMatView<curandState> perimeter,
-                                PatchMatchRngPerimeter layout,
-                                float depth_min,
-                                float depth_max) {
-  const size_t r = blockIdx.y * blockDim.y + threadIdx.y;
-  const size_t c = blockIdx.x * blockDim.x + threadIdx.x;
-  if (r >= depth.height || c >= depth.width) return;
-  curandState state;
-  curand_init(OriginalSeed(r, c, depth.width), 0, 0, &state);
-  // Same expression, order and number of draws as FillWithRandomNumbersKernel.
-  depth.Set(r, c, GenerateRandomDepth(depth_min, depth_max, &state));
-  float normal[3];
-  GenerateRandomNormal(
-      camera, static_cast<int>(r), static_cast<int>(c), &state, normal);
-  normals.SetSlice(r, c, normal);
-  if (r == 0 || c == 0 || r + 1 == depth.height || c + 1 == depth.width)
-    perimeter.Set(0, layout.Index(r, c), state);
-}
-
-__global__ void SeedPerimeter(GpuMatView<curandState> out,
-                              PatchMatchRngPerimeter layout) {
-  const size_t slot = blockIdx.x * blockDim.x + threadIdx.x;
-  if (slot >= layout.Count()) return;
-  size_t row, col;
-  layout.Coordinates(slot, &row, &col);
-  curandState state;
-  curand_init(OriginalSeed(row, col, layout.width), 0, 0, &state);
-  out.Set(0, slot, state);
+// Generate random normals for each pixel in the normal map.
+__global__ void InitNormalMap(const RefCamera ref_camera,
+                              GpuMatView<float> normal_map,
+                              GpuMatView<curandState> rand_state_map) {
+  const int row = blockDim.y * blockIdx.y + threadIdx.y;
+  const int col = blockDim.x * blockIdx.x + threadIdx.x;
+  if (col < normal_map.GetWidth() && row < normal_map.GetHeight()) {
+    curandState rand_state = rand_state_map.Get(row, col);
+    float normal[3];
+    GenerateRandomNormal(ref_camera, row, col, &rand_state, normal);
+    normal_map.SetSlice(row, col, normal);
+    rand_state_map.Set(row, col, rand_state);
+  }
 }
 
 // Rotate normals by 90deg around z-axis in counter-clockwise direction.
@@ -915,26 +861,9 @@ __global__ void RotateNormalMap(GpuMatView<float> normal_map) {
   }
 }
 
-// Store float representations in integer channels: texture reads perform no
-// floating-point normalization, filtering, or denormal conversion.
-__global__ void PackReferenceStatistics(const GpuMatView<float> sum,
-                                        const GpuMatView<float> squared_sum,
-                                        GpuMatView<uint2> packed) {
-  const size_t col = blockIdx.x * blockDim.x + threadIdx.x;
-  const size_t row = blockIdx.y * blockDim.y + threadIdx.y;
-  if (row < packed.height && col < packed.width) {
-    packed.Set(row,
-               col,
-               make_uint2(__float_as_uint(sum.Get(row, col)),
-                          __float_as_uint(squared_sum.Get(row, col))));
-  }
-}
-
-constexpr int kInitialCostStripeRows = 64;
-
 template <int kWindowSize, int kWindowStep>
 __global__ void ComputeInitialCost(
-    const RefCamera camera,
+    const RefCamera ref_camera,
     GpuMatView<float> cost_map,
     const GpuMatView<float> depth_map,
     const GpuMatView<float> normal_map,
@@ -944,13 +873,12 @@ __global__ void ComputeInitialCost(
     const cudaTextureObject_t src_images_texture,
     const cudaTextureObject_t poses_texture,
     const float sigma_spatial,
-    const float sigma_color,
-    const cudaTextureObject_t ref_statistics_texture) {
+    const float sigma_color) {
   const int col = blockDim.x * blockIdx.x + threadIdx.x;
 
   typedef PhotoConsistencyCostComputer<kWindowSize, kWindowStep>
       PhotoConsistencyCostComputerType;
-  PhotoConsistencyCostComputerType pcc_computer(camera,
+  PhotoConsistencyCostComputerType pcc_computer(ref_camera,
                                                 ref_image_texture,
                                                 src_images_texture,
                                                 poses_texture,
@@ -961,38 +889,22 @@ __global__ void ComputeInitialCost(
   __shared__ float local_ref_image_data
       [PhotoConsistencyCostComputerType::LocalRefImageType::kDataSize];
   pcc_computer.local_ref_image.data = &local_ref_image_data[0];
-  __shared__ float
-      local_weight_data[PhotoConsistencyCostComputerType::kWeightCacheSize];
-  pcc_computer.local_weights = &local_weight_data[0];
 
   float normal[3] = {0};
   pcc_computer.normal = normal;
 
-  const int first_row = blockIdx.y * kInitialCostStripeRows;
-  const int last_row = min(first_row + kInitialCostStripeRows,
-                           static_cast<int>(cost_map.GetHeight()));
-  for (int row = first_row; row < last_row; ++row) {
-    // Finish every column's previous-row reads before reusing the shared tile.
-    __syncthreads();
+  for (int row = 0; row < cost_map.GetHeight(); ++row) {
     // Note that this must be executed even for pixels outside the borders,
     // since pixels are used in the local neighborhood of the current pixel.
-    pcc_computer.Read(row, row == first_row);
+    pcc_computer.Read(row);
 
     if (col < cost_map.GetWidth()) {
       pcc_computer.depth = depth_map.Get(row, col);
       normal_map.GetSlice(row, col, normal);
 
       pcc_computer.row = row;
-      if constexpr (kWindowSize == 11 && kWindowStep == 1) {
-        const uint2 statistics = tex2DLayered<uint2>(
-            ref_statistics_texture, col + 0.5f, row + 0.5f, 0);
-        pcc_computer.local_ref_sum = __uint_as_float(statistics.x);
-        pcc_computer.local_ref_squared_sum = __uint_as_float(statistics.y);
-      } else {
-        pcc_computer.local_ref_sum = ref_sum_image.Get(row, col);
-        pcc_computer.local_ref_squared_sum =
-            ref_squared_sum_image.Get(row, col);
-      }
+      pcc_computer.local_ref_sum = ref_sum_image.Get(row, col);
+      pcc_computer.local_ref_squared_sum = ref_squared_sum_image.Get(row, col);
 
       for (int image_idx = 0; image_idx < cost_map.GetDepth(); ++image_idx) {
         pcc_computer.src_image_idx = image_idx;
@@ -1004,6 +916,8 @@ __global__ void ComputeInitialCost(
 
 struct SweepOptions {
   float perturbation = 1.0f;
+  float depth_min = 0.0f;
+  float depth_max = 1.0f;
   int num_samples = 15;
   float sigma_spatial = 3.0f;
   float sigma_color = 0.3f;
@@ -1019,182 +933,30 @@ struct SweepOptions {
   float filter_geom_consistency_max_cost = 1.0f;
 };
 
-namespace {
-
-SweepOptions MakeSweepOptions(const PatchMatchOptions& options) {
-  SweepOptions result;
-  result.sigma_spatial = options.sigma_spatial;
-  result.sigma_color = options.sigma_color;
-  result.num_samples = options.num_samples;
-  result.ncc_sigma = options.ncc_sigma;
-  result.min_triangulation_angle = DEG2RAD(options.min_triangulation_angle);
-  result.incident_angle_sigma = options.incident_angle_sigma;
-  result.geom_consistency_regularizer = options.geom_consistency_regularizer;
-  result.geom_consistency_max_cost = options.geom_consistency_max_cost;
-  result.filter_min_ncc = options.filter_min_ncc;
-  result.filter_min_triangulation_angle =
-      DEG2RAD(options.filter_min_triangulation_angle);
-  result.filter_min_num_consistent = options.filter_min_num_consistent;
-  result.filter_geom_consistency_max_cost =
-      options.filter_geom_consistency_max_cost;
-  return result;
-}
-
-}  // namespace
-
-constexpr int kCooperativeSampleBatchSize = 4;
-constexpr int kCooperativeSampleWindowSize = 16;
-
-#ifndef COLMAP_HIP_ENABLED
-// Keep the established shape on unmeasured architectures.
-constexpr int CooperativeSampleBatchSizeForDevice(int major, int minor) {
-  return major == 6 && minor == 1 ? 2 : kCooperativeSampleBatchSize;
-}
-#endif
-
-template <bool kCooperative,
-          int kBlockWidth = THREADS_PER_BLOCK,
-          int kSampleWindowSize = 1>
-struct CooperativeNccJob {};
-
-template <int kBlockWidth, int kSampleWindowSize>
-struct CooperativeNccJob<true, kBlockWidth, kSampleWindowSize> {
-  float depths[4][kBlockWidth];
-  float normals[4][3][kBlockWidth];
-  float results[kSampleWindowSize][4][kBlockWidth];
-  float ref_sum[kBlockWidth];
-  float ref_squared_sum[kBlockWidth];
-  int source[kSampleWindowSize][kBlockWidth];
-  float best_depth[kBlockWidth];
-  float best_normal[3][kBlockWidth];
-  int best_idx[kBlockWidth];
-};
-
-namespace {
-
-template <int kSampleWindowSize, int kBlockWidth>
-__device__ __forceinline__ int AppendSampledSource(
-    const int source,
-    const bool use_source_mask,
-    uint32_t& sampled_sources,
-    int& num_unique_sources,
-    int (&sources)[kSampleWindowSize][kBlockWidth],
-    const int lane) {
-  int job_slot = -1;
-  if (use_source_mask) {
-    job_slot = source;
-    if (job_slot >= 0) sampled_sources |= uint32_t{1} << job_slot;
-  } else if (source >= 0) {
-    job_slot = 0;
-    while (job_slot < num_unique_sources && sources[job_slot][lane] != source) {
-      ++job_slot;
-    }
-    if (job_slot == num_unique_sources) {
-      sources[job_slot][lane] = source;
-      ++num_unique_sources;
-    }
-  }
-  return job_slot;
-}
-
-template <int kSampleWindowSize, int kBlockWidth>
-__device__ __forceinline__ void PackSampledSources(
-    const bool use_source_mask,
-    const uint32_t sampled_sources,
-    int num_unique_sources,
-    const int sample_count,
-    int (&sources)[kSampleWindowSize][kBlockWidth],
-    int (&aliases)[kSampleWindowSize][kBlockWidth],
-    const int lane) {
-  if (use_source_mask) {
-    uint32_t remaining_sources = sampled_sources;
-    while (remaining_sources != 0) {
-      const int source = __ffs(remaining_sources) - 1;
-      sources[num_unique_sources++][lane] = source;
-      remaining_sources &= remaining_sources - 1;
-    }
-    for (int slot = 0; slot < sample_count; ++slot) {
-      const int source = aliases[slot][lane];
-      if (source >= 0) {
-        aliases[slot][lane] =
-            __popc(sampled_sources & ((uint32_t{1} << source) - 1));
-      }
-    }
-  }
-  for (int slot = num_unique_sources; slot < kSampleWindowSize; ++slot) {
-    sources[slot][lane] = -1;
-  }
-}
-
-}  // namespace
-
 template <int kWindowSize,
           int kWindowStep,
           bool kGeomConsistencyTerm = false,
           bool kFilterPhotoConsistency = false,
-          bool kFilterGeomConsistency = false,
-          bool kCooperative = false,
-          int kBlockWidth = THREADS_PER_BLOCK,
-          bool kCheckpointHmm = false,
-          int kSourceJobGroups = kCooperativeSampleBatchSize>
+          bool kFilterGeomConsistency = false>
 __global__ void SweepFromTopToBottom(
-    const RefCamera camera,
+    const RefCamera ref_camera,
     GpuMatView<float> global_workspace,
     GpuMatView<curandState> rand_state_map,
-    const PatchMatchRngPerimeter rand_state_layout,
-    const unsigned int rand_state_rotation,
     GpuMatView<float> cost_map,
     GpuMatView<float> depth_map,
     GpuMatView<float> normal_map,
-    PackedConsistencyMaskView consistency_mask,
+    GpuMatView<uint8_t> consistency_mask,
     GpuMatView<float> sel_prob_map,
     const GpuMatView<float> prev_sel_prob_map,
-    GpuMatView<float> checkpoint_beta,
-    GpuMatView<float> checkpoint_stripe,
     const cudaTextureObject_t ref_image_texture,
     const GpuMatView<float> ref_sum_image,
     const GpuMatView<float> ref_squared_sum_image,
     const cudaTextureObject_t src_images_texture,
     const cudaTextureObject_t src_depth_maps_texture,
     const cudaTextureObject_t poses_texture,
-    const SweepOptions options,
-    const cudaTextureObject_t ref_statistics_texture) {
+    const SweepOptions options) {
   const int col = blockDim.x * blockIdx.x + threadIdx.x;
-  const bool owner = !kCooperative || threadIdx.y == 0;
-  static_assert(kSourceJobGroups == kCooperativeSampleBatchSize ||
-                (kSourceJobGroups == 2 && kCooperative && kBlockWidth == 8 &&
-                 kWindowSize == 11 && kWindowStep == 1));
-  constexpr int kSampleBatchSize =
-      kCooperative && kBlockWidth == 8 ? kSourceJobGroups : 1;
-  constexpr int kSampleWindowSize =
-      kCooperative && kBlockWidth == 8 ? kCooperativeSampleWindowSize : 1;
-  __shared__ CooperativeNccJob<kCooperative, kBlockWidth, kSampleWindowSize>
-      cooperative_job;
-  __shared__ int cooperative_sample_alias[kSampleWindowSize][kBlockWidth];
-  __shared__ float
-      cooperative_geometric_costs[kSampleWindowSize]
-                                 [kCooperative && kGeomConsistencyTerm ? 3 : 1]
-                                 [kBlockWidth];
-#ifndef COLMAP_HIP_ENABLED
-  // The probability pass already loads current cost for each source. The
-  // default CUDA tile can reuse that exact float during the ordered draw fold.
-  __shared__ float
-      source_current_cost[kCooperative && kBlockWidth == 8 ? kSampleWindowSize
-                                                           : 1]
-                         [kCooperative && kBlockWidth == 8 ? kBlockWidth : 1];
-#endif
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610 && !defined(__HIPCC__)
-  // Checkpoint construction bounds both orientations by INT_MAX. Keep
-  // spatial indices signed and narrow; pitches and plane addresses stay wide.
-  const int checkpoint_rows =
-      kCheckpointHmm ? static_cast<int>(checkpoint_stripe.GetHeight()) : 1;
-  const int last_checkpoint =
-      kCheckpointHmm
-          ? (static_cast<int>(cost_map.GetHeight()) - 1) / checkpoint_rows
-          : 0;
-
-#endif
   // Probability for boundary pixels.
   constexpr float kUniformProb = 0.5f;
 
@@ -1202,15 +964,12 @@ __global__ void SweepFromTopToBottom(
                                          options.min_triangulation_angle,
                                          options.incident_angle_sigma);
 
-  const int source_stride = global_workspace.GetWidth();
-  float* forward_message = nullptr;
-  float* sampling_probs = nullptr;
-  if (col < cost_map.GetWidth()) {
-    forward_message = &global_workspace.GetPtr()[col];
-    sampling_probs =
-        &global_workspace
-             .GetPtr()[source_stride * global_workspace.GetHeight() + col];
-  }
+  float* forward_message =
+      &global_workspace.GetPtr()[col * global_workspace.GetHeight()];
+  float* sampling_probs =
+      &global_workspace.GetPtr()[global_workspace.GetWidth() *
+                                     global_workspace.GetHeight() +
+                                 col * global_workspace.GetHeight()];
 
   //////////////////////////////////////////////////////////////////////////////
   // Compute backward message for all rows. Note that the backward messages are
@@ -1219,39 +978,17 @@ __global__ void SweepFromTopToBottom(
   //////////////////////////////////////////////////////////////////////////////
 
   if (col < cost_map.GetWidth()) {
-    const int first_source = kCooperative ? threadIdx.y : 0;
-    const int source_step = kCooperative ? blockDim.y : 1;
-    for (int image_idx = first_source; image_idx < cost_map.GetDepth();
-         image_idx += source_step) {
-      // Source chains are independent; preserve each ordered row recurrence.
+    for (int image_idx = 0; image_idx < cost_map.GetDepth(); ++image_idx) {
       // Compute backward message.
       float beta = kUniformProb;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610 && !defined(__HIPCC__)
-      int checkpoint_idx = last_checkpoint;
-      int checkpoint_row = checkpoint_idx * checkpoint_rows;
-#endif
       for (int row = cost_map.GetHeight() - 1; row >= 0; --row) {
         const float cost = cost_map.Get(row, col, image_idx);
         beta = likelihood_computer.ComputeBackwardMessage(cost, beta);
-        if constexpr (kCheckpointHmm) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610 && !defined(__HIPCC__)
-          if (row == checkpoint_row) {
-            checkpoint_beta.Set(checkpoint_idx, col, image_idx, beta);
-            checkpoint_row -= checkpoint_rows;
-            --checkpoint_idx;
-          }
-#else
-          if (row % checkpoint_stripe.GetHeight() == 0)
-            checkpoint_beta.Set(
-                row / checkpoint_stripe.GetHeight(), col, image_idx, beta);
-#endif
-        } else {
-          sel_prob_map.Set(row, col, image_idx, beta);
-        }
+        sel_prob_map.Set(row, col, image_idx, beta);
       }
 
       // Initialize forward message.
-      forward_message[image_idx * source_stride] = kUniformProb;
+      forward_message[image_idx] = kUniformProb;
     }
   }
 
@@ -1259,9 +996,9 @@ __global__ void SweepFromTopToBottom(
   // Estimate parameters for remaining rows and compute selection probabilities.
   //////////////////////////////////////////////////////////////////////////////
 
-  typedef PhotoConsistencyCostComputer<kWindowSize, kWindowStep, kBlockWidth>
+  typedef PhotoConsistencyCostComputer<kWindowSize, kWindowStep>
       PhotoConsistencyCostComputerType;
-  PhotoConsistencyCostComputerType pcc_computer(camera,
+  PhotoConsistencyCostComputerType pcc_computer(ref_camera,
                                                 ref_image_texture,
                                                 src_images_texture,
                                                 poses_texture,
@@ -1272,9 +1009,6 @@ __global__ void SweepFromTopToBottom(
   __shared__ float local_ref_image_data
       [PhotoConsistencyCostComputerType::LocalRefImageType::kDataSize];
   pcc_computer.local_ref_image.data = &local_ref_image_data[0];
-  __shared__ float
-      local_weight_data[PhotoConsistencyCostComputerType::kWeightCacheSize];
-  pcc_computer.local_weights = &local_weight_data[0];
 
   struct ParamState {
     float depth = 0.0f;
@@ -1290,893 +1024,301 @@ __global__ void SweepFromTopToBottom(
   // Cuda PRNG state for random sampling.
   curandState rand_state;
 
-  if (owner && col < cost_map.GetWidth()) {
+  if (col < cost_map.GetWidth()) {
     // Read random state for current column.
-    rand_state = rand_state_map.Get(
-        0, rand_state_layout.SweepIndex(rand_state_rotation, col));
+    rand_state = rand_state_map.Get(0, col);
     // Parameters for first row in column.
     prev_param_state.depth = depth_map.Get(0, col);
     normal_map.GetSlice(0, col, prev_param_state.normal);
   }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610 && !defined(__HIPCC__)
-  for (int row = 0, stripe_row = 0, checkpoint_idx = 0;
-       row < cost_map.GetHeight();
-       ++row, ++stripe_row) {
-#else
   for (int row = 0; row < cost_map.GetHeight(); ++row) {
-#endif
-    if constexpr (!kCooperative) {
-      // The scalar refresh has no end-of-row barrier before tile reuse.
-      __syncthreads();
-    }
-    if constexpr (kCheckpointHmm) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610 && !defined(__HIPCC__)
-      if (stripe_row == checkpoint_rows) {
-        stripe_row = 0;
-        ++checkpoint_idx;
-      }
-      if (stripe_row == 0 && col < cost_map.GetWidth()) {
-        const int count =
-            min(checkpoint_rows, static_cast<int>(cost_map.GetHeight()) - row);
-#else
-      if (row % checkpoint_stripe.GetHeight() == 0 &&
-          col < cost_map.GetWidth()) {
-        const int count = min(static_cast<int>(checkpoint_stripe.GetHeight()),
-                              static_cast<int>(cost_map.GetHeight()) - row);
-#endif
-        const int end = row + count;
-        const int first_source = kCooperative ? threadIdx.y : 0;
-        const int source_step = kCooperative ? blockDim.y : 1;
-        for (int image_idx = first_source; image_idx < cost_map.GetDepth();
-             image_idx += source_step) {
-          float beta =
-              end == cost_map.GetHeight()
-                  ? kUniformProb
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610 && !defined(__HIPCC__)
-                  : checkpoint_beta.Get(checkpoint_idx + 1, col, image_idx);
-#else
-                  : checkpoint_beta.Get(
-                        end / checkpoint_stripe.GetHeight(), col, image_idx);
-#endif
-          for (int beta_row = end - 1; beta_row >= row; --beta_row) {
-            const float cost = cost_map.Get(beta_row, col, image_idx);
-            beta = likelihood_computer.ComputeBackwardMessage(cost, beta);
-            checkpoint_stripe.Set(beta_row - row, col, image_idx, beta);
-          }
-        }
-      }
-      // The existing reference/weight publication barriers below publish the
-      // stripe before source workers consume it. No checkpoint reads old rows.
-    }
     // Note that this must be executed even for pixels outside the borders,
     // since pixels are used in the local neighborhood of the current pixel.
-    if constexpr (kCooperative) {
-      // The owner loads the reference tile; groups fill independent weight
-      // rows. The first barrier publishes the tile, the second its weights.
-      if (owner) pcc_computer.ReadRef(row);
-      __syncthreads();
-      if constexpr (kBlockWidth == 8 &&
-                    PhotoConsistencyCostComputerType::kCacheWeights) {
-        pcc_computer.ReadWeights(threadIdx.y, 4 * kSampleBatchSize);
-      } else {
-        if (owner) pcc_computer.ReadWeights();
-      }
-      __syncthreads();
-    } else {
-      pcc_computer.Read(row);
-      if (col >= cost_map.GetWidth()) continue;
+    pcc_computer.Read(row);
+
+    if (col >= cost_map.GetWidth()) {
+      continue;
     }
+
+    pcc_computer.row = row;
+    pcc_computer.local_ref_sum = ref_sum_image.Get(row, col);
+    pcc_computer.local_ref_squared_sum = ref_squared_sum_image.Get(row, col);
+
+    // Propagate the depth at which the current ray intersects with the plane
+    // of the normal of the previous ray. This helps to better estimate
+    // the depth of very oblique structures, i.e. pixels whose normal direction
+    // is significantly different from their viewing direction.
+    prev_param_state.depth = PropagateDepth(ref_camera,
+                                            prev_param_state.depth,
+                                            prev_param_state.normal,
+                                            row - 1,
+                                            row);
+
+    // Read parameters for current pixel from previous sweep.
+    curr_param_state.depth = depth_map.Get(row, col);
+    normal_map.GetSlice(row, col, curr_param_state.normal);
+
+    // Generate random parameters.
+    rand_param_state.depth =
+        PerturbDepth(options.perturbation, curr_param_state.depth, &rand_state);
+    PerturbNormal(ref_camera,
+                  row,
+                  col,
+                  options.perturbation * M_PI,
+                  curr_param_state.normal,
+                  &rand_state,
+                  rand_param_state.normal);
+
+    // Read in the backward message, compute selection probabilities and
+    // modulate selection probabilities with priors.
+
+    float point[3];
+    ComputePointAtDepth(ref_camera, row, col, curr_param_state.depth, point);
+
+    for (int image_idx = 0; image_idx < cost_map.GetDepth(); ++image_idx) {
+      const float cost = cost_map.Get(row, col, image_idx);
+      const float alpha = likelihood_computer.ComputeForwardMessage(
+          cost, forward_message[image_idx]);
+      const float beta = sel_prob_map.Get(row, col, image_idx);
+      const float prev_prob = prev_sel_prob_map.Get(row, col, image_idx);
+      const float sel_prob = likelihood_computer.ComputeSelProb(
+          alpha, beta, prev_prob, options.prev_sel_prob_weight);
+
+      float cos_triangulation_angle;
+      float cos_incident_angle;
+      ComputeViewingAngles(poses_texture,
+                           point,
+                           curr_param_state.normal,
+                           image_idx,
+                           &cos_triangulation_angle,
+                           &cos_incident_angle);
+      const float tri_prob =
+          likelihood_computer.ComputeTriProb(cos_triangulation_angle);
+      const float inc_prob =
+          likelihood_computer.ComputeIncProb(cos_incident_angle);
+
+      float H[9];
+      ComposeHomography(ref_camera,
+                        poses_texture,
+                        image_idx,
+                        row,
+                        col,
+                        curr_param_state.depth,
+                        curr_param_state.normal,
+                        H);
+      const float res_prob =
+          likelihood_computer.ComputeResolutionProb<kWindowSize>(H, row, col);
+
+      sampling_probs[image_idx] = sel_prob * tri_prob * inc_prob * res_prob;
+    }
+
+    TransformPDFToCDF(sampling_probs, cost_map.GetDepth());
+
+    // Compute matching cost using Monte Carlo sampling of source images. Images
+    // with higher selection probability are more likely to be sampled. Hence,
+    // if only very few source images see the reference image pixel, the same
+    // source image is likely to be sampled many times. Instead of taking
+    // the best K probabilities, this sampling scheme has the advantage of
+    // being adaptive to any distribution of selection probabilities.
 
     constexpr int kNumCosts = 5;
     float costs[kNumCosts] = {0};
-    float depths[kNumCosts] = {0};
-    const float* normals[kNumCosts] = {nullptr};
-    bool empty_sampling_support = false;
-    if (owner && col < cost_map.GetWidth()) {
-      pcc_computer.row = row;
-      if constexpr (kWindowSize == 11 && kWindowStep == 1) {
-        size_t original_row, original_col;
-        rand_state_layout.OriginalCoordinates(
-            rand_state_rotation, row, col, &original_row, &original_col);
-        const uint2 statistics = tex2DLayered<uint2>(ref_statistics_texture,
-                                                     original_col + 0.5f,
-                                                     original_row + 0.5f,
-                                                     0);
-        pcc_computer.local_ref_sum = __uint_as_float(statistics.x);
-        pcc_computer.local_ref_squared_sum = __uint_as_float(statistics.y);
-      } else {
-        pcc_computer.local_ref_sum = ref_sum_image.Get(row, col);
-        pcc_computer.local_ref_squared_sum =
-            ref_squared_sum_image.Get(row, col);
+    const float depths[kNumCosts] = {curr_param_state.depth,
+                                     prev_param_state.depth,
+                                     rand_param_state.depth,
+                                     curr_param_state.depth,
+                                     rand_param_state.depth};
+    const float* normals[kNumCosts] = {curr_param_state.normal,
+                                       prev_param_state.normal,
+                                       rand_param_state.normal,
+                                       rand_param_state.normal,
+                                       curr_param_state.normal};
+
+    for (int sample = 0; sample < options.num_samples; ++sample) {
+      const float rand_prob = curand_uniform(&rand_state) - FLT_EPSILON;
+
+      pcc_computer.src_image_idx = -1;
+      for (int image_idx = 0; image_idx < cost_map.GetDepth(); ++image_idx) {
+        const float prob = sampling_probs[image_idx];
+        if (prob > rand_prob) {
+          pcc_computer.src_image_idx = image_idx;
+          break;
+        }
       }
 
-      // Propagate the depth at which the current ray intersects with the plane
-      // of the normal of the previous ray. This helps to better estimate
-      // the depth of very oblique structures, i.e. pixels whose normal
-      // direction is significantly different from their viewing direction.
-      prev_param_state.depth = PropagateDepth(camera,
-                                              prev_param_state.depth,
-                                              prev_param_state.normal,
-                                              row - 1,
-                                              row,
-                                              col);
+      if (pcc_computer.src_image_idx == -1) {
+        continue;
+      }
 
-      // Read parameters for current pixel from previous sweep.
-      curr_param_state.depth = depth_map.Get(row, col);
-      normal_map.GetSlice(row, col, curr_param_state.normal);
+      costs[0] += cost_map.Get(row, col, pcc_computer.src_image_idx);
+      if (kGeomConsistencyTerm) {
+        costs[0] +=
+            options.geom_consistency_regularizer *
+            ComputeGeomConsistencyCost(ref_camera,
+                                       poses_texture,
+                                       src_depth_maps_texture,
+                                       row,
+                                       col,
+                                       depths[0],
+                                       pcc_computer.src_image_idx,
+                                       options.geom_consistency_max_cost);
+      }
 
-      // Generate random parameters.
-      rand_param_state.depth = PerturbDepth(
-          options.perturbation, curr_param_state.depth, &rand_state);
-      PerturbNormal(camera,
-                    row,
-                    col,
-                    options.perturbation * M_PI,
-                    curr_param_state.normal,
-                    &rand_state,
-                    rand_param_state.normal);
+      for (int i = 1; i < kNumCosts; ++i) {
+        pcc_computer.depth = depths[i];
+        pcc_computer.normal = normals[i];
+        costs[i] += pcc_computer.Compute();
+        if (kGeomConsistencyTerm) {
+          costs[i] +=
+              options.geom_consistency_regularizer *
+              ComputeGeomConsistencyCost(ref_camera,
+                                         poses_texture,
+                                         src_depth_maps_texture,
+                                         row,
+                                         col,
+                                         depths[i],
+                                         pcc_computer.src_image_idx,
+                                         options.geom_consistency_max_cost);
+        }
+      }
     }
 
-    // Compute independent source probabilities before the ordered CDF update.
-    if (col < cost_map.GetWidth()) {
-      if constexpr (kCooperative) {
-        if (!owner) {
-          curr_param_state.depth = depth_map.Get(row, col);
-          normal_map.GetSlice(row, col, curr_param_state.normal);
-        }
+    // Find the parameters of the minimum cost.
+    const int min_cost_idx = FindMinCost<kNumCosts>(costs);
+    const float best_depth = depths[min_cost_idx];
+    const float* best_normal = normals[min_cost_idx];
+
+    // Save best new parameters.
+    depth_map.Set(row, col, best_depth);
+    normal_map.SetSlice(row, col, best_normal);
+
+    // Use the new cost to recompute the updated forward message and
+    // the selection probability.
+    pcc_computer.depth = best_depth;
+    pcc_computer.normal = best_normal;
+    for (int image_idx = 0; image_idx < cost_map.GetDepth(); ++image_idx) {
+      // Determine the cost for best depth.
+      float cost;
+      if (min_cost_idx == 0) {
+        cost = cost_map.Get(row, col, image_idx);
+      } else {
+        pcc_computer.src_image_idx = image_idx;
+        cost = pcc_computer.Compute();
+        cost_map.Set(row, col, image_idx, cost);
       }
-      float point[3];
-      ComputePointAtDepth(camera, row, col, curr_param_state.depth, point);
 
-      const int first_source = kCooperative ? threadIdx.y : 0;
-      const int source_step = kCooperative ? blockDim.y : 1;
-      for (int image_idx = first_source; image_idx < cost_map.GetDepth();
-           image_idx += source_step) {
-        const float cost = cost_map.Get(row, col, image_idx);
-#ifndef COLMAP_HIP_ENABLED
-        if constexpr (kCooperative && kBlockWidth == 8) {
-          if (image_idx < kSampleWindowSize) {
-            source_current_cost[image_idx][threadIdx.x] = cost;
-          }
-        }
-#endif
-        const float alpha = likelihood_computer.ComputeForwardMessage(
-            cost, forward_message[image_idx * source_stride]);
-        const float beta =
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610 && !defined(__HIPCC__)
-            kCheckpointHmm ? checkpoint_stripe.Get(stripe_row, col, image_idx)
-                           : sel_prob_map.Get(row, col, image_idx);
-#else
-            kCheckpointHmm
-                ? checkpoint_stripe.Get(
-                      row % checkpoint_stripe.GetHeight(), col, image_idx)
-                : sel_prob_map.Get(row, col, image_idx);
-#endif
-        const float prev_prob = prev_sel_prob_map.Get(row, col, image_idx);
-        const float sel_prob = likelihood_computer.ComputeSelProb(
-            alpha, beta, prev_prob, options.prev_sel_prob_weight);
+      const float alpha = likelihood_computer.ComputeForwardMessage(
+          cost, forward_message[image_idx]);
+      const float beta = sel_prob_map.Get(row, col, image_idx);
+      const float prev_prob = prev_sel_prob_map.Get(row, col, image_idx);
+      const float prob = likelihood_computer.ComputeSelProb(
+          alpha, beta, prev_prob, options.prev_sel_prob_weight);
+      forward_message[image_idx] = alpha;
+      sel_prob_map.Set(row, col, image_idx, prob);
+    }
 
+    if (kFilterPhotoConsistency || kFilterGeomConsistency) {
+      int num_consistent = 0;
+
+      float best_point[3];
+      ComputePointAtDepth(ref_camera, row, col, best_depth, best_point);
+
+      const float min_ncc_prob =
+          likelihood_computer.ComputeNCCProb(1.0f - options.filter_min_ncc);
+      const float cos_min_triangulation_angle =
+          cos(options.filter_min_triangulation_angle);
+
+      for (int image_idx = 0; image_idx < cost_map.GetDepth(); ++image_idx) {
         float cos_triangulation_angle;
         float cos_incident_angle;
         ComputeViewingAngles(poses_texture,
-                             point,
-                             curr_param_state.normal,
+                             best_point,
+                             best_normal,
                              image_idx,
                              &cos_triangulation_angle,
                              &cos_incident_angle);
-        const float tri_prob =
-            likelihood_computer.ComputeTriProb(cos_triangulation_angle);
-        const float inc_prob =
-            likelihood_computer.ComputeIncProb(cos_incident_angle);
+        if (cos_triangulation_angle > cos_min_triangulation_angle ||
+            cos_incident_angle <= 0.0f) {
+          continue;
+        }
 
-        float H[9];
-        ComposeHomography(camera,
-                          poses_texture,
-                          image_idx,
-                          row,
-                          col,
-                          curr_param_state.depth,
-                          curr_param_state.normal,
-                          H);
-        const float res_prob =
-            likelihood_computer.ComputeResolutionProb<kWindowSize>(H, row, col);
-
-        sampling_probs[image_idx * source_stride] =
-            sel_prob * tri_prob * inc_prob * res_prob;
-      }
-    }
-    if constexpr (kCooperative) {
-      // Finish every disjoint source probability before the ordered CDF update.
-      __syncthreads();
-    }
-    if (owner && col < cost_map.GetWidth()) {
-      empty_sampling_support = !TransformPDFToCDF(
-          sampling_probs, cost_map.GetDepth(), source_stride);
-
-      // Compute matching cost using Monte Carlo sampling of source images.
-      // Images with higher selection probability are more likely to be sampled.
-      // Hence, if only very few source images see the reference image pixel,
-      // the same source image is likely to be sampled many times. Instead of
-      // taking the best K probabilities, this sampling scheme has the advantage
-      // of being adaptive to any distribution of selection probabilities.
-
-      depths[0] = curr_param_state.depth;
-      depths[1] = prev_param_state.depth;
-      depths[2] = rand_param_state.depth;
-      depths[3] = curr_param_state.depth;
-      depths[4] = rand_param_state.depth;
-      normals[0] = curr_param_state.normal;
-      normals[1] = prev_param_state.normal;
-      normals[2] = rand_param_state.normal;
-      normals[3] = rand_param_state.normal;
-      normals[4] = curr_param_state.normal;
-      if constexpr (kCooperative) {
-        const int lane = threadIdx.x;
-        cooperative_job.ref_sum[lane] = pcc_computer.local_ref_sum;
-        cooperative_job.ref_squared_sum[lane] =
-            pcc_computer.local_ref_squared_sum;
-        for (int hypothesis = 0; hypothesis < 4; ++hypothesis) {
-          cooperative_job.depths[hypothesis][lane] = depths[hypothesis + 1];
-          for (int axis = 0; axis < 3; ++axis) {
-            cooperative_job.normals[hypothesis][axis][lane] =
-                normals[hypothesis + 1][axis];
+        if (!kFilterGeomConsistency) {
+          if (sel_prob_map.Get(row, col, image_idx) >= min_ncc_prob) {
+            consistency_mask.Set(row, col, image_idx, 1);
+            num_consistent += 1;
           }
-        }
-      }
-    }
-    if constexpr (kCooperative) {
-      // Parameters and reference sums stay immutable through this row.
-      __syncthreads();
-      if (col < cost_map.GetWidth()) {
-        pcc_computer.row = row;
-        pcc_computer.local_ref_sum = cooperative_job.ref_sum[threadIdx.x];
-        pcc_computer.local_ref_squared_sum =
-            cooperative_job.ref_squared_sum[threadIdx.x];
-      }
-    }
-
-    for (int sample = 0; sample < options.num_samples;
-         sample += options.num_samples - sample < kSampleWindowSize
-                       ? options.num_samples - sample
-                       : kSampleWindowSize) {
-      const int sample_count = options.num_samples - sample < kSampleWindowSize
-                                   ? options.num_samples - sample
-                                   : kSampleWindowSize;
-      float geometric_costs[3] = {0};
-      if (owner && col < cost_map.GetWidth()) {
-        int num_unique_sources = 0;
-        uint32_t sampled_sources = 0;
-        const bool use_source_mask = cost_map.GetDepth() <= 32;
-        for (int slot = 0; slot < kSampleWindowSize; ++slot) {
-          pcc_computer.src_image_idx = -1;
-          if (slot < sample_count) {
-            // Draw only actual samples, in the original RNG order.
-            pcc_computer.src_image_idx =
-                SampleSource(sampling_probs,
-                             cost_map.GetDepth(),
-                             source_stride,
-                             curand_uniform(&rand_state));
+        } else if (!kFilterPhotoConsistency) {
+          if (ComputeGeomConsistencyCost(ref_camera,
+                                         poses_texture,
+                                         src_depth_maps_texture,
+                                         row,
+                                         col,
+                                         best_depth,
+                                         image_idx,
+                                         options.geom_consistency_max_cost) <=
+              options.filter_geom_consistency_max_cost) {
+            consistency_mask.Set(row, col, image_idx, 1);
+            num_consistent += 1;
           }
-          if constexpr (kCooperative) {
-            if constexpr (kSampleWindowSize > 1) {
-              cooperative_sample_alias[slot][threadIdx.x] =
-                  AppendSampledSource(pcc_computer.src_image_idx,
-                                      use_source_mask,
-                                      sampled_sources,
-                                      num_unique_sources,
-                                      cooperative_job.source,
-                                      threadIdx.x);
-            } else {
-              cooperative_job.source[slot][threadIdx.x] =
-                  pcc_computer.src_image_idx;
-            }
-          } else if (pcc_computer.src_image_idx >= 0) {
-            if constexpr (kGeomConsistencyTerm) {
-              for (int i = 0; i < 3; ++i) {
-                geometric_costs[i] = ComputeGeomConsistencyCost(
-                    camera,
-                    poses_texture,
-                    src_depth_maps_texture,
-                    row,
-                    col,
-                    depths[i],
-                    pcc_computer.src_image_idx,
-                    options.geom_consistency_max_cost);
-              }
-            }
-            costs[0] += cost_map.Get(row, col, pcc_computer.src_image_idx);
-            if constexpr (kGeomConsistencyTerm) {
-              costs[0] +=
-                  options.geom_consistency_regularizer * geometric_costs[0];
-            }
-          }
-        }
-        if constexpr (kCooperative && kSampleWindowSize > 1) {
-          PackSampledSources<kSampleWindowSize>(use_source_mask,
-                                                sampled_sources,
-                                                num_unique_sources,
-                                                sample_count,
-                                                cooperative_job.source,
-                                                cooperative_sample_alias,
-                                                threadIdx.x);
-        }
-      }
-
-      if constexpr (kCooperative) {
-        if (owner && col >= cost_map.GetWidth()) {
-          for (int slot = 0; slot < kSampleWindowSize; ++slot) {
-            cooperative_job.source[slot][threadIdx.x] = -1;
-            if constexpr (kSampleWindowSize > 1) {
-              cooperative_sample_alias[slot][threadIdx.x] = -1;
-            }
-          }
-        }
-        // Invalid columns and padded final-window samples reach both barriers.
-        __syncthreads();
-        const int hypothesis = threadIdx.y % 4;
-        // Worker waves evaluate dense unique jobs into disjoint result slots.
-        const int worker_limit = kSampleWindowSize == 1 ? 1 : sample_count;
-        for (int slot = threadIdx.y / 4; slot < worker_limit;
-             slot += kSampleBatchSize) {
-          const int source = cooperative_job.source[slot][threadIdx.x];
-          if (col < cost_map.GetWidth() && source >= 0) {
-            if constexpr (kGeomConsistencyTerm) {
-              if (hypothesis < 3) {
-                const int depth_hypothesis =
-                    hypothesis == 0 ? 2 : hypothesis - 1;
-                cooperative_geometric_costs[slot][hypothesis][threadIdx.x] =
-                    ComputeGeomConsistencyCost(
-                        camera,
-                        poses_texture,
-                        src_depth_maps_texture,
-                        row,
-                        col,
-                        cooperative_job.depths[depth_hypothesis][threadIdx.x],
-                        source,
-                        options.geom_consistency_max_cost);
-              }
-            }
-            float hypothesis_normal[3];
-            for (int axis = 0; axis < 3; ++axis) {
-              hypothesis_normal[axis] =
-                  cooperative_job.normals[hypothesis][axis][threadIdx.x];
-            }
-            pcc_computer.src_image_idx = source;
-            pcc_computer.depth =
-                cooperative_job.depths[hypothesis][threadIdx.x];
-            pcc_computer.normal = hypothesis_normal;
-            cooperative_job.results[slot][hypothesis][threadIdx.x] =
-                pcc_computer.Compute();
-          }
-        }
-        __syncthreads();
-        if (owner && col < cost_map.GetWidth()) {
-          for (int slot = 0; slot < sample_count; ++slot) {
-            int result_slot = slot;
-            if constexpr (kSampleWindowSize > 1) {
-              result_slot = cooperative_sample_alias[slot][threadIdx.x];
-              if (result_slot < 0) continue;
-            }
-            const int source = cooperative_job.source[result_slot][threadIdx.x];
-            if (source < 0) continue;
-            // Reuse identical evaluations, but retain every original sample
-            // add.
-#ifndef COLMAP_HIP_ENABLED
-            if constexpr (kBlockWidth == 8) {
-              costs[0] += source < kSampleWindowSize
-                              ? source_current_cost[source][threadIdx.x]
-                              : cost_map.Get(row, col, source);
-            } else
-#endif
-            {
-              costs[0] += cost_map.Get(row, col, source);
-            }
-            if constexpr (kGeomConsistencyTerm) {
-              for (int i = 0; i < 3; ++i) {
-                geometric_costs[i] =
-                    cooperative_geometric_costs[result_slot][i][threadIdx.x];
-              }
-              costs[0] +=
-                  options.geom_consistency_regularizer * geometric_costs[0];
-            }
-            for (int i = 1; i < kNumCosts; ++i) {
-              costs[i] +=
-                  cooperative_job.results[result_slot][i - 1][threadIdx.x];
-              if (kGeomConsistencyTerm) {
-                costs[i] += options.geom_consistency_regularizer *
-                            geometric_costs[i == 3 ? 0 : (i == 4 ? 2 : i)];
-              }
-            }
-          }
-        }
-      } else {
-        if (pcc_computer.src_image_idx == -1) continue;
-        for (int i = 1; i < kNumCosts; ++i) {
-          pcc_computer.depth = depths[i];
-          pcc_computer.normal = normals[i];
-          costs[i] += pcc_computer.Compute();
-          if (kGeomConsistencyTerm) {
-            costs[i] += options.geom_consistency_regularizer *
-                        geometric_costs[i == 3 ? 0 : (i == 4 ? 2 : i)];
-          }
-        }
-      }
-    }
-
-    int min_cost_idx = 0;
-    float best_depth = 0.0f;
-    const float* best_normal = nullptr;
-    if (owner && col < cost_map.GetWidth()) {
-      // Find the parameters of the minimum cost.
-      // All-zero support supplies no evidence for a new hypothesis.
-      // Other degenerate distributions retain the existing winner policy.
-      min_cost_idx = empty_sampling_support ? 0 : FindMinCost<kNumCosts>(costs);
-      best_depth = depths[min_cost_idx];
-      best_normal = normals[min_cost_idx];
-
-      // Save best new parameters.
-      depth_map.Set(row, col, best_depth);
-      normal_map.SetSlice(row, col, best_normal);
-
-      if constexpr (kCooperative) {
-        const int lane = threadIdx.x;
-        cooperative_job.best_depth[lane] = best_depth;
-        cooperative_job.best_idx[lane] = min_cost_idx;
-        for (int axis = 0; axis < 3; ++axis) {
-          cooperative_job.best_normal[axis][lane] = best_normal[axis];
-        }
-      }
-    }
-
-    if constexpr (kCooperative) {
-      // The owner publishes the winner before all groups refresh
-      // independent source-image costs and forward messages.
-      __syncthreads();
-      if (col < cost_map.GetWidth()) {
-        const int lane = threadIdx.x;
-        const int winner = cooperative_job.best_idx[lane];
-        float winning_normal[3];
-        for (int axis = 0; axis < 3; ++axis) {
-          winning_normal[axis] = cooperative_job.best_normal[axis][lane];
-        }
-        pcc_computer.depth = cooperative_job.best_depth[lane];
-        pcc_computer.normal = winning_normal;
-        float* source_forward_message = &global_workspace.GetPtr()[col];
-        for (int image_idx = threadIdx.y; image_idx < cost_map.GetDepth();
-             image_idx += blockDim.y) {
-          float cost;
-          if (winner == 0) {
-            cost = cost_map.Get(row, col, image_idx);
-          } else {
-            pcc_computer.src_image_idx = image_idx;
-            cost = pcc_computer.Compute();
-            cost_map.Set(row, col, image_idx, cost);
-          }
-
-          const float alpha = likelihood_computer.ComputeForwardMessage(
-              cost, source_forward_message[image_idx * source_stride]);
-          const float beta =
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610 && !defined(__HIPCC__)
-              kCheckpointHmm ? checkpoint_stripe.Get(stripe_row, col, image_idx)
-                             : sel_prob_map.Get(row, col, image_idx);
-#else
-              kCheckpointHmm
-                  ? checkpoint_stripe.Get(
-                        row % checkpoint_stripe.GetHeight(), col, image_idx)
-                  : sel_prob_map.Get(row, col, image_idx);
-#endif
-          const float prev_prob = prev_sel_prob_map.Get(row, col, image_idx);
-          const float prob = likelihood_computer.ComputeSelProb(
-              alpha, beta, prev_prob, options.prev_sel_prob_weight);
-          source_forward_message[image_idx * source_stride] = alpha;
-          sel_prob_map.Set(row, col, image_idx, prob);
-        }
-      }
-      // Filtering consumes all updated source probabilities.
-      // Shared-tile reads also finish here before next-row reuse.
-      __syncthreads();
-    } else if (owner && col < cost_map.GetWidth()) {
-      // Use the new cost to recompute the updated forward message and
-      // the selection probability.
-      pcc_computer.depth = best_depth;
-      pcc_computer.normal = best_normal;
-      for (int image_idx = 0; image_idx < cost_map.GetDepth(); ++image_idx) {
-        // Determine the cost for best depth.
-        float cost;
-        if (min_cost_idx == 0) {
-          cost = cost_map.Get(row, col, image_idx);
         } else {
-          pcc_computer.src_image_idx = image_idx;
-          cost = pcc_computer.Compute();
-          cost_map.Set(row, col, image_idx, cost);
+          if (sel_prob_map.Get(row, col, image_idx) >= min_ncc_prob &&
+              ComputeGeomConsistencyCost(ref_camera,
+                                         poses_texture,
+                                         src_depth_maps_texture,
+                                         row,
+                                         col,
+                                         best_depth,
+                                         image_idx,
+                                         options.geom_consistency_max_cost) <=
+                  options.filter_geom_consistency_max_cost) {
+            consistency_mask.Set(row, col, image_idx, 1);
+            num_consistent += 1;
+          }
         }
-
-        const float alpha = likelihood_computer.ComputeForwardMessage(
-            cost, forward_message[image_idx * source_stride]);
-        const float beta =
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610 && !defined(__HIPCC__)
-            kCheckpointHmm ? checkpoint_stripe.Get(stripe_row, col, image_idx)
-                           : sel_prob_map.Get(row, col, image_idx);
-#else
-            kCheckpointHmm
-                ? checkpoint_stripe.Get(
-                      row % checkpoint_stripe.GetHeight(), col, image_idx)
-                : sel_prob_map.Get(row, col, image_idx);
-#endif
-        const float prev_prob = prev_sel_prob_map.Get(row, col, image_idx);
-        const float prob = likelihood_computer.ComputeSelProb(
-            alpha, beta, prev_prob, options.prev_sel_prob_weight);
-        forward_message[image_idx * source_stride] = alpha;
-        sel_prob_map.Set(row, col, image_idx, prob);
       }
-    }
 
-    if (owner && col < cost_map.GetWidth()) {
-      if (kFilterPhotoConsistency || kFilterGeomConsistency) {
-        int num_consistent = 0;
-
-        float best_point[3];
-        ComputePointAtDepth(camera, row, col, best_depth, best_point);
-
-        const float min_ncc_prob =
-            likelihood_computer.ComputeNCCProb(1.0f - options.filter_min_ncc);
-        const float cos_min_triangulation_angle =
-            cos(options.filter_min_triangulation_angle);
-
+      if (num_consistent < options.filter_min_num_consistent) {
+        depth_map.Set(row, col, 0.0f);
+        normal_map.Set(row, col, 0, 0.0f);
+        normal_map.Set(row, col, 1, 0.0f);
+        normal_map.Set(row, col, 2, 0.0f);
         for (int image_idx = 0; image_idx < cost_map.GetDepth(); ++image_idx) {
-          float cos_triangulation_angle;
-          float cos_incident_angle;
-          ComputeViewingAngles(poses_texture,
-                               best_point,
-                               best_normal,
-                               image_idx,
-                               &cos_triangulation_angle,
-                               &cos_incident_angle);
-          if (cos_triangulation_angle > cos_min_triangulation_angle ||
-              cos_incident_angle <= 0.0f) {
-            continue;
-          }
-
-          if (!kFilterGeomConsistency) {
-            if (sel_prob_map.Get(row, col, image_idx) >= min_ncc_prob) {
-              consistency_mask.Set(row, col, image_idx, 1);
-              num_consistent += 1;
-            }
-          } else if (!kFilterPhotoConsistency) {
-            if (ComputeGeomConsistencyCost(camera,
-                                           poses_texture,
-                                           src_depth_maps_texture,
-                                           row,
-                                           col,
-                                           best_depth,
-                                           image_idx,
-                                           options.geom_consistency_max_cost) <=
-                options.filter_geom_consistency_max_cost) {
-              consistency_mask.Set(row, col, image_idx, 1);
-              num_consistent += 1;
-            }
-          } else {
-            if (sel_prob_map.Get(row, col, image_idx) >= min_ncc_prob &&
-                ComputeGeomConsistencyCost(camera,
-                                           poses_texture,
-                                           src_depth_maps_texture,
-                                           row,
-                                           col,
-                                           best_depth,
-                                           image_idx,
-                                           options.geom_consistency_max_cost) <=
-                    options.filter_geom_consistency_max_cost) {
-              consistency_mask.Set(row, col, image_idx, 1);
-              num_consistent += 1;
-            }
-          }
-        }
-
-        if (num_consistent < options.filter_min_num_consistent) {
-          depth_map.Set(row, col, 0.0f);
-          normal_map.Set(row, col, 0, 0.0f);
-          normal_map.Set(row, col, 1, 0.0f);
-          normal_map.Set(row, col, 2, 0.0f);
-          for (int image_idx = 0; image_idx < cost_map.GetDepth();
-               ++image_idx) {
-            consistency_mask.Set(row, col, image_idx, 0);
-          }
+          consistency_mask.Set(row, col, image_idx, 0);
         }
       }
+    }
 
-      // Update previous depth for next row.
-      prev_param_state.depth = best_depth;
-      for (int i = 0; i < 3; ++i) {
-        prev_param_state.normal[i] = best_normal[i];
-      }
+    // Update previous depth for next row.
+    prev_param_state.depth = best_depth;
+    for (int i = 0; i < 3; ++i) {
+      prev_param_state.normal[i] = best_normal[i];
     }
   }
 
-  if (owner && col < cost_map.GetWidth()) {
-    rand_state_map.Set(
-        0, rand_state_layout.SweepIndex(rand_state_rotation, col), rand_state);
+  if (col < cost_map.GetWidth()) {
+    rand_state_map.Set(0, col, rand_state);
   }
 }
 
-#ifndef COLMAP_HIP_ENABLED
-namespace {
-
-cudaTextureDesc RotationRefTextureDesc() {
-  cudaTextureDesc desc = {};
-  desc.addressMode[0] = cudaAddressModeBorder;
-  desc.addressMode[1] = cudaAddressModeBorder;
-  desc.addressMode[2] = cudaAddressModeBorder;
-  desc.filterMode = cudaFilterModePoint;
-  desc.readMode = cudaReadModeNormalizedFloat;
-  desc.normalizedCoords = false;
-  return desc;
-}
-
-cudaArray_t BorrowRotationRefArray(
-    const CudaArrayLayeredTexture<uint8_t>& owner) {
-  cudaResourceDesc resource = {};
-  CUDA_SAFE_CALL(cudaGetTextureObjectResourceDesc(&resource, owner.GetObj()));
-  THROW_CHECK_EQ(resource.resType, cudaResourceTypeArray);
-  THROW_CHECK(resource.res.array.array != nullptr);
-  cudaChannelFormatDesc channel = {};
-  cudaExtent extent = {};
-  unsigned int flags = 0;
-  CUDA_SAFE_CALL(
-      cudaArrayGetInfo(&channel, &extent, &flags, resource.res.array.array));
-  THROW_CHECK_EQ(extent.width, owner.GetWidth());
-  THROW_CHECK_EQ(extent.height, owner.GetHeight());
-  THROW_CHECK_EQ(extent.depth, owner.GetDepth());
-  THROW_CHECK_EQ(channel.x, 8);
-  THROW_CHECK_EQ(channel.y, 0);
-  THROW_CHECK_EQ(channel.z, 0);
-  THROW_CHECK_EQ(channel.w, 0);
-  THROW_CHECK_EQ(channel.f, cudaChannelFormatKindUnsigned);
-  THROW_CHECK_NE(flags & cudaArrayLayered, 0);
-  return resource.res.array.array;
-}
-
-}  // namespace
-#endif
-
-#ifndef COLMAP_HIP_ENABLED
-namespace {
-
-__global__ void ProbePropagatedDepthKernel(const RefCamera camera,
-                                           const float depth,
-                                           const float3 normal,
-                                           const float row1,
-                                           const float row2,
-                                           const float col,
-                                           float* output) {
-  const float n[3] = {normal.x, normal.y, normal.z};
-  *output = PropagateDepth(camera, depth, n, row1, row2, col);
-}
-
-template <bool kCooperative, int kSampleWindowSize>
-__global__ void ProbeSampledSourcesKernel(const GpuMatView<int> draws,
-                                          const GpuMatView<float> values,
-                                          GpuMatView<int> restored,
-                                          GpuMatView<float> folded) {
-  constexpr int kLanes = 8;
-  const int lane = threadIdx.x;
-  float sum = 0.0f;
-  if constexpr (!kCooperative) {
-    for (int sample = 0; sample < draws.width; ++sample) {
-      const int source = draws.Get(lane, sample);
-      restored.Set(lane, sample, source);
-      if (source >= 0) sum += values.Get(0, source);
-    }
-  } else {
-    __shared__ int sources[kSampleWindowSize][kLanes];
-    __shared__ int aliases[kSampleWindowSize][kLanes];
-    __shared__ float results[kSampleWindowSize][kLanes];
-    for (int begin = 0; begin < draws.width; begin += kSampleWindowSize) {
-      const int sample_count =
-          min(kSampleWindowSize, static_cast<int>(draws.width) - begin);
-      if constexpr (kSampleWindowSize > 1) {
-        int num_unique_sources = 0;
-        uint32_t sampled_sources = 0;
-        const bool use_source_mask = values.width <= 32;
-        for (int slot = 0; slot < kSampleWindowSize; ++slot) {
-          const int source =
-              slot < sample_count ? draws.Get(lane, begin + slot) : -1;
-          aliases[slot][lane] = AppendSampledSource(source,
-                                                    use_source_mask,
-                                                    sampled_sources,
-                                                    num_unique_sources,
-                                                    sources,
-                                                    lane);
-        }
-        PackSampledSources<kSampleWindowSize>(use_source_mask,
-                                              sampled_sources,
-                                              num_unique_sources,
-                                              sample_count,
-                                              sources,
-                                              aliases,
-                                              lane);
-      } else {
-        sources[0][lane] = draws.Get(lane, begin);
-      }
-      for (int slot = 0; slot < kSampleWindowSize; ++slot) {
-        const int source = sources[slot][lane];
-        if (source >= 0) results[slot][lane] = values.Get(0, source);
-      }
-      for (int slot = 0; slot < sample_count; ++slot) {
-        const int job = kSampleWindowSize > 1 ? aliases[slot][lane] : slot;
-        const int source = job >= 0 ? sources[job][lane] : -1;
-        restored.Set(lane, begin + slot, source);
-        if (source >= 0) sum += results[job][lane];
-      }
-    }
-  }
-  folded.Set(0, lane, sum);
-}
-
-}  // namespace
-
-namespace internal {
-
-float ProbePropagatedDepth(const std::array<float, 4>& K,
-                           const float depth,
-                           const std::array<float, 3>& normal,
-                           const float row1,
-                           const float row2,
-                           const float col) {
-  const float inv_K[4] = {1 / K[0], -K[1] / K[0], 1 / K[2], -K[3] / K[2]};
-  GpuMat<float> output(1, 1);
-  ProbePropagatedDepthKernel<<<1, 1>>>(
-      MakeRefCamera(K.data(), inv_K),
-      depth,
-      make_float3(normal[0], normal[1], normal[2]),
-      row1,
-      row2,
-      col,
-      output.GetPtr());
-  CUDA_SYNC_AND_CHECK();
-  return output.CopyToMat().GetData()[0];
-}
-
-// Private test bridge; no public option or header API. The scalar path folds
-// raw draws directly, while cooperative paths use the production pack helpers.
-std::pair<std::vector<int>, std::vector<float>> ProbeSampledSources(
-    const std::vector<int>& draws,
-    const std::vector<float>& values,
-    const int sample_window_size,
-    const bool cooperative) {
-  constexpr int kLanes = 8;
-  THROW_CHECK(!draws.empty() && draws.size() % kLanes == 0);
-  THROW_CHECK(!values.empty());
-  THROW_CHECK_LE(draws.size(),
-                 static_cast<size_t>(std::numeric_limits<int>::max()));
-  THROW_CHECK_LE(values.size(),
-                 static_cast<size_t>(std::numeric_limits<int>::max()));
-  THROW_CHECK(sample_window_size == 1 || sample_window_size == 16);
-  for (const int source : draws) {
-    THROW_CHECK_GE(source, -1);
-    THROW_CHECK(source < 0 || static_cast<size_t>(source) < values.size());
-  }
-  const size_t count = draws.size() / kLanes;
-  GpuMat<int> device_draws(count, kLanes);
-  GpuMat<float> device_values(values.size(), 1);
-  GpuMat<int> restored(count, kLanes);
-  GpuMat<float> folded(kLanes, 1);
-  CUDA_SAFE_CALL(cudaMemcpy2D(device_draws.GetPtr(),
-                              device_draws.GetPitch(),
-                              draws.data(),
-                              count * sizeof(int),
-                              count * sizeof(int),
-                              kLanes,
-                              cudaMemcpyHostToDevice));
-  CUDA_SAFE_CALL(cudaMemcpy(device_values.GetPtr(),
-                            values.data(),
-                            values.size() * sizeof(float),
-                            cudaMemcpyHostToDevice));
-  if (!cooperative) {
-    ProbeSampledSourcesKernel<false, 1><<<1, kLanes>>>(device_draws.View(),
-                                                       device_values.View(),
-                                                       restored.View(),
-                                                       folded.View());
-  } else if (sample_window_size == 1) {
-    ProbeSampledSourcesKernel<true, 1><<<1, kLanes>>>(device_draws.View(),
-                                                      device_values.View(),
-                                                      restored.View(),
-                                                      folded.View());
-  } else {
-    ProbeSampledSourcesKernel<true, 16><<<1, kLanes>>>(device_draws.View(),
-                                                       device_values.View(),
-                                                       restored.View(),
-                                                       folded.View());
-  }
-  CUDA_SYNC_AND_CHECK();
-  return {restored.CopyToMat().GetData(), folded.CopyToMat().GetData()};
-}
-
-}  // namespace internal
-#endif
-
-PatchMatchCuda::PatchMatchCuda(
-    const PatchMatchOptions& options,
-    const PatchMatch::Problem& problem,
-    std::shared_ptr<const PatchMatchSparseSources> shared,
-    const PatchMatchCuda* geometry_donor,
-    const SparseSourceTestFailure* failure)
+PatchMatchCuda::PatchMatchCuda(const PatchMatchOptions& options,
+                               const PatchMatch::Problem& problem)
     : options_(options),
       problem_(problem),
       ref_width_(0),
       ref_height_(0),
       rotation_in_half_pi_(0) {
-#ifdef COLMAP_HIP_ENABLED
-  (void)geometry_donor;
-  THROW_CHECK(!options_.rotation_buffer_reuse)
-      << "PatchMatchStereo.rotation_buffer_reuse requires CUDA";
-#endif
   SetBestCudaDevice(std::stoi(options_.gpu_index));
-#ifndef COLMAP_HIP_ENABLED
-  int device = 0;
-  CUDA_SAFE_CALL(cudaGetDevice(&device));
-  cudaDeviceProp properties{};
-  CUDA_SAFE_CALL(cudaGetDeviceProperties(&properties, device));
-  cooperative_sample_batch_size_ =
-      CooperativeSampleBatchSizeForDevice(properties.major, properties.minor);
-#endif
   InitRefImage();
-#ifndef COLMAP_HIP_ENABLED
-  if (shared && options_.sparse_source_sharing)
-    UseSparseSources(std::move(shared), failure);
-  else
-#endif
-    InitSourceImages();
+  InitSourceImages();
   InitTransforms();
   InitWorkspaceMemory();
-#ifndef COLMAP_HIP_ENABLED
-  if (options_.rotation_buffer_reuse) {
-    InitAlternateOrientationMemory(geometry_donor);
-  }
-#endif
 }
-
-PatchMatchCuda::~PatchMatchCuda() = default;
-#ifndef COLMAP_HIP_ENABLED
-void PatchMatchCuda::UseSparseSources(
-    std::shared_ptr<const PatchMatchSparseSources> shared,
-    const SparseSourceTestFailure* failure) {
-  if (!options_.sparse_source_sharing) return;
-  THROW_CHECK(shared && shared->Matches(problem_, options_.geom_consistency));
-  // Create both views before replacing either dense owner. Inputs and state
-  // remain untouched; no consuming kernel may have run before this attachment.
-  auto images = PatchMatchSourceArray<uint8_t>::FromSparse(
-      shared, problem_.ref_image_idx, failure);
-  std::unique_ptr<PatchMatchSourceArray<float>> depths;
-  try {
-    if (options_.geom_consistency)
-      depths = PatchMatchSourceArray<float>::FromSparse(
-          shared, problem_.ref_image_idx, failure);
-  } catch (const SparseSourceResourceRefused&) {
-    // Preserve the first dense owner. The earlier temporary image view must
-    // be explicitly released before allowing sparse-only readmission.
-    if (images) images->Close();
-    throw;
-  }
-  THROW_CHECK(images && (!options_.geom_consistency || depths));
-  src_images_texture_ = std::move(images);
-  src_depth_maps_texture_ = std::move(depths);
-}
-#endif
 
 void PatchMatchCuda::Run() {
-#ifndef COLMAP_HIP_ENABLED
-  if (options_.rotation_buffer_reuse) EnsureGeometryRotationMemory();
-#endif
-  // Only publish masks after a completed filtered sweep and final rotation.
-  consistency_mask_valid_ = false;
-#define CASE_WINDOW_RADIUS(window_radius, window_step)                       \
-  case window_radius:                                                        \
-    if (options_.checkpoint_hmm) {                                           \
-      RunWithWindowSizeAndStep<2 * window_radius + 1, window_step, true>();  \
-    } else {                                                                 \
-      RunWithWindowSizeAndStep<2 * window_radius + 1, window_step, false>(); \
-    }                                                                        \
+#define CASE_WINDOW_RADIUS(window_radius, window_step)              \
+  case window_radius:                                               \
+    RunWithWindowSizeAndStep<2 * window_radius + 1, window_step>(); \
     break;
 
 #define CASE_WINDOW_STEP(window_step)                          \
@@ -2223,93 +1365,13 @@ void PatchMatchCuda::Run() {
 #undef CASE_WINDOW_STEP
 }
 
-GpuMatView<float> PatchMatchCuda::GeometryView(
-    const GpuMat<float>& owner) const {
-  if (!dense_geometry_) return owner.View();
-  const size_t width = rotation_in_half_pi_ % 2 ? ref_height_ : ref_width_;
-  const size_t height = rotation_in_half_pi_ % 2 ? ref_width_ : ref_height_;
-  return {const_cast<float*>(owner.GetPtr()),
-          width * sizeof(float),
-          width,
-          height,
-          owner.GetDepth()};
-}
-
-Mat<float> PatchMatchCuda::GeometryCopyToMat(const GpuMat<float>& owner) const {
-  if (!dense_geometry_) return owner.CopyToMat();
-  const auto view = GeometryView(owner);
-  Mat<float> result(view.width, view.height, view.depth);
-  CUDA_SAFE_CALL(cudaMemcpy2D(result.GetPtr(),
-                              view.pitch,
-                              view.GetPtr(),
-                              view.pitch,
-                              view.pitch,
-                              view.height * view.depth,
-                              cudaMemcpyDeviceToHost));
-  return result;
-}
-
-#ifndef COLMAP_HIP_ENABLED
-size_t PatchMatchCuda::GeometryBytes(const GpuMat<float>& depth,
-                                     const GpuMat<float>& normal) {
-  const auto bytes = [](const auto& owner) {
-    const size_t maximum = std::numeric_limits<size_t>::max();
-    THROW_CHECK_LE(owner.GetPitch(), maximum / owner.GetHeight());
-    const size_t plane = owner.GetPitch() * owner.GetHeight();
-    THROW_CHECK_LE(plane, maximum / owner.GetDepth());
-    return plane * owner.GetDepth();
-  };
-  const size_t depth_bytes = bytes(depth), normal_bytes = bytes(normal);
-  THROW_CHECK_LE(normal_bytes,
-                 std::numeric_limits<size_t>::max() - depth_bytes);
-  return depth_bytes + normal_bytes;
-}
-
-bool PatchMatchCuda::CanShareGeometryRotation() const {
-  if (!options_.rotation_buffer_reuse || rotation_in_half_pi_ != 0 ||
-      ref_height_ == 0 || ref_width_ == 0 ||
-      ref_width_ >
-          std::numeric_limits<size_t>::max() / sizeof(float) / ref_height_)
-    return false;
-  const size_t plane_bytes = ref_width_ * ref_height_ * sizeof(float);
-  const auto fits = [plane_bytes](const auto& owner, size_t planes) {
-    return owner && owner->GetDepth() == planes && owner->GetHeight() != 0 &&
-           owner->GetPitch() >= plane_bytes / owner->GetHeight() +
-                                    (plane_bytes % owner->GetHeight() != 0);
-  };
-  return fits(depth_map_, 1) && fits(normal_map_, 3) &&
-         ((geometry_alternate_bound_ && !alternate_depth_map_ &&
-           !alternate_normal_map_) ||
-          (fits(alternate_depth_map_, 1) && fits(alternate_normal_map_, 3)));
-}
-
-void PatchMatchCuda::EnsureGeometryRotationMemory() {
-  const size_t next = (rotation_in_half_pi_ + 1) % 4;
-  const size_t width = next % 2 ? ref_height_ : ref_width_;
-  const size_t height = next % 2 ? ref_width_ : ref_height_;
-  if (!alternate_depth_map_)
-    alternate_depth_map_ = std::make_unique<GpuMat<float>>(width, height);
-  if (!alternate_normal_map_)
-    alternate_normal_map_ = std::make_unique<GpuMat<float>>(width, height, 3);
-  geometry_alternate_bound_ =
-      std::max(geometry_alternate_bound_,
-               GeometryBytes(*alternate_depth_map_, *alternate_normal_map_));
-  const size_t active = GeometryBytes(*depth_map_, *normal_map_);
-  THROW_CHECK_LE(geometry_alternate_bound_,
-                 std::numeric_limits<size_t>::max() - active);
-  geometry_peak_floor_ =
-      std::max(geometry_peak_floor_, active + geometry_alternate_bound_);
-}
-
-#endif
-
 DepthMap PatchMatchCuda::GetDepthMap() const {
   return DepthMap(
-      GeometryCopyToMat(*depth_map_), options_.depth_min, options_.depth_max);
+      depth_map_->CopyToMat(), options_.depth_min, options_.depth_max);
 }
 
 NormalMap PatchMatchCuda::GetNormalMap() const {
-  return NormalMap(GeometryCopyToMat(*normal_map_));
+  return NormalMap(normal_map_->CopyToMat());
 }
 
 Mat<float> PatchMatchCuda::GetSelProbMap() const {
@@ -2317,17 +1379,15 @@ Mat<float> PatchMatchCuda::GetSelProbMap() const {
 }
 
 std::vector<int> PatchMatchCuda::GetConsistentImageIdxs() const {
-  if (!consistency_mask_valid_) return {};
   const Mat<uint8_t> mask = consistency_mask_->CopyToMat();
   std::vector<int> consistent_image_idxs;
   std::vector<int> pixel_consistent_image_idxs;
-  pixel_consistent_image_idxs.reserve(problem_.src_image_idxs.size());
+  pixel_consistent_image_idxs.reserve(mask.GetDepth());
   for (size_t r = 0; r < mask.GetHeight(); ++r) {
     for (size_t c = 0; c < mask.GetWidth(); ++c) {
       pixel_consistent_image_idxs.clear();
-      for (size_t d = 0; d < problem_.src_image_idxs.size(); ++d) {
-        if ((mask.Get(r, c, d / 8) & static_cast<uint8_t>(1u << (d % 8))) !=
-            0) {
+      for (size_t d = 0; d < mask.GetDepth(); ++d) {
+        if (mask.Get(r, c, d)) {
           pixel_consistent_image_idxs.push_back(problem_.src_image_idxs[d]);
         }
       }
@@ -2344,7 +1404,7 @@ std::vector<int> PatchMatchCuda::GetConsistentImageIdxs() const {
   return consistent_image_idxs;
 }
 
-template <int kWindowSize, int kWindowStep, bool kCheckpointHmm>
+template <int kWindowSize, int kWindowStep>
 void PatchMatchCuda::RunWithWindowSizeAndStep() {
   // Wait for all initializations to finish.
   CUDA_SYNC_AND_CHECK();
@@ -2353,57 +1413,50 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
   CudaTimer init_timer;
 
   ComputeCudaConfig();
-  dim3 initial_cost_grid = sweep_grid_size_;
-  initial_cost_grid.y = (cost_map_->GetHeight() + kInitialCostStripeRows - 1) /
-                        kInitialCostStripeRows;
   ComputeInitialCost<kWindowSize, kWindowStep>
-      <<<initial_cost_grid, sweep_block_size_>>>(
-          MakeRefCamera(ref_K_host_[rotation_in_half_pi_],
-                        ref_inv_K_host_[rotation_in_half_pi_]),
+      <<<sweep_grid_size_, sweep_block_size_>>>(
+          RefCamera(ref_K_host_[0], ref_inv_K_host_[0]),
           cost_map_->View(),
-          GeometryView(*depth_map_),
-          GeometryView(*normal_map_),
+          depth_map_->View(),
+          normal_map_->View(),
           ref_image_texture_->GetObj(),
-          ReferenceStatisticsView(false),
-          ReferenceStatisticsView(true),
+          ref_image_->sum_image->View(),
+          ref_image_->squared_sum_image->View(),
           src_images_texture_->GetObj(),
           poses_texture_[0]->GetObj(),
           options_.sigma_spatial,
-          options_.sigma_color,
-          ReferenceStatisticsTexture());
+          options_.sigma_color);
   CUDA_SYNC_AND_CHECK();
 
   init_timer.Print("Initialization");
 
   const float total_num_steps = options_.num_iterations * 4;
 
-  SweepOptions sweep_options = MakeSweepOptions(options_);
-
-#ifdef COLMAP_HIP_ENABLED
-  constexpr bool kCooperative = false;
-#else
-  constexpr bool kCooperative = true;
-#endif
-  // Initial-cost and element-wise kernels retain their existing launch shape.
-  // More column tiles can occupy the GPU; wider windows retain the full halo.
-  constexpr int kSweepBlockWidth = !kCooperative || kWindowSize / 2 > 16
-                                       ? THREADS_PER_BLOCK
-                                       : (kWindowSize / 2 <= 8 ? 8 : 16);
+  SweepOptions sweep_options;
+  sweep_options.depth_min = options_.depth_min;
+  sweep_options.depth_max = options_.depth_max;
+  sweep_options.sigma_spatial = options_.sigma_spatial;
+  sweep_options.sigma_color = options_.sigma_color;
+  sweep_options.num_samples = options_.num_samples;
+  sweep_options.ncc_sigma = options_.ncc_sigma;
+  sweep_options.min_triangulation_angle =
+      DEG2RAD(options_.min_triangulation_angle);
+  sweep_options.incident_angle_sigma = options_.incident_angle_sigma;
+  sweep_options.geom_consistency_regularizer =
+      options_.geom_consistency_regularizer;
+  sweep_options.geom_consistency_max_cost = options_.geom_consistency_max_cost;
+  sweep_options.filter_min_ncc = options_.filter_min_ncc;
+  sweep_options.filter_min_triangulation_angle =
+      DEG2RAD(options_.filter_min_triangulation_angle);
+  sweep_options.filter_min_num_consistent = options_.filter_min_num_consistent;
+  sweep_options.filter_geom_consistency_max_cost =
+      options_.filter_geom_consistency_max_cost;
 
   for (int iter = 0; iter < options_.num_iterations; ++iter) {
     CudaTimer iter_timer;
 
     for (int sweep = 0; sweep < 4; ++sweep) {
       CudaTimer sweep_timer;
-      const dim3 sweep_kernel_grid_size(
-          (cost_map_->GetWidth() - 1) / kSweepBlockWidth + 1, 1, 1);
-
-      THROW_CHECK_GE(rotation_in_half_pi_, 0);
-      THROW_CHECK_LT(rotation_in_half_pi_, 4);
-      THROW_CHECK_EQ(cost_map_->GetWidth(),
-                     rotation_in_half_pi_ % 2 == 0 ? ref_width_ : ref_height_);
-      THROW_CHECK_EQ(cost_map_->GetHeight(),
-                     rotation_in_half_pi_ % 2 == 0 ? ref_height_ : ref_width_);
 
       // Expenentially reduce amount of perturbation during the optimization.
       sweep_options.perturbation = 1.0f / std::pow(2.0f, iter + sweep / 4.0f);
@@ -2413,132 +1466,78 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
           static_cast<float>(iter * 4 + sweep) / total_num_steps;
 
       const bool last_sweep = iter == options_.num_iterations - 1 && sweep == 3;
-      const GpuMatView<float> no_checkpoint{nullptr, 0, 0, 0, 0};
-      const auto checkpoints =
-          kCheckpointHmm ? hmm_checkpoint_->Checkpoints(cost_map_->GetWidth(),
-                                                        cost_map_->GetHeight())
-                         : no_checkpoint;
-      const auto beta_stripe =
-          kCheckpointHmm ? hmm_checkpoint_->Stripe(cost_map_->GetWidth(),
-                                                   cost_map_->GetHeight())
-                         : no_checkpoint;
 
-      const auto launch_sweep = [&](auto group_tag) {
-      // Keep compile-time launch constants local to the generic lambda.
-      // MSVC otherwise treats captured constexpr locals as object members.
-#ifdef COLMAP_HIP_ENABLED
-        constexpr bool kCooperative = false;
-#else
-        constexpr bool kCooperative = true;
-#endif
-        constexpr int kSweepBlockWidth = !kCooperative || kWindowSize / 2 > 16
-                                             ? THREADS_PER_BLOCK
-                                             : (kWindowSize / 2 <= 8 ? 8 : 16);
-        constexpr int kSourceJobGroups = decltype(group_tag)::value;
-        constexpr int kSampleBatchSize =
-            kCooperative && kSweepBlockWidth == 8 ? kSourceJobGroups : 1;
-        const dim3 sweep_kernel_block_size(
-            kSweepBlockWidth, kCooperative ? 4 * kSampleBatchSize : 1, 1);
-        if (iter == 0 && sweep == 0)
-          VLOG(1) << "Cooperative source-job groups: " << kSampleBatchSize
-                  << ", threads per block: "
-                  << sweep_kernel_block_size.x * sweep_kernel_block_size.y;
+#define CALL_SWEEP_FUNC                                     \
+  SweepFromTopToBottom<kWindowSize,                         \
+                       kWindowStep,                         \
+                       kGeomConsistencyTerm,                \
+                       kFilterPhotoConsistency,             \
+                       kFilterGeomConsistency>              \
+      <<<sweep_grid_size_, sweep_block_size_>>>(            \
+          RefCamera(ref_K_host_[rotation_in_half_pi_],      \
+                    ref_inv_K_host_[rotation_in_half_pi_]), \
+          global_workspace_->View(),                        \
+          rand_state_map_->View(),                          \
+          cost_map_->View(),                                \
+          depth_map_->View(),                               \
+          normal_map_->View(),                              \
+          consistency_mask_->View(),                        \
+          sel_prob_map_->View(),                            \
+          prev_sel_prob_map_->View(),                       \
+          ref_image_texture_->GetObj(),                     \
+          ref_image_->sum_image->View(),                    \
+          ref_image_->squared_sum_image->View(),            \
+          src_images_texture_->GetObj(),                    \
+          src_depth_maps_texture_ == nullptr                \
+              ? 0                                           \
+              : src_depth_maps_texture_->GetObj(),          \
+          poses_texture_[rotation_in_half_pi_]->GetObj(),   \
+          sweep_options);
 
-#define CALL_SWEEP_FUNC                                           \
-  SweepFromTopToBottom<kWindowSize,                               \
-                       kWindowStep,                               \
-                       kGeomConsistencyTerm,                      \
-                       kFilterPhotoConsistency,                   \
-                       kFilterGeomConsistency,                    \
-                       kCooperative,                              \
-                       kSweepBlockWidth,                          \
-                       kCheckpointHmm,                            \
-                       kSourceJobGroups>                          \
-      <<<sweep_kernel_grid_size, sweep_kernel_block_size>>>(      \
-          MakeRefCamera(ref_K_host_[rotation_in_half_pi_],        \
-                        ref_inv_K_host_[rotation_in_half_pi_]),   \
-          global_workspace_->View(),                              \
-          rand_state_map_->View(),                                \
-          (PatchMatchRngPerimeter{ref_width_, ref_height_}),      \
-          static_cast<unsigned int>(rotation_in_half_pi_),        \
-          cost_map_->View(),                                      \
-          GeometryView(*depth_map_),                              \
-          GeometryView(*normal_map_),                             \
-          (PackedConsistencyMaskView{consistency_mask_->View()}), \
-          (kCheckpointHmm ? prev_sel_prob_map_->View()            \
-                          : sel_prob_map_->View()),               \
-          prev_sel_prob_map_->View(),                             \
-          checkpoints,                                            \
-          beta_stripe,                                            \
-          ref_image_texture_->GetObj(),                           \
-          ReferenceStatisticsView(false),                         \
-          ReferenceStatisticsView(true),                          \
-          src_images_texture_->GetObj(),                          \
-          src_depth_maps_texture_ == nullptr                      \
-              ? 0                                                 \
-              : src_depth_maps_texture_->GetObj(),                \
-          poses_texture_[rotation_in_half_pi_]->GetObj(),         \
-          sweep_options,                                          \
-          ReferenceStatisticsTexture());
-
-        if (last_sweep) {
+      if (last_sweep) {
+        if (options_.filter) {
+          consistency_mask_ =
+              std::make_unique<GpuMat<uint8_t>>(cost_map_->GetWidth(),
+                                                cost_map_->GetHeight(),
+                                                cost_map_->GetDepth());
+          consistency_mask_->FillWithScalar(0);
+        }
+        if (options_.geom_consistency) {
+          const bool kGeomConsistencyTerm = true;
           if (options_.filter) {
-            if (!options_.rotation_buffer_reuse) {
-              consistency_mask_ = std::make_unique<GpuMat<uint8_t>>(
-                  cost_map_->GetWidth(),
-                  cost_map_->GetHeight(),
-                  PackedConsistencyMaskDepth(cost_map_->GetDepth()));
-            }
-            consistency_mask_->FillWithScalar(0);
-          }
-          if (options_.geom_consistency) {
-            const bool kGeomConsistencyTerm = true;
-            if (options_.filter) {
-              const bool kFilterPhotoConsistency = true;
-              const bool kFilterGeomConsistency = true;
-              CALL_SWEEP_FUNC
-            } else {
-              const bool kFilterPhotoConsistency = false;
-              const bool kFilterGeomConsistency = false;
-              CALL_SWEEP_FUNC
-            }
-          } else {
-            const bool kGeomConsistencyTerm = false;
-            if (options_.filter) {
-              const bool kFilterPhotoConsistency = true;
-              const bool kFilterGeomConsistency = false;
-              CALL_SWEEP_FUNC
-            } else {
-              const bool kFilterPhotoConsistency = false;
-              const bool kFilterGeomConsistency = false;
-              CALL_SWEEP_FUNC
-            }
-          }
-        } else {
-          const bool kFilterPhotoConsistency = false;
-          const bool kFilterGeomConsistency = false;
-          if (options_.geom_consistency) {
-            const bool kGeomConsistencyTerm = true;
+            const bool kFilterPhotoConsistency = true;
+            const bool kFilterGeomConsistency = true;
             CALL_SWEEP_FUNC
           } else {
-            const bool kGeomConsistencyTerm = false;
+            const bool kFilterPhotoConsistency = false;
+            const bool kFilterGeomConsistency = false;
+            CALL_SWEEP_FUNC
+          }
+        } else {
+          const bool kGeomConsistencyTerm = false;
+          if (options_.filter) {
+            const bool kFilterPhotoConsistency = true;
+            const bool kFilterGeomConsistency = false;
+            CALL_SWEEP_FUNC
+          } else {
+            const bool kFilterPhotoConsistency = false;
+            const bool kFilterGeomConsistency = false;
             CALL_SWEEP_FUNC
           }
         }
+      } else {
+        const bool kFilterPhotoConsistency = false;
+        const bool kFilterGeomConsistency = false;
+        if (options_.geom_consistency) {
+          const bool kGeomConsistencyTerm = true;
+          CALL_SWEEP_FUNC
+        } else {
+          const bool kGeomConsistencyTerm = false;
+          CALL_SWEEP_FUNC
+        }
+      }
 
 #undef CALL_SWEEP_FUNC
-      };
-      if constexpr (kCooperative && kSweepBlockWidth == 8 &&
-                    kWindowSize == 11 && kWindowStep == 1) {
-        if (cooperative_sample_batch_size_ == 2)
-          launch_sweep(std::integral_constant<int, 2>{});
-        else
-          launch_sweep(
-              std::integral_constant<int, kCooperativeSampleBatchSize>{});
-      } else {
-        launch_sweep(
-            std::integral_constant<int, kCooperativeSampleBatchSize>{});
-      }
 
       CUDA_SYNC_AND_CHECK();
 
@@ -2546,21 +1545,12 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
 
       // Rotate selected image map.
       if (last_sweep && options_.filter) {
-#ifndef COLMAP_HIP_ENABLED
-        if (options_.rotation_buffer_reuse) {
-          alternate_consistency_mask_->Rotate(consistency_mask_.get());
-        } else
-#endif
-        {
-          std::unique_ptr<GpuMat<uint8_t>> rot_consistency_mask_(
-              new GpuMat<uint8_t>(
-                  cost_map_->GetWidth(),
-                  cost_map_->GetHeight(),
-                  PackedConsistencyMaskDepth(cost_map_->GetDepth())));
-          consistency_mask_->Rotate(rot_consistency_mask_.get());
-          consistency_mask_.swap(rot_consistency_mask_);
-        }
-        consistency_mask_valid_ = true;
+        std::unique_ptr<GpuMat<uint8_t>> rot_consistency_mask_(
+            new GpuMat<uint8_t>(cost_map_->GetWidth(),
+                                cost_map_->GetHeight(),
+                                cost_map_->GetDepth()));
+        consistency_mask_->Rotate(rot_consistency_mask_.get());
+        consistency_mask_.swap(rot_consistency_mask_);
       }
 
       sweep_timer.Print(" Sweep " + std::to_string(sweep + 1));
@@ -2572,637 +1562,24 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
   total_timer.Print("Total");
 }
 
-#ifndef COLMAP_HIP_ENABLED
-
-size_t PatchMatchCuda::PairPeakBytes() const {
-  // Query only allocations owned by this instance. cudaMemGetInfo deltas can
-  // include unrelated clients and are not an ownership measurement.
-  const auto multiply = [](size_t a, size_t b) {
-    THROW_CHECK(a == 0 || b <= std::numeric_limits<size_t>::max() / a);
-    return a * b;
-  };
-  const auto add = [](size_t* total, size_t bytes) {
-    THROW_CHECK_LE(bytes, std::numeric_limits<size_t>::max() - *total);
-    *total += bytes;
-  };
-  const auto mat_bytes = [&](const auto& mat) {
-    return multiply(multiply(mat->GetPitch(), mat->GetHeight()),
-                    mat->GetDepth());
-  };
-  const auto texture_bytes = [&](const auto& texture, size_t element_bytes) {
-    return multiply(
-        multiply(multiply(texture->GetWidth(), texture->GetHeight()),
-                 texture->GetDepth()),
-        element_bytes);
-  };
-  size_t resident = 0;
-  size_t ref_mats = 0;
-  add(&ref_mats, mat_bytes(ref_image_));
-  if (ref_sum_image_) add(&ref_mats, mat_bytes(ref_sum_image_));
-  if (ref_squared_sum_image_) add(&ref_mats, mat_bytes(ref_squared_sum_image_));
-  const size_t ref_tex = texture_bytes(ref_image_texture_, sizeof(uint8_t));
-  size_t depth_normal = 0;
-  add(&depth_normal, mat_bytes(depth_map_));
-  add(&depth_normal, mat_bytes(normal_map_));
-  add(&resident, ref_mats);
-  add(&resident, depth_normal);
-  add(&resident, mat_bytes(rand_state_map_));
-  if (sel_prob_map_) add(&resident, sel_prob_map_->GetCapacityBytes());
-  if (hmm_checkpoint_) add(&resident, hmm_checkpoint_->GetCapacityBytes());
-  add(&resident, prev_sel_prob_map_->GetCapacityBytes());
-  add(&resident, cost_map_->GetCapacityBytes());
-  add(&resident, mat_bytes(global_workspace_));
-  // CUDA array alignment and metadata are implementation-dependent. Charge
-  // twice their logical content, plus the separate fixed margin at admission.
-  size_t textures = 0;
-  add(&textures, ref_tex);
-  if (ref_statistics_texture_)
-    add(&textures, texture_bytes(ref_statistics_texture_, sizeof(uint2)));
-  if (!src_images_texture_->IsSparse())
-    add(&textures, texture_bytes(src_images_texture_, sizeof(uint8_t)));
-  if (src_depth_maps_texture_ != nullptr &&
-      !src_depth_maps_texture_->IsSparse()) {
-    add(&textures, texture_bytes(src_depth_maps_texture_, sizeof(float)));
-  }
-  for (const auto& pose : poses_texture_) {
-    add(&textures, texture_bytes(pose, sizeof(float)));
-  }
-  add(&resident, multiply(textures, 2));
-  if (options_.rotation_buffer_reuse) {
-    // Retain the parent's original geometry floor, including the donor's
-    // observed opposite-orientation padding for deferred alternate owners.
-    size_t alternate_geometry = 0;
-    if (alternate_depth_map_)
-      add(&alternate_geometry, mat_bytes(alternate_depth_map_));
-    if (alternate_normal_map_)
-      add(&alternate_geometry, mat_bytes(alternate_normal_map_));
-    alternate_geometry =
-        std::max(alternate_geometry, geometry_alternate_bound_);
-    size_t geometry = depth_normal;
-    add(&geometry, alternate_geometry);
-    geometry = std::max(geometry, geometry_peak_floor_);
-    add(&resident, geometry - depth_normal);
-    add(&resident, mat_bytes(alternate_ref_image_));
-    if (alternate_ref_sum_image_)
-      add(&resident, mat_bytes(alternate_ref_sum_image_));
-    if (alternate_ref_squared_sum_image_)
-      add(&resident, mat_bytes(alternate_ref_squared_sum_image_));
-    add(&resident,
-        multiply(texture_bytes(alternate_ref_image_texture_, sizeof(uint8_t)),
-                 2));
-    if (options_.filter) {
-      add(&resident, mat_bytes(consistency_mask_));
-      add(&resident, mat_bytes(alternate_consistency_mask_));
-    }
-    return std::max(resident, ref_statistics_init_peak_bytes_);
-  }
-  // Native Rotate temporarily owns old and new reference/depth/normal arrays.
-  // Double that transient bound to cover opposite-orientation pitch changes.
-  size_t transient = 0;
-  add(&transient, multiply(ref_mats, 2));
-  add(&transient, multiply(depth_normal, 2));
-  add(&transient, multiply(ref_tex, 4));
-  if (options_.filter) {
-    const size_t mask_planes = (problem_.src_image_idxs.size() - 1) / 8 + 1;
-    add(&transient,
-        multiply(multiply(multiply(ref_width_, ref_height_), mask_planes), 2));
-  }
-  add(&resident, transient);
-  return std::max(resident, ref_statistics_init_peak_bytes_);
-}
-
-namespace {
-size_t PairGridCount(size_t width, size_t height) {
-  return (std::max(width, height) - 1) / 8 + 1;
-}
-
-template <bool kCheckpointHmm>
-size_t PairResidentBlocksPerSm(bool geometric,
-                               bool final_filter,
-                               size_t* sm_count) {
-  int device = 0;
-  CUDA_SAFE_CALL(cudaGetDevice(&device));
-  cudaDeviceProp properties{};
-  CUDA_SAFE_CALL(cudaGetDeviceProperties(&properties, device));
-  const auto resident_blocks = [&](auto group_tag) {
-    constexpr int kSourceJobGroups = decltype(group_tag)::value;
-    int per_sm = 0;
-    if (geometric && final_filter) {
-      CUDA_SAFE_CALL(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-          &per_sm,
-          SweepFromTopToBottom<11,
-                               1,
-                               true,
-                               true,
-                               true,
-                               true,
-                               8,
-                               kCheckpointHmm,
-                               kSourceJobGroups>,
-          8 * 4 * kSourceJobGroups,
-          0));
-    } else if (geometric) {
-      CUDA_SAFE_CALL(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-          &per_sm,
-          SweepFromTopToBottom<11,
-                               1,
-                               true,
-                               false,
-                               false,
-                               true,
-                               8,
-                               kCheckpointHmm,
-                               kSourceJobGroups>,
-          8 * 4 * kSourceJobGroups,
-          0));
-    } else {
-      CUDA_SAFE_CALL(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-          &per_sm,
-          SweepFromTopToBottom<11,
-                               1,
-                               false,
-                               false,
-                               false,
-                               true,
-                               8,
-                               kCheckpointHmm,
-                               kSourceJobGroups>,
-          8 * 4 * kSourceJobGroups,
-          0));
-    }
-    return static_cast<size_t>(per_sm);
-  };
-  *sm_count = properties.multiProcessorCount;
-  return CooperativeSampleBatchSizeForDevice(properties.major,
-                                             properties.minor) == 2
-             ? resident_blocks(std::integral_constant<int, 2>{})
-             : resident_blocks(
-                   std::integral_constant<int, kCooperativeSampleBatchSize>{});
-}
-size_t PairResidentBlocksPerSm(bool geometric,
-                               bool final_filter,
-                               bool checkpoint_hmm,
-                               size_t* sm_count) {
-  return checkpoint_hmm
-             ? PairResidentBlocksPerSm<true>(geometric, final_filter, sm_count)
-             : PairResidentBlocksPerSm<false>(
-                   geometric, final_filter, sm_count);
-}
-bool PairFitsResidentWaves(size_t first_grid,
-                           size_t second_grid,
-                           bool geometric,
-                           bool final_filter,
-                           bool checkpoint_hmm) {
-  size_t sm_count = 0;
-  const size_t per_sm = PairResidentBlocksPerSm(
-      geometric, final_filter, checkpoint_hmm, &sm_count);
-  return sm_count > 0 &&
-         (first_grid - 1) / sm_count + (second_grid - 1) / sm_count + 2 <=
-             per_sm;
-}
-}  // namespace
-
-bool CanPairPatchMatchViews(size_t first_width,
-                            size_t first_height,
-                            size_t second_width,
-                            size_t second_height,
-                            bool geometric) {
-  return CanPairPatchMatchViews(
-      first_width, first_height, second_width, second_height, geometric, false);
-}
-
-bool CanPairPatchMatchViews(size_t first_width,
-                            size_t first_height,
-                            size_t second_width,
-                            size_t second_height,
-                            bool geometric,
-                            bool checkpoint_hmm) {
-  if (!first_width || !first_height || !second_width || !second_height) {
-    return false;
-  }
-  return PairFitsResidentWaves(PairGridCount(first_width, first_height),
-                               PairGridCount(second_width, second_height),
-                               geometric,
-                               false,
-                               checkpoint_hmm);
-}
-
-bool CanBatchPatchMatchViews(
-    const std::vector<std::pair<size_t, size_t>>& view_shapes, bool geometric) {
-  return CanBatchPatchMatchViews(view_shapes, geometric, false);
-}
-
-bool CanBatchPatchMatchViews(
-    const std::vector<std::pair<size_t, size_t>>& view_shapes,
-    bool geometric,
-    bool checkpoint_hmm) {
-  const size_t count = view_shapes.size();
-  if (count < 3 || count > 5) return false;
-  const size_t width = view_shapes.front().first;
-  const size_t height = view_shapes.front().second;
-  if (!width || !height ||
-      width > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-      height > static_cast<size_t>(std::numeric_limits<int>::max()))
-    return false;
-  for (const auto& shape : view_shapes)
-    if (shape.first != width || shape.second != height) return false;
-  const auto multiply = [](size_t x, size_t y, size_t* result) {
-    if (y && x > std::numeric_limits<size_t>::max() / y) return false;
-    *result = x * y;
-    return true;
-  };
-  const auto add = [](size_t x, size_t y, size_t* result) {
-    if (x > std::numeric_limits<size_t>::max() - y) return false;
-    *result = x + y;
-    return true;
-  };
-  const auto waves = [](size_t grid, size_t capacity) {
-    return 1 + (grid - 1) / capacity;
-  };
-  const size_t grid_width = (width - 1) / 8 + 1;
-  const size_t grid_height = (height - 1) / 8 + 1;
-  const size_t max_grid = std::max(grid_width, grid_height);
-  // This is the incumbent's actual pair decision; otherwise each reference
-  // runs as a singleton on the one-GPU worker.
-  const bool incumbent_pair = PairFitsResidentWaves(
-      max_grid, max_grid, geometric, false, checkpoint_hmm);
-  size_t sm_count = 0;
-  const size_t resident =
-      PairResidentBlocksPerSm(geometric, false, checkpoint_hmm, &sm_count);
-  size_t capacity = 0, batch_grid_width = 0, batch_grid_height = 0;
-  if (!sm_count || !resident || !multiply(sm_count, resident, &capacity) ||
-      !multiply(count, grid_width, &batch_grid_width) ||
-      !multiply(count, grid_height, &batch_grid_height))
-    return false;
-  const size_t pair_count = count / 2;
-  const size_t single_count = count % 2;
-  const auto incumbent_regular_waves = [&](size_t grid, size_t* result) {
-    const size_t single_waves = waves(grid, capacity);
-    size_t per_pair = 1;
-    if (!incumbent_pair && !multiply(2, single_waves, &per_pair)) return false;
-    size_t pairs = 0, singles = 0;
-    return multiply(pair_count, per_pair, &pairs) &&
-           multiply(single_count, single_waves, &singles) &&
-           add(pairs, singles, result);
-  };
-  size_t incumbent_width = 0, incumbent_height = 0;
-  if (!incumbent_regular_waves(grid_width, &incumbent_width) ||
-      !incumbent_regular_waves(grid_height, &incumbent_height))
-    return false;
-  const size_t batch_width = waves(batch_grid_width, capacity);
-  const size_t batch_height = waves(batch_grid_height, capacity);
-  // In each five-iteration Run, ten sweeps walk height rows with width-grid
-  // columns; ten walk width rows with height-grid columns. GEO's final sweep
-  // has its own kernel/resource limit and is checked separately below.
-  const size_t height_sweeps = geometric ? 9 : 10;
-  size_t incumbent_first = 0, incumbent_second = 0;
-  size_t batch_first = 0, batch_second = 0;
-  size_t incumbent_cost = 0, batch_cost = 0;
-  if (!multiply(incumbent_width, height, &incumbent_first) ||
-      !multiply(incumbent_first, 10, &incumbent_first) ||
-      !multiply(incumbent_height, width, &incumbent_second) ||
-      !multiply(incumbent_second, height_sweeps, &incumbent_second) ||
-      !multiply(batch_width, height, &batch_first) ||
-      !multiply(batch_first, 10, &batch_first) ||
-      !multiply(batch_height, width, &batch_second) ||
-      !multiply(batch_second, height_sweeps, &batch_second) ||
-      !add(incumbent_first, incumbent_second, &incumbent_cost) ||
-      !add(batch_first, batch_second, &batch_cost) ||
-      batch_cost >= incumbent_cost)
-    return false;
-  if (geometric) {
-    size_t final_sm_count = 0;
-    const size_t final_resident =
-        PairResidentBlocksPerSm(true, true, checkpoint_hmm, &final_sm_count);
-    size_t final_capacity = 0;
-    if (!final_sm_count || !final_resident ||
-        !multiply(final_sm_count, final_resident, &final_capacity))
-      return false;
-    const bool final_pair_together =
-        incumbent_pair &&
-        PairFitsResidentWaves(max_grid, max_grid, true, true, checkpoint_hmm);
-    const size_t final_single_waves = waves(grid_height, final_capacity);
-    size_t final_per_pair = 1;
-    if (!final_pair_together &&
-        !multiply(2, final_single_waves, &final_per_pair))
-      return false;
-    size_t final_pairs = 0, final_single = 0, incumbent_final = 0;
-    if (!multiply(pair_count, final_per_pair, &final_pairs) ||
-        !multiply(single_count, final_single_waves, &final_single) ||
-        !add(final_pairs, final_single, &incumbent_final))
-      return false;
-    if (waves(batch_grid_height, final_capacity) > incumbent_final)
-      return false;
-  }
-  return true;
-}
-
-// Common host schedule. The two-view wrapper retains its original one-wave
-// admission; the controller admits larger groups separately.
-void RunPatchMatchBatch(const std::vector<PatchMatchCuda*>& views,
-                        const std::vector<cudaStream_t>& streams) {
-  THROW_CHECK_GE(views.size(), 2);
-  THROW_CHECK_LE(views.size(), 5);
-  THROW_CHECK_EQ(streams.size(), views.size());
-  THROW_CHECK(views.front() != nullptr);
-  PatchMatchCuda& first = *views.front();
-  const auto validate = [&first](PatchMatchCuda& p) {
-    THROW_CHECK_EQ(p.options_.window_radius, 5);
-    THROW_CHECK_EQ(p.options_.window_step, 1);
-    THROW_CHECK_EQ(p.options_.num_iterations, 5);
-    THROW_CHECK_EQ(p.options_.checkpoint_hmm, first.options_.checkpoint_hmm);
-    THROW_CHECK_EQ(p.options_.rotation_buffer_reuse,
-                   first.options_.rotation_buffer_reuse);
-    THROW_CHECK_EQ(p.rotation_in_half_pi_, 0);
-    THROW_CHECK_EQ(p.hmm_checkpoint_ != nullptr, p.options_.checkpoint_hmm);
-    THROW_CHECK_EQ(p.sel_prob_map_ == nullptr, p.options_.checkpoint_hmm);
-    THROW_CHECK(p.options_.geom_consistency == p.options_.filter);
-    THROW_CHECK((p.src_depth_maps_texture_ != nullptr) ==
-                p.options_.geom_consistency);
-    THROW_CHECK_EQ(p.options_.gpu_index, first.options_.gpu_index);
-    THROW_CHECK_EQ(p.options_.geom_consistency,
-                   first.options_.geom_consistency);
-  };
-  for (size_t i = 0; i < views.size(); ++i) {
-    THROW_CHECK(views[i] != nullptr);
-    THROW_CHECK(streams[i] != nullptr);
-    for (size_t j = 0; j < i; ++j) {
-      THROW_CHECK(views[i] != views[j]);
-      THROW_CHECK(streams[i] != streams[j]);
-    }
-    validate(*views[i]);
-  }
-  VLOG(2) << "PatchMatch batch checkpoint_hmm: "
-          << first.options_.checkpoint_hmm << ", references: " << views.size();
-  bool shared_geometry = first.CanShareGeometryRotation();
-  for (PatchMatchCuda* p : views)
-    shared_geometry = shared_geometry && p->CanShareGeometryRotation() &&
-                      p->ref_width_ == first.ref_width_ &&
-                      p->ref_height_ == first.ref_height_;
-  std::unique_ptr<GpuMat<float>> geometry_depth, geometry_normal;
-  if (shared_geometry) {
-    geometry_depth = std::move(first.alternate_depth_map_);
-    geometry_normal = std::move(first.alternate_normal_map_);
-    if (!geometry_depth) {
-      first.EnsureGeometryRotationMemory();
-      geometry_depth = std::move(first.alternate_depth_map_);
-      geometry_normal = std::move(first.alternate_normal_map_);
-    }
-    VLOG(2) << "PatchMatch shared geometry rotation bank: " << views.size()
-            << " references, " << first.ref_width_ << "x" << first.ref_height_;
-    for (PatchMatchCuda* p : views) {
-      p->alternate_depth_map_.reset();
-      p->alternate_normal_map_.reset();
-    }
-  } else {
-    for (PatchMatchCuda* p : views)
-      if (p->options_.rotation_buffer_reuse) p->EnsureGeometryRotationMemory();
-  }
-  const bool is_pair = views.size() == 2;
-  if (is_pair) {
-    THROW_CHECK(CanPairPatchMatchViews(first.ref_width_,
-                                       first.ref_height_,
-                                       views[1]->ref_width_,
-                                       views[1]->ref_height_,
-                                       first.options_.geom_consistency,
-                                       first.options_.checkpoint_hmm));
-  }
-  const bool final_together =
-      !is_pair || !first.options_.geom_consistency ||
-      PairFitsResidentWaves(
-          PairGridCount(first.ref_width_, first.ref_height_),
-          PairGridCount(views[1]->ref_width_, views[1]->ref_height_),
-          true,
-          true,
-          first.options_.checkpoint_hmm);
-  for (PatchMatchCuda* p : views) p->consistency_mask_valid_ = false;
-
-  // Constructors/texture uploads and native initial-cost kernels finish before
-  // any paired Sweep. They remain on the caller's per-thread default stream.
-  CUDA_SYNC_AND_CHECK();
-  for (PatchMatchCuda* p : views) {
-    p->ComputeCudaConfig();
-    dim3 initial_cost_grid = p->sweep_grid_size_;
-    initial_cost_grid.y =
-        (p->cost_map_->GetHeight() + kInitialCostStripeRows - 1) /
-        kInitialCostStripeRows;
-    ComputeInitialCost<11, 1><<<initial_cost_grid, p->sweep_block_size_>>>(
-        MakeRefCamera(p->ref_K_host_[0], p->ref_inv_K_host_[0]),
-        p->cost_map_->View(),
-        p->GeometryView(*p->depth_map_),
-        p->GeometryView(*p->normal_map_),
-        p->ref_image_texture_->GetObj(),
-        p->ReferenceStatisticsView(false),
-        p->ReferenceStatisticsView(true),
-        p->src_images_texture_->GetObj(),
-        p->poses_texture_[0]->GetObj(),
-        p->options_.sigma_spatial,
-        p->options_.sigma_color,
-        p->ReferenceStatisticsTexture());
-  }
-  CUDA_SYNC_AND_CHECK();
-
-  const auto prepare_last_mask = [](PatchMatchCuda& p, bool last) {
-    if (!last || !p.options_.filter) return;
-    if (!p.options_.rotation_buffer_reuse) {
-      p.consistency_mask_ = std::make_unique<GpuMat<uint8_t>>(
-          p.cost_map_->GetWidth(),
-          p.cost_map_->GetHeight(),
-          PackedConsistencyMaskDepth(p.cost_map_->GetDepth()));
-    }
-    p.consistency_mask_->FillWithScalar(0);
-  };
-  const auto launch = [](PatchMatchCuda& p,
-                         cudaStream_t stream,
-                         int iter,
-                         int sweep,
-                         bool last) {
-    THROW_CHECK_GE(p.rotation_in_half_pi_, 0);
-    THROW_CHECK_LT(p.rotation_in_half_pi_, 4);
-    THROW_CHECK_EQ(
-        p.cost_map_->GetWidth(),
-        p.rotation_in_half_pi_ % 2 == 0 ? p.ref_width_ : p.ref_height_);
-    THROW_CHECK_EQ(
-        p.cost_map_->GetHeight(),
-        p.rotation_in_half_pi_ % 2 == 0 ? p.ref_height_ : p.ref_width_);
-    SweepOptions o = MakeSweepOptions(p.options_);
-    o.perturbation = 1.0f / std::pow(2.0f, iter + sweep / 4.0f);
-    o.prev_sel_prob_weight = static_cast<float>(iter * 4 + sweep) /
-                             static_cast<float>(p.options_.num_iterations * 4);
-    const dim3 grid((p.cost_map_->GetWidth() - 1) / 8 + 1, 1, 1);
-    const GpuMatView<float> no_checkpoint{nullptr, 0, 0, 0, 0};
-    const auto checkpoints =
-        p.options_.checkpoint_hmm
-            ? p.hmm_checkpoint_->Checkpoints(p.cost_map_->GetWidth(),
-                                             p.cost_map_->GetHeight())
-            : no_checkpoint;
-    const auto beta_stripe =
-        p.options_.checkpoint_hmm
-            ? p.hmm_checkpoint_->Stripe(p.cost_map_->GetWidth(),
-                                        p.cost_map_->GetHeight())
-            : no_checkpoint;
-    const auto launch_group = [&](auto group_tag) {
-      constexpr int kSourceJobGroups = decltype(group_tag)::value;
-      const dim3 block(8, 4 * kSourceJobGroups, 1);
-      if (iter == 0 && sweep == 0)
-        VLOG(1) << "Cooperative source-job groups: " << kSourceJobGroups
-                << ", threads per block: " << block.x * block.y;
-
-#define PAIR_LAUNCH(GEOM, PHOTO_FILTER, GEO_FILTER, CHECKPOINT)              \
-  SweepFromTopToBottom<11,                                                   \
-                       1,                                                    \
-                       GEOM,                                                 \
-                       PHOTO_FILTER,                                         \
-                       GEO_FILTER,                                           \
-                       true,                                                 \
-                       8,                                                    \
-                       CHECKPOINT,                                           \
-                       kSourceJobGroups><<<grid, block, 0, stream>>>(        \
-      MakeRefCamera(p.ref_K_host_[p.rotation_in_half_pi_],                   \
-                    p.ref_inv_K_host_[p.rotation_in_half_pi_]),              \
-      p.global_workspace_->View(),                                           \
-      p.rand_state_map_->View(),                                             \
-      (PatchMatchRngPerimeter{p.ref_width_, p.ref_height_}),                 \
-      static_cast<unsigned int>(p.rotation_in_half_pi_),                     \
-      p.cost_map_->View(),                                                   \
-      p.GeometryView(*p.depth_map_),                                         \
-      p.GeometryView(*p.normal_map_),                                        \
-      (PackedConsistencyMaskView{p.consistency_mask_->View()}),              \
-      (CHECKPOINT ? p.prev_sel_prob_map_->View() : p.sel_prob_map_->View()), \
-      p.prev_sel_prob_map_->View(),                                          \
-      checkpoints,                                                           \
-      beta_stripe,                                                           \
-      p.ref_image_texture_->GetObj(),                                        \
-      p.ReferenceStatisticsView(false),                                      \
-      p.ReferenceStatisticsView(true),                                       \
-      p.src_images_texture_->GetObj(),                                       \
-      p.src_depth_maps_texture_ == nullptr                                   \
-          ? 0                                                                \
-          : p.src_depth_maps_texture_->GetObj(),                             \
-      p.poses_texture_[p.rotation_in_half_pi_]->GetObj(),                    \
-      o,                                                                     \
-      p.ReferenceStatisticsTexture())
-      if (p.options_.checkpoint_hmm) {
-        if (p.options_.geom_consistency) {
-          if (last) {
-            PAIR_LAUNCH(true, true, true, true);
-          } else {
-            PAIR_LAUNCH(true, false, false, true);
-          }
-        } else {
-          PAIR_LAUNCH(false, false, false, true);
-        }
-      } else {
-        if (p.options_.geom_consistency) {
-          if (last) {
-            PAIR_LAUNCH(true, true, true, false);
-          } else {
-            PAIR_LAUNCH(true, false, false, false);
-          }
-        } else {
-          PAIR_LAUNCH(false, false, false, false);
-        }
-      }
-#undef PAIR_LAUNCH
-    };
-    if (p.cooperative_sample_batch_size_ == 2)
-      launch_group(std::integral_constant<int, 2>{});
-    else
-      launch_group(std::integral_constant<int, kCooperativeSampleBatchSize>{});
-  };
-  const auto rotate_last_mask = [](PatchMatchCuda& p, bool last) {
-    if (!last || !p.options_.filter) return;
-    if (p.options_.rotation_buffer_reuse) {
-      // Rotate() swapped the produced mask into the alternate owner.
-      p.alternate_consistency_mask_->Rotate(p.consistency_mask_.get());
-    } else {
-      std::unique_ptr<GpuMat<uint8_t>> rotated(new GpuMat<uint8_t>(
-          p.cost_map_->GetWidth(),
-          p.cost_map_->GetHeight(),
-          PackedConsistencyMaskDepth(p.cost_map_->GetDepth())));
-      p.consistency_mask_->Rotate(rotated.get());
-      p.consistency_mask_.swap(rotated);
-    }
-    p.consistency_mask_valid_ = true;
-  };
-
-  for (int iter = 0; iter < first.options_.num_iterations; ++iter) {
-    for (int sweep = 0; sweep < 4; ++sweep) {
-      const bool last = iter == first.options_.num_iterations - 1 && sweep == 3;
-      for (PatchMatchCuda* p : views) prepare_last_mask(*p, last);
-      if (last && first.options_.filter) CUDA_SYNC_AND_CHECK();
-      if (last && !final_together) {
-        // Retain the incumbent pair's low-residency final-filter sequence.
-        for (size_t i = 0; i < views.size(); ++i) {
-          launch(*views[i], streams[i], iter, sweep, last);
-          CUDA_CHECK();
-          CUDA_SAFE_CALL(cudaStreamSynchronize(streams[i]));
-        }
-      } else {
-        for (size_t i = 0; i < views.size(); ++i)
-          launch(*views[i], streams[i], iter, sweep, last);
-        CUDA_CHECK();
-        for (cudaStream_t stream : streams)
-          CUDA_SAFE_CALL(cudaStreamSynchronize(stream));
-      }
-      for (PatchMatchCuda* p : views) {
-        if (shared_geometry) {
-          p->alternate_depth_map_ = std::move(geometry_depth);
-          p->alternate_normal_map_ = std::move(geometry_normal);
-        }
-        p->Rotate(shared_geometry);
-        if (shared_geometry) {
-          geometry_depth = std::move(p->alternate_depth_map_);
-          geometry_normal = std::move(p->alternate_normal_map_);
-        }
-      }
-      for (PatchMatchCuda* p : views) rotate_last_mask(*p, last);
-
-      CUDA_SYNC_AND_CHECK();
-    }
-  }
-  if (shared_geometry) {
-    first.alternate_depth_map_ = std::move(geometry_depth);
-    first.alternate_normal_map_ = std::move(geometry_normal);
-  }
-  for (PatchMatchCuda* p : views) THROW_CHECK_EQ(p->rotation_in_half_pi_, 0);
-  CUDA_SYNC_AND_CHECK();
-}
-
-void RunPatchMatchPair(PatchMatchCuda& first,
-                       PatchMatchCuda& second,
-                       cudaStream_t first_stream,
-                       cudaStream_t second_stream) {
-  RunPatchMatchBatch({&first, &second}, {first_stream, second_stream});
-}
-
-#endif
-
 void PatchMatchCuda::ComputeCudaConfig() {
   sweep_block_size_.x = THREADS_PER_BLOCK;
   sweep_block_size_.y = 1;
   sweep_block_size_.z = 1;
-  const auto depth = GeometryView(*depth_map_);
-  sweep_grid_size_.x = (depth.GetWidth() - 1) / THREADS_PER_BLOCK + 1;
+  sweep_grid_size_.x = (depth_map_->GetWidth() - 1) / THREADS_PER_BLOCK + 1;
   sweep_grid_size_.y = 1;
   sweep_grid_size_.z = 1;
 
   elem_wise_block_size_.x = THREADS_PER_BLOCK;
   elem_wise_block_size_.y = THREADS_PER_BLOCK;
   elem_wise_block_size_.z = 1;
-  elem_wise_grid_size_.x = (depth.GetWidth() - 1) / THREADS_PER_BLOCK + 1;
-  elem_wise_grid_size_.y = (depth.GetHeight() - 1) / THREADS_PER_BLOCK + 1;
+  elem_wise_grid_size_.x = (depth_map_->GetWidth() - 1) / THREADS_PER_BLOCK + 1;
+  elem_wise_grid_size_.y =
+      (depth_map_->GetHeight() - 1) / THREADS_PER_BLOCK + 1;
   elem_wise_grid_size_.z = 1;
 }
 
 void PatchMatchCuda::BindRefImageTexture() {
-#ifndef COLMAP_HIP_ENABLED
-  if (options_.rotation_buffer_reuse) {
-    BindReusableRefImageTexture();
-    return;
-  }
-#endif
-
   cudaTextureDesc texture_desc;
   memset(&texture_desc, 0, sizeof(texture_desc));
   texture_desc.addressMode[0] = cudaAddressModeBorder;
@@ -3211,46 +1588,8 @@ void PatchMatchCuda::BindRefImageTexture() {
   texture_desc.filterMode = cudaFilterModePoint;
   texture_desc.readMode = cudaReadModeNormalizedFloat;
   texture_desc.normalizedCoords = false;
-  ref_image_texture_ =
-      CudaArrayLayeredTexture<uint8_t>::FromGpuMat(texture_desc, *ref_image_);
-}
-
-#ifndef COLMAP_HIP_ENABLED
-void PatchMatchCuda::BindReusableRefImageTexture() {
-  if (ref_image_texture_ == nullptr) {
-    // Initial filtered image: retain the original one allocation/one D2D copy.
-    ref_image_texture_ = CudaArrayLayeredTexture<uint8_t>::FromGpuMat(
-        RotationRefTextureDesc(), *ref_image_);
-    ref_image_array_ = BorrowRotationRefArray(*ref_image_texture_);
-    return;
-  }
-  // The texture and borrowed array handle are swapped together and remain
-  // owned by this instance for the complete problem. No texture/array
-  // recreation.
-  THROW_CHECK(ref_image_array_ != nullptr);
-  THROW_CHECK_EQ(ref_image_texture_->GetWidth(), ref_image_->GetWidth());
-  THROW_CHECK_EQ(ref_image_texture_->GetHeight(), ref_image_->GetHeight());
-  THROW_CHECK_EQ(ref_image_texture_->GetDepth(), ref_image_->GetDepth());
-  cudaMemcpy3DParms params = {};
-  params.extent = make_cudaExtent(
-      ref_image_->GetWidth(), ref_image_->GetHeight(), ref_image_->GetDepth());
-  params.kind = cudaMemcpyDeviceToDevice;
-  params.srcPtr = make_cudaPitchedPtr((void*)ref_image_->GetPtr(),
-                                      ref_image_->GetPitch(),
-                                      ref_image_->GetWidth(),
-                                      ref_image_->GetHeight());
-  params.dstArray = ref_image_array_;
-  CUDA_SAFE_CALL(cudaMemcpy3D(&params));
-}
-#endif
-
-GpuMatView<float> PatchMatchCuda::ReferenceStatisticsView(bool squared) const {
-  const auto& owner = squared ? ref_squared_sum_image_ : ref_sum_image_;
-  return owner ? owner->View() : GpuMatView<float>{nullptr, 0, 0, 0, 0};
-}
-
-cudaTextureObject_t PatchMatchCuda::ReferenceStatisticsTexture() const {
-  return ref_statistics_texture_ ? ref_statistics_texture_->GetObj() : 0;
+  ref_image_texture_ = CudaArrayLayeredTexture<uint8_t>::FromGpuMat(
+      texture_desc, *ref_image_->image);
 }
 
 void PatchMatchCuda::InitRefImage() {
@@ -3259,59 +1598,13 @@ void PatchMatchCuda::InitRefImage() {
   ref_width_ = ref_image.GetWidth();
   ref_height_ = ref_image.GetHeight();
 
-  ref_statistics_init_peak_bytes_ = 0;
-  // Keep filtering arithmetic unchanged. The default window releases its
-  // temporary float and packed upload planes before source/state allocation.
-  {
-    GpuMatRefImage filtered_ref_image(ref_width_, ref_height_);
-    filtered_ref_image.Filter(ref_image.GetBitmap().RowMajorData().data(),
-                              options_.window_radius,
-                              options_.window_step,
-                              options_.sigma_spatial,
-                              options_.sigma_color);
-    ref_image_ = std::move(filtered_ref_image.image);
-    if (options_.window_radius == 5 && options_.window_step == 1) {
-      static_assert(sizeof(uint2) == 2 * sizeof(float));
-      GpuMat<uint2> packed(ref_width_, ref_height_);
-      const dim3 block(32, 16);
-      const dim3 grid((ref_width_ - 1) / block.x + 1,
-                      (ref_height_ - 1) / block.y + 1);
-      PackReferenceStatistics<<<grid, block>>>(
-          filtered_ref_image.sum_image->View(),
-          filtered_ref_image.squared_sum_image->View(),
-          packed.View());
-      CUDA_SYNC_AND_CHECK();
-      cudaTextureDesc desc = {};
-      desc.addressMode[0] = cudaAddressModeClamp;
-      desc.addressMode[1] = cudaAddressModeClamp;
-      desc.filterMode = cudaFilterModePoint;
-      desc.readMode = cudaReadModeElementType;
-      desc.normalizedCoords = 0;
-      ref_statistics_texture_ =
-          CudaArrayLayeredTexture<uint2>::FromGpuMat(desc, packed);
-
-      // Bound initialization separately: all temporary planes overlap the new
-      // array, but disappear before the subsequent owner-local allocations.
-      const auto add = [this](size_t pitch, size_t height, size_t planes) {
-        const size_t maximum = std::numeric_limits<size_t>::max();
-        THROW_CHECK_LE(pitch, maximum / height);
-        const size_t plane = pitch * height;
-        THROW_CHECK_LE(plane, maximum / planes);
-        const size_t bytes = plane * planes;
-        THROW_CHECK_LE(bytes, maximum - ref_statistics_init_peak_bytes_);
-        ref_statistics_init_peak_bytes_ += bytes;
-      };
-      add(ref_image_->GetPitch(), ref_height_, 1);
-      add(filtered_ref_image.sum_image->GetPitch(), ref_height_, 1);
-      add(filtered_ref_image.squared_sum_image->GetPitch(), ref_height_, 1);
-      add(packed.GetPitch(), ref_height_, 1);
-      // Match PairPeak's existing two-times logical CUDA-array charge.
-      add(ref_width_ * sizeof(uint2), ref_height_, 2);
-    } else {
-      ref_sum_image_ = std::move(filtered_ref_image.sum_image);
-      ref_squared_sum_image_ = std::move(filtered_ref_image.squared_sum_image);
-    }
-  }
+  // Upload to device and filter.
+  ref_image_ = std::make_unique<GpuMatRefImage>(ref_width_, ref_height_);
+  ref_image_->Filter(ref_image.GetBitmap().RowMajorData().data(),
+                     options_.window_radius,
+                     options_.window_step,
+                     options_.sigma_spatial,
+                     options_.sigma_color);
 
   BindRefImageTexture();
 }
@@ -3332,6 +1625,30 @@ void PatchMatchCuda::InitSourceImages() {
 
   // Upload source images to device.
   {
+    // Copy source images to contiguous memory block.
+    const uint8_t kDefaultValue = 0;
+    std::vector<uint8_t> src_images_host_data(
+        static_cast<size_t>(max_width * max_height *
+                            problem_.src_image_idxs.size()),
+        kDefaultValue);
+    for (size_t i = 0; i < problem_.src_image_idxs.size(); ++i) {
+      const Image& image = problem_.images->at(problem_.src_image_idxs[i]);
+      const Bitmap& bitmap = image.GetBitmap();
+      // The texture reads each layer with a row stride of max_width, while
+      // the bitmap rows are packed with the image's own width. Images
+      // narrower than max_width must therefore be copied row by row - a
+      // single contiguous copy would displace row r by r * (max_width -
+      // width) pixels. Example for a 2x2 image in a 3-wide layer:
+      //   bitmap [a b; c d] -> contiguous copy [a b c; d 0 0] (wrong)
+      //                        row-wise copy   [a b 0; c d 0] (correct)
+      const uint8_t* src = bitmap.RowMajorData().data();
+      uint8_t* dest = src_images_host_data.data() + max_width * max_height * i;
+      for (size_t r = 0; r < image.GetHeight(); ++r) {
+        memcpy(dest, src + r * image.GetWidth(), image.GetWidth());
+        dest += max_width;
+      }
+    }
+
     // Create source images texture.
     cudaTextureDesc texture_desc;
     memset(&texture_desc, 0, sizeof(texture_desc));
@@ -3356,55 +1673,34 @@ void PatchMatchCuda::InitSourceImages() {
 #endif
     texture_desc.readMode = cudaReadModeNormalizedFloat;
     texture_desc.normalizedCoords = false;
-    if (options_.direct_source_upload) {
-      std::vector<CudaArrayLayeredTexture<uint8_t>::HostSlice> image_slices;
-      image_slices.reserve(problem_.src_image_idxs.size());
-      for (const auto image_idx : problem_.src_image_idxs) {
-        const Image& image = problem_.images->at(image_idx);
-        image_slices.push_back(
-            {problem_.InputBitmap(image_idx).RowMajorData().data(),
-             image.GetWidth(),
-             image.GetHeight(),
-             image.GetWidth()});
-      }
-      src_images_texture_ = PatchMatchSourceArray<uint8_t>::FromHostSlices(
-          texture_desc, max_width, max_height, image_slices);
-    } else {
-      // Copy source images to contiguous memory block.
-      const uint8_t kDefaultValue = 0;
-      std::vector<uint8_t> src_images_host_data(
-          static_cast<size_t>(max_width * max_height *
-                              problem_.src_image_idxs.size()),
-          kDefaultValue);
-      for (size_t i = 0; i < problem_.src_image_idxs.size(); ++i) {
-        const Image& image = problem_.images->at(problem_.src_image_idxs[i]);
-        const Bitmap& bitmap = problem_.InputBitmap(problem_.src_image_idxs[i]);
-        // The texture reads each layer with a row stride of max_width, while
-        // the bitmap rows are packed with the image's own width. Images
-        // narrower than max_width must therefore be copied row by row - a
-        // single contiguous copy would displace row r by r * (max_width -
-        // width) pixels. Example for a 2x2 image in a 3-wide layer:
-        //   bitmap [a b; c d] -> contiguous copy [a b c; d 0 0] (wrong)
-        //                        row-wise copy   [a b 0; c d 0] (correct)
-        const uint8_t* src = bitmap.RowMajorData().data();
-        uint8_t* dest =
-            src_images_host_data.data() + max_width * max_height * i;
-        for (size_t r = 0; r < image.GetHeight(); ++r) {
-          memcpy(dest, src + r * image.GetWidth(), image.GetWidth());
-          dest += max_width;
-        }
-      }
-      src_images_texture_ = PatchMatchSourceArray<uint8_t>::FromHostArray(
-          texture_desc,
-          max_width,
-          max_height,
-          problem_.src_image_idxs.size(),
-          src_images_host_data.data());
-    }
+    src_images_texture_ = CudaArrayLayeredTexture<uint8_t>::FromHostArray(
+        texture_desc,
+        max_width,
+        max_height,
+        problem_.src_image_idxs.size(),
+        src_images_host_data.data());
   }
 
   // Upload source depth maps to device.
   if (options_.geom_consistency) {
+    const float kDefaultValue = 0.0f;
+    std::vector<float> src_depth_maps_host_data(
+        static_cast<size_t>(max_width * max_height *
+                            problem_.src_image_idxs.size()),
+        kDefaultValue);
+    for (size_t i = 0; i < problem_.src_image_idxs.size(); ++i) {
+      const DepthMap& depth_map =
+          problem_.depth_maps->at(problem_.src_image_idxs[i]);
+      float* dest =
+          src_depth_maps_host_data.data() + max_width * max_height * i;
+      for (size_t r = 0; r < depth_map.GetHeight(); ++r) {
+        memcpy(dest,
+               depth_map.GetPtr() + r * depth_map.GetWidth(),
+               depth_map.GetWidth() * sizeof(float));
+        dest += max_width;
+      }
+    }
+
     // Create source depth maps texture.
     cudaTextureDesc texture_desc;
     memset(&texture_desc, 0, sizeof(texture_desc));
@@ -3414,43 +1710,12 @@ void PatchMatchCuda::InitSourceImages() {
     texture_desc.filterMode = cudaFilterModePoint;
     texture_desc.readMode = cudaReadModeElementType;
     texture_desc.normalizedCoords = false;
-    if (options_.direct_source_upload) {
-      std::vector<CudaArrayLayeredTexture<float>::HostSlice> depth_slices;
-      depth_slices.reserve(problem_.src_image_idxs.size());
-      for (const auto image_idx : problem_.src_image_idxs) {
-        const DepthMap& depth_map = problem_.InputDepthMap(image_idx);
-        depth_slices.push_back({depth_map.GetPtr(),
-                                depth_map.GetWidth(),
-                                depth_map.GetHeight(),
-                                depth_map.GetWidth() * sizeof(float)});
-      }
-      src_depth_maps_texture_ = PatchMatchSourceArray<float>::FromHostSlices(
-          texture_desc, max_width, max_height, depth_slices);
-    } else {
-      const float kDefaultValue = 0.0f;
-      std::vector<float> src_depth_maps_host_data(
-          static_cast<size_t>(max_width * max_height *
-                              problem_.src_image_idxs.size()),
-          kDefaultValue);
-      for (size_t i = 0; i < problem_.src_image_idxs.size(); ++i) {
-        const DepthMap& depth_map =
-            problem_.InputDepthMap(problem_.src_image_idxs[i]);
-        float* dest =
-            src_depth_maps_host_data.data() + max_width * max_height * i;
-        for (size_t r = 0; r < depth_map.GetHeight(); ++r) {
-          memcpy(dest,
-                 depth_map.GetPtr() + r * depth_map.GetWidth(),
-                 depth_map.GetWidth() * sizeof(float));
-          dest += max_width;
-        }
-      }
-      src_depth_maps_texture_ = PatchMatchSourceArray<float>::FromHostArray(
-          texture_desc,
-          max_width,
-          max_height,
-          problem_.src_image_idxs.size(),
-          src_depth_maps_host_data.data());
-    }
+    src_depth_maps_texture_ = CudaArrayLayeredTexture<float>::FromHostArray(
+        texture_desc,
+        max_width,
+        max_height,
+        problem_.src_image_idxs.size(),
+        src_depth_maps_host_data.data());
   }
 }
 
@@ -3566,212 +1831,57 @@ void PatchMatchCuda::InitTransforms() {
 }
 
 void PatchMatchCuda::InitWorkspaceMemory() {
-  // Validate helper arithmetic and the original PRNG's int dimensions.
-  THROW_CHECK_GT(ref_width_, 0);
-  THROW_CHECK_GT(ref_height_, 0);
-  THROW_CHECK_LE(ref_width_, std::numeric_limits<int>::max());
-  THROW_CHECK_LE(ref_height_, std::numeric_limits<int>::max());
-  const size_t max_size = std::numeric_limits<size_t>::max();
-  THROW_CHECK_LE(ref_width_, max_size / sizeof(curandState));
-  THROW_CHECK_LE(ref_height_, max_size / (ref_width_ * sizeof(curandState)));
-  THROW_CHECK_LE(ref_width_, max_size / 4);
-  THROW_CHECK_LE(ref_height_, max_size / 4);
-  const PatchMatchRngPerimeter layout{ref_width_, ref_height_};
-  const size_t perimeter_states = layout.Count();
-  THROW_CHECK_LE(perimeter_states, max_size / sizeof(curandState));
+  rand_state_map_ = std::make_unique<GpuMatPRNG>(ref_width_, ref_height_);
 
-  // Each pixel consumes the original seed/depth/normal sequence locally.
-  // Only perimeter states survive initialization; no full RNG image or gather.
-  rand_state_map_ = std::make_unique<GpuMat<curandState>>(perimeter_states, 1);
   depth_map_ = std::make_unique<GpuMat<float>>(ref_width_, ref_height_);
-  normal_map_ = std::make_unique<GpuMat<float>>(ref_width_, ref_height_, 3);
-  ComputeCudaConfig();
   if (options_.geom_consistency) {
     const DepthMap& init_depth_map =
         problem_.depth_maps->at(problem_.ref_image_idx);
     depth_map_->CopyToDevice(init_depth_map.GetPtr(),
                              init_depth_map.GetWidth() * sizeof(float));
-    const NormalMap& init_normal_map =
-        problem_.normal_maps->at(problem_.ref_image_idx);
-    normal_map_->CopyToDevice(init_normal_map.GetPtr(),
-                              init_normal_map.GetWidth() * sizeof(float));
-    constexpr size_t kThreads = 256;
-    const size_t blocks = (perimeter_states - 1) / kThreads + 1;
-    THROW_CHECK_LE(blocks, std::numeric_limits<int>::max());
-    SeedPerimeter<<<static_cast<unsigned int>(blocks), kThreads>>>(
-        rand_state_map_->View(), layout);
   } else {
-    // Match the original PRNG tile, independently of rotation-kernel grids.
-    const dim3 block_size(32, 16);
-    const dim3 grid_size((ref_width_ - 1) / block_size.x + 1,
-                         (ref_height_ - 1) / block_size.y + 1);
-    FusedInitialize<<<grid_size, block_size>>>(
-        MakeRefCamera(ref_K_host_[rotation_in_half_pi_],
-                      ref_inv_K_host_[rotation_in_half_pi_]),
-        depth_map_->View(),
-        normal_map_->View(),
-        rand_state_map_->View(),
-        layout,
-        options_.depth_min,
-        options_.depth_max);
+    depth_map_->FillWithRandomNumbers(
+        options_.depth_min, options_.depth_max, *rand_state_map_);
   }
-  CUDA_SYNC_AND_CHECK();
-  VLOG(1) << "Perimeter RNG initialization states: " << perimeter_states
-          << ", retained pitched bytes: " << rand_state_map_->GetPitch()
-          << ", avoided full-map logical bytes: "
-          << ref_width_ * ref_height_ * sizeof(curandState);
+
+  normal_map_ = std::make_unique<GpuMat<float>>(ref_width_, ref_height_, 3);
 
   // Note that it is not necessary to keep the selection probability map in
   // memory for all pixels. Theoretically, it is possible to incorporate
   // the temporary selection probabilities in the global_workspace_.
   // However, it is useful to keep the probabilities for the entire image
   // in memory, so that it can be exported.
-  if (options_.checkpoint_hmm) {
-    hmm_checkpoint_ = std::make_unique<PatchMatchHmmCheckpoint>(
-        ref_width_, ref_height_, problem_.src_image_idxs.size());
-  } else {
-    sel_prob_map_ = std::make_unique<PatchMatchStateMap>(
-        ref_width_, ref_height_, problem_.src_image_idxs.size());
-  }
-  prev_sel_prob_map_ = std::make_unique<PatchMatchStateMap>(
+  sel_prob_map_ = std::make_unique<GpuMat<float>>(
+      ref_width_, ref_height_, problem_.src_image_idxs.size());
+  prev_sel_prob_map_ = std::make_unique<GpuMat<float>>(
       ref_width_, ref_height_, problem_.src_image_idxs.size());
   prev_sel_prob_map_->FillWithScalar(0.5f);
 
-  cost_map_ = std::make_unique<PatchMatchStateMap>(
+  cost_map_ = std::make_unique<GpuMat<float>>(
       ref_width_, ref_height_, problem_.src_image_idxs.size());
 
   const int ref_max_dim = std::max(ref_width_, ref_height_);
   global_workspace_ = std::make_unique<GpuMat<float>>(
       ref_max_dim, problem_.src_image_idxs.size(), 2);
 
-  if (options_.rotation_buffer_reuse && options_.filter) {
-    consistency_mask_ = std::make_unique<GpuMat<uint8_t>>(
-        ref_width_,
-        ref_height_,
-        PackedConsistencyMaskDepth(problem_.src_image_idxs.size()));
+  consistency_mask_ = std::make_unique<GpuMat<uint8_t>>(0, 0, 0);
+
+  ComputeCudaConfig();
+
+  if (options_.geom_consistency) {
+    const NormalMap& init_normal_map =
+        problem_.normal_maps->at(problem_.ref_image_idx);
+    normal_map_->CopyToDevice(init_normal_map.GetPtr(),
+                              init_normal_map.GetWidth() * sizeof(float));
   } else {
-    consistency_mask_ = std::make_unique<GpuMat<uint8_t>>(0, 0, 0);
+    InitNormalMap<<<elem_wise_grid_size_, elem_wise_block_size_>>>(
+        RefCamera(ref_K_host_[0], ref_inv_K_host_[0]),
+        normal_map_->View(),
+        rand_state_map_->View());
   }
 }
 
-#ifndef COLMAP_HIP_ENABLED
-void PatchMatchCuda::InitAlternateOrientationMemory(
-    const PatchMatchCuda* geometry_donor) {
-  const size_t width = ref_height_, height = ref_width_;
-  const size_t sources = problem_.src_image_idxs.size();
-  const size_t active_geometry = GeometryBytes(*depth_map_, *normal_map_);
-  const bool defer_geometry = geometry_donor &&
-                              geometry_donor->CanShareGeometryRotation() &&
-                              geometry_donor->ref_width_ == ref_width_ &&
-                              geometry_donor->ref_height_ == ref_height_;
-  if (defer_geometry) {
-    geometry_alternate_bound_ = geometry_donor->geometry_alternate_bound_;
-    THROW_CHECK_LE(geometry_alternate_bound_,
-                   std::numeric_limits<size_t>::max() - active_geometry);
-    geometry_peak_floor_ =
-        std::max(geometry_donor->geometry_peak_floor_,
-                 active_geometry + geometry_alternate_bound_);
-  } else {
-    EnsureGeometryRotationMemory();
-  }
-  alternate_ref_image_ = std::make_unique<GpuMat<uint8_t>>(width, height);
-  if (ref_sum_image_) {
-    alternate_ref_sum_image_ = std::make_unique<GpuMat<float>>(width, height);
-    alternate_ref_squared_sum_image_ =
-        std::make_unique<GpuMat<float>>(width, height);
-  }
-  if (options_.filter) {
-    alternate_consistency_mask_ = std::make_unique<GpuMat<uint8_t>>(
-        width, height, PackedConsistencyMaskDepth(sources));
-  }
-  // Construct the array/texture by dimensions only. Never copy uninitialized
-  // alternate_ref_image_ pixels to create it. Its first copy follows Rotate.
-  alternate_ref_image_texture_ =
-      std::make_unique<CudaArrayLayeredTexture<uint8_t>>(
-          RotationRefTextureDesc(), width, height, 1);
-  alternate_ref_image_array_ =
-      BorrowRotationRefArray(*alternate_ref_image_texture_);
-
-  size_t pitched_bytes = 0;
-  const auto add = [&pitched_bytes](const auto& mat) {
-    if (mat == nullptr) return;
-    const size_t max = std::numeric_limits<size_t>::max();
-    if (mat->GetHeight() == 0 || mat->GetDepth() == 0) return;
-    THROW_CHECK_LE(mat->GetPitch(), max / mat->GetHeight());
-    const size_t plane = mat->GetPitch() * mat->GetHeight();
-    THROW_CHECK_LE(plane, max / mat->GetDepth());
-    const size_t bytes = plane * mat->GetDepth();
-    THROW_CHECK_LE(bytes, max - pitched_bytes);
-    pitched_bytes += bytes;
-  };
-  add(rand_state_map_);
-  add(depth_map_);
-  add(alternate_depth_map_);
-  add(normal_map_);
-  add(alternate_normal_map_);
-  add(ref_image_);
-  add(alternate_ref_image_);
-  add(ref_sum_image_);
-  add(ref_squared_sum_image_);
-  add(alternate_ref_sum_image_);
-  add(alternate_ref_squared_sum_image_);
-  // These owners reserve both layouts; active view spans undercount them.
-  const auto add_state = [&pitched_bytes](const auto& mat) {
-    if (!mat) return;
-    THROW_CHECK_LE(mat->GetCapacityBytes(),
-                   std::numeric_limits<size_t>::max() - pitched_bytes);
-    pitched_bytes += mat->GetCapacityBytes();
-  };
-  add_state(prev_sel_prob_map_);
-  add_state(sel_prob_map_);
-  add_state(cost_map_);
-  add_state(hmm_checkpoint_);
-  add(consistency_mask_);
-  add(alternate_consistency_mask_);
-  add(global_workspace_);
-  VLOG(1) << "Rotation reuse retained pitched bytes: " << pitched_bytes
-          << ", curandState bytes: " << sizeof(curandState)
-          << ", reference array logical bytes: "
-          << size_t{2} * ref_width_ * ref_height_
-          << ", immutable statistics array logical bytes: "
-          << (ref_statistics_texture_ ? sizeof(uint2) * ref_width_ * ref_height_
-                                      : 0);
-}
-#endif
-
-// A sweep has finished and synchronized before this call. The previous
-// probability role is now dead; selected becomes dead after its rotation;
-// old cost becomes dead after its rotation. Reuse only those dead allocations.
-void PatchMatchCuda::RotateStateMaps(size_t width, size_t height) {
-  if (options_.checkpoint_hmm) {
-    // Sweep is synchronized; checkpoint/stripe data are now dead.
-    prev_sel_prob_map_->RotateWithPlaneScratch(
-        hmm_checkpoint_->GetPtr(), hmm_checkpoint_->GetCapacityBytes());
-    cost_map_->RotateWithPlaneScratch(hmm_checkpoint_->GetPtr(),
-                                      hmm_checkpoint_->GetCapacityBytes());
-    THROW_CHECK_EQ(cost_map_->GetWidth(), width);
-    THROW_CHECK_EQ(cost_map_->GetHeight(), height);
-    return;
-  }
-  prev_sel_prob_map_->Reorient(width, height);
-  sel_prob_map_->Rotate(prev_sel_prob_map_.get());
-  sel_prob_map_->Reorient(width, height);
-  cost_map_->Rotate(sel_prob_map_.get());
-  cost_map_.swap(sel_prob_map_);
-  sel_prob_map_->Reorient(width, height);
-}
-
-void PatchMatchCuda::Rotate(bool pack_geometry) {
-#ifdef COLMAP_HIP_ENABLED
-  (void)pack_geometry;
-#endif
-#ifndef COLMAP_HIP_ENABLED
-  if (options_.rotation_buffer_reuse) {
-    RotateWithBufferReuse(pack_geometry);
-    return;
-  }
-#endif
-
+void PatchMatchCuda::Rotate() {
   rotation_in_half_pi_ = (rotation_in_half_pi_ + 1) % 4;
 
   size_t width;
@@ -3784,8 +1894,13 @@ void PatchMatchCuda::Rotate(bool pack_geometry) {
     height = ref_width_;
   }
 
-  // RNG state remains in original perimeter coordinates; the sweep maps
-  // its row-zero columns through rotation_in_half_pi_.
+  // Rotate random map.
+  {
+    std::unique_ptr<GpuMatPRNG> rotated_rand_state_map(
+        new GpuMatPRNG(width, height));
+    rand_state_map_->Rotate(rotated_rand_state_map.get());
+    rand_state_map_.swap(rotated_rand_state_map);
+  }
 
   // Rotate depth map.
   {
@@ -3807,87 +1922,34 @@ void PatchMatchCuda::Rotate(bool pack_geometry) {
 
   // Rotate reference image.
   {
-    std::unique_ptr<GpuMat<uint8_t>> rotated_ref_image(
-        new GpuMat<uint8_t>(width, height));
-    std::unique_ptr<GpuMat<float>> rotated_sum, rotated_squared_sum;
-    if (ref_sum_image_) {
-      rotated_sum = std::make_unique<GpuMat<float>>(width, height);
-      rotated_squared_sum = std::make_unique<GpuMat<float>>(width, height);
-    }
-    ref_image_->Rotate(rotated_ref_image.get());
-    if (ref_sum_image_) {
-      ref_sum_image_->Rotate(rotated_sum.get());
-      ref_squared_sum_image_->Rotate(rotated_squared_sum.get());
-      ref_sum_image_.swap(rotated_sum);
-      ref_squared_sum_image_.swap(rotated_squared_sum);
-    }
+    std::unique_ptr<GpuMatRefImage> rotated_ref_image(
+        new GpuMatRefImage(width, height));
+    ref_image_->image->Rotate(rotated_ref_image->image.get());
+    ref_image_->sum_image->Rotate(rotated_ref_image->sum_image.get());
+    ref_image_->squared_sum_image->Rotate(
+        rotated_ref_image->squared_sum_image.get());
     ref_image_.swap(rotated_ref_image);
     BindRefImageTexture();
   }
 
-  RotateStateMaps(width, height);
+  // Rotate selection probability map.
+  prev_sel_prob_map_ = std::make_unique<GpuMat<float>>(
+      width, height, problem_.src_image_idxs.size());
+  sel_prob_map_->Rotate(prev_sel_prob_map_.get());
+  sel_prob_map_ = std::make_unique<GpuMat<float>>(
+      width, height, problem_.src_image_idxs.size());
+
+  // Rotate cost map.
+  {
+    std::unique_ptr<GpuMat<float>> rotated_cost_map(
+        new GpuMat<float>(width, height, problem_.src_image_idxs.size()));
+    cost_map_->Rotate(rotated_cost_map.get());
+    cost_map_.swap(rotated_cost_map);
+  }
 
   // Recompute Cuda configuration for rotated reference image.
   ComputeCudaConfig();
 }
-
-#ifndef COLMAP_HIP_ENABLED
-void PatchMatchCuda::RotateWithBufferReuse(bool pack_geometry) {
-  const auto old_depth = GeometryView(*depth_map_);
-  const auto old_normal = GeometryView(*normal_map_);
-  dense_geometry_ = dense_geometry_ || pack_geometry;
-  rotation_in_half_pi_ = (rotation_in_half_pi_ + 1) % 4;
-  const size_t width = rotation_in_half_pi_ % 2 == 0 ? ref_width_ : ref_height_;
-  const size_t height =
-      rotation_in_half_pi_ % 2 == 0 ? ref_height_ : ref_width_;
-  if (dense_geometry_) {
-    const auto rotate = [this](const auto input, auto& output) {
-      const auto target = GeometryView(*output);
-      for (size_t slice = 0; slice < input.depth; ++slice)
-        CudaRotate(reinterpret_cast<float*>(reinterpret_cast<char*>(input.ptr) +
-                                            slice * input.pitch * input.height),
-                   target.ptr + slice * target.width * target.height,
-                   input.width,
-                   input.height,
-                   input.pitch,
-                   target.pitch);
-      CUDA_SYNC_AND_CHECK();
-    };
-    rotate(old_depth, alternate_depth_map_);
-    depth_map_.swap(alternate_depth_map_);
-    RotateNormalMap<<<elem_wise_grid_size_, elem_wise_block_size_>>>(
-        old_normal);
-    rotate(old_normal, alternate_normal_map_);
-    normal_map_.swap(alternate_normal_map_);
-  } else {
-    THROW_CHECK_EQ(alternate_depth_map_->GetWidth(), width);
-    THROW_CHECK_EQ(alternate_depth_map_->GetHeight(), height);
-    depth_map_->Rotate(alternate_depth_map_.get());
-    depth_map_.swap(alternate_depth_map_);
-    RotateNormalMap<<<elem_wise_grid_size_, elem_wise_block_size_>>>(
-        old_normal);
-    normal_map_->Rotate(alternate_normal_map_.get());
-    normal_map_.swap(alternate_normal_map_);
-  }
-  ref_image_->Rotate(alternate_ref_image_.get());
-  if (ref_sum_image_) {
-    ref_sum_image_->Rotate(alternate_ref_sum_image_.get());
-    ref_squared_sum_image_->Rotate(alternate_ref_squared_sum_image_.get());
-    ref_sum_image_.swap(alternate_ref_sum_image_);
-    ref_squared_sum_image_.swap(alternate_ref_squared_sum_image_);
-  }
-  ref_image_.swap(alternate_ref_image_);
-  ref_image_texture_.swap(alternate_ref_image_texture_);
-  std::swap(ref_image_array_, alternate_ref_image_array_);
-  BindRefImageTexture();
-
-  RotateStateMaps(width, height);
-  if (options_.filter) {
-    consistency_mask_.swap(alternate_consistency_mask_);
-  }
-  ComputeCudaConfig();
-}
-#endif
 
 }  // namespace mvs
 }  // namespace colmap

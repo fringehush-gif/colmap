@@ -9,16 +9,12 @@
 #include "colmap/scene/reconstruction_matchers.h"
 #include "colmap/scene/synthetic.h"
 #include "colmap/sensor/bitmap.h"
-#include "colmap/sensor/bitmap_reader.h"
 #include "colmap/sensor/models.h"
 #include "colmap/util/file.h"
 #include "colmap/util/ply.h"
 #include "colmap/util/testing.h"
-#include "colmap/util/threading.h"
 
-#include <atomic>
 #include <sstream>
-#include <stdexcept>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -92,27 +88,16 @@ void GenerateReconstruction(const image_t num_images,
 
   Camera camera =
       Camera::CreateFromModelId(1, CameraModelId::kPinhole, 1, 1, 1);
-  reconstruction->AddCamera(camera);
-  Rig rig;
-  rig.SetRigId(1);
-  rig.AddRefSensor(camera.SensorId());
-  reconstruction->AddRig(rig);
+  reconstruction->AddCameraWithTrivialRig(camera);
 
   for (image_t image_id = 1; image_id <= num_images; ++image_id) {
-    Frame frame;
-    frame.SetFrameId(image_id);
-    frame.SetRigId(rig.RigId());
-    frame.AddDataId(data_t(camera.SensorId(), image_id));
-    frame.SetRigFromWorld(Rigid3d());
-    reconstruction->AddFrame(frame);
     Image image;
     image.SetImageId(image_id);
     image.SetCameraId(camera.camera_id);
-    image.SetFrameId(frame.FrameId());
     image.SetName("image" + std::to_string(image_id));
     image.SetPoints2D(
         std::vector<Eigen::Vector2d>(kNumPoints2D, Eigen::Vector2d::Zero()));
-    reconstruction->AddImage(image);
+    reconstruction->AddImageWithTrivialFrame(image, Rigid3d());
   }
 }
 
@@ -284,52 +269,6 @@ TEST(Reconstruction, AddFrame) {
   reconstruction.RegisterFrame(1);
   EXPECT_EQ(reconstruction.NumRegFrames(), 1);
   ExpectValidPtrs(reconstruction);
-}
-
-TEST(Reconstruction, AddPosedFrameRegistersNewFrame) {
-  Reconstruction reconstruction;
-  Camera camera1 =
-      Camera::CreateFromModelId(1, CameraModelId::kSimplePinhole, 1, 1, 1);
-  Camera camera2 = camera1;
-  camera2.camera_id = 2;
-  reconstruction.AddCamera(camera1);
-  reconstruction.AddCamera(camera2);
-
-  Rig rig;
-  rig.SetRigId(1);
-  rig.AddRefSensor(camera1.SensorId());
-  rig.AddSensor(camera2.SensorId());
-  reconstruction.AddRig(rig);
-
-  Frame first;
-  first.SetFrameId(20);
-  first.SetRigId(rig.RigId());
-  first.AddDataId(data_t(camera1.SensorId(), 101));
-  first.AddDataId(data_t(camera2.SensorId(), 102));
-  first.SetRigFromWorld(Rigid3d());
-  reconstruction.AddFrame(first);
-  EXPECT_TRUE(reconstruction.Frame(20).HasFinalDataIds());
-  EXPECT_EQ(reconstruction.NumRegImages(), 2);
-
-  Frame second;
-  second.SetFrameId(10);
-  second.SetRigId(rig.RigId());
-  second.AddDataId(data_t(camera1.SensorId(), 103));
-  second.SetRigFromWorld(Rigid3d());
-  reconstruction.AddFrame(second);
-
-  Frame unposed;
-  unposed.SetFrameId(30);
-  unposed.SetRigId(rig.RigId());
-  unposed.AddDataId(data_t(camera1.SensorId(), 104));
-  reconstruction.AddFrame(unposed);
-  EXPECT_THAT(reconstruction.RegFrameIds(), testing::ElementsAre(20, 10));
-  EXPECT_EQ(reconstruction.NumRegImages(), 3);
-
-  EXPECT_ANY_THROW(reconstruction.AddFrame(first));
-  reconstruction.RegisterFrame(20);
-  EXPECT_THAT(reconstruction.RegFrameIds(), testing::ElementsAre(20, 10));
-  EXPECT_EQ(reconstruction.NumRegImages(), 3);
 }
 
 TEST(Reconstruction, AddImageWrongFrameCorrespondence) {
@@ -626,154 +565,24 @@ TEST(Reconstruction, AddObservation) {
   EXPECT_EQ(reconstruction.Point3D(point3D_id).track.Length(), 3);
 }
 
-TEST(Reconstruction, AddPoint3DInvalidIdPreservesStateAndNextId) {
+TEST(Reconstruction, FailedAdditionsPreserveState) {
   Reconstruction reconstruction;
   GenerateReconstruction(2, &reconstruction);
   Track track;
-  track.AddElement(1, 0);
-  const point3D_t first_id =
-      reconstruction.AddPoint3D(Eigen::Vector3d(1, 2, 3), track);
-  ASSERT_EQ(first_id, 1);
-
-  // Do not continue with a poisoned allocator if the baseline accepts this ID.
-  ASSERT_THROW(reconstruction.AddPoint3D(kInvalidPoint3DId, Point3D{}),
+  track.AddElement(2, 0);
+  const point3D_t point3D_id =
+      reconstruction.AddPoint3D(Eigen::Vector3d::Zero(), track);
+  track.SetElements({{1, 0}, {2, 0}});
+  EXPECT_THROW(reconstruction.AddPoint3D(Eigen::Vector3d::Zero(), track),
                std::invalid_argument);
-  ASSERT_EQ(reconstruction.NumPoints3D(), 1);
-  EXPECT_EQ(reconstruction.Point3D(first_id).track, track);
-  EXPECT_EQ(reconstruction.Image(1).Point2D(0).point3D_id, first_id);
-  EXPECT_EQ(reconstruction.Image(1).NumPoints3D(), 1);
-  EXPECT_FALSE(reconstruction.Image(2).Point2D(0).HasPoint3D());
-  EXPECT_EQ(reconstruction.Image(2).NumPoints3D(), 0);
-
-  Track next_track;
-  next_track.AddElement(2, 0);
-  const point3D_t next_id =
-      reconstruction.AddPoint3D(Eigen::Vector3d(4, 5, 6), next_track);
-  EXPECT_EQ(next_id, 2);
-  EXPECT_EQ(reconstruction.Image(2).Point2D(0).point3D_id, next_id);
-  EXPECT_TRUE(reconstruction.IsValid());
-}
-
-TEST(Reconstruction, AddPoint3DDuplicateIdPreservesAssociations) {
-  Reconstruction reconstruction;
-  GenerateReconstruction(3, &reconstruction);
-  struct Point3D original;
-  original.xyz = Eigen::Vector3d(1, 2, 3);
-  original.track.AddElement(1, 0);
-  original.track.AddElement(2, 0);
-  reconstruction.AddPoint3D(1, original);
-
-  struct Point3D rejected;
-  rejected.xyz = Eigen::Vector3d(4, 5, 6);
-  rejected.track.AddElement(3, 0);
-  EXPECT_THROW(reconstruction.AddPoint3D(1, rejected), std::invalid_argument);
-
-  // Observe the live associations before copying, serializing, or traversing
-  // the rejected graph. A duplicate ID must not attach a fresh observation.
-  ASSERT_FALSE(reconstruction.Image(3).Point2D(0).HasPoint3D());
-  ASSERT_EQ(reconstruction.Image(3).NumPoints3D(), 0);
-  ASSERT_EQ(reconstruction.NumPoints3D(), 1);
-  EXPECT_EQ(reconstruction.Point3D(1).track, original.track);
-  EXPECT_EQ(reconstruction.Point3D(1).xyz, original.xyz);
-
-  const point3D_t retry_id =
-      reconstruction.AddPoint3D(rejected.xyz, rejected.track);
-  EXPECT_EQ(retry_id, 2);
-  reconstruction.DeletePoint3D(1);
+  EXPECT_THROW(reconstruction.AddPoint3D(kInvalidPoint3DId, Point3D()),
+               std::invalid_argument);
+  EXPECT_THROW(
+      reconstruction.AddObservation(point3D_id + 1, TrackElement(1, 0)),
+      std::out_of_range);
   EXPECT_FALSE(reconstruction.Image(1).Point2D(0).HasPoint3D());
-  EXPECT_FALSE(reconstruction.Image(2).Point2D(0).HasPoint3D());
-  EXPECT_EQ(reconstruction.Image(3).Point2D(0).point3D_id, retry_id);
-  ASSERT_TRUE(reconstruction.IsValid());
-
-  // The import consumers accept associations already recorded in images.
-  for (const bool binary : {false, true}) {
-    SCOPED_TRACE(binary);
-    const auto path = CreateTestDir();
-    Reconstruction loaded;
-    if (binary) {
-      reconstruction.WriteBinary(path);
-      loaded.ReadBinary(path);
-    } else {
-      reconstruction.WriteText(path);
-      loaded.ReadText(path);
-    }
-    ASSERT_TRUE(loaded.IsValid());
-    EXPECT_EQ(loaded.Image(3).Point2D(0).point3D_id, retry_id);
-    EXPECT_EQ(loaded.Point3D(retry_id).track, rejected.track);
-    ExpectEqualSerialization(reconstruction, loaded);
-  }
-}
-
-TEST(Reconstruction, AddPoint3DLateTrackConflictPreservesStateAndNextId) {
-  const auto check_rejected_track = [](const bool explicit_id) {
-    SCOPED_TRACE(explicit_id);
-    Reconstruction reconstruction;
-    GenerateReconstruction(3, &reconstruction);
-    Track existing_track;
-    existing_track.AddElement(2, 0);
-    const point3D_t existing_id =
-        reconstruction.AddPoint3D(Eigen::Vector3d(1, 2, 3), existing_track);
-    ASSERT_EQ(existing_id, 1);
-
-    struct Point3D rejected;
-    rejected.xyz = Eigen::Vector3d(4, 5, 6);
-    rejected.track.AddElement(1, 0);
-    rejected.track.AddElement(2, 0);
-    if (explicit_id) {
-      EXPECT_THROW(reconstruction.AddPoint3D(100, rejected),
-                   std::invalid_argument);
-    } else {
-      EXPECT_THROW(reconstruction.AddPoint3D(rejected.xyz, rejected.track),
-                   std::invalid_argument);
-    }
-
-    ASSERT_FALSE(reconstruction.Image(1).Point2D(0).HasPoint3D());
-    ASSERT_EQ(reconstruction.Image(1).NumPoints3D(), 0);
-    ASSERT_EQ(reconstruction.NumPoints3D(), 1);
-    ASSERT_EQ(reconstruction.Image(2).Point2D(0).point3D_id, existing_id);
-    EXPECT_EQ(reconstruction.Point3D(existing_id).track, existing_track);
-
-    rejected.track.SetElement(1, TrackElement(3, 0));
-    const point3D_t retry_id =
-        reconstruction.AddPoint3D(rejected.xyz, rejected.track);
-    EXPECT_EQ(retry_id, 2);
-    EXPECT_EQ(reconstruction.Image(1).Point2D(0).point3D_id, retry_id);
-    EXPECT_EQ(reconstruction.Image(3).Point2D(0).point3D_id, retry_id);
-    reconstruction.DeleteObservation(3, 0);
-    EXPECT_FALSE(reconstruction.ExistsPoint3D(retry_id));
-    EXPECT_FALSE(reconstruction.Image(1).Point2D(0).HasPoint3D());
-    EXPECT_FALSE(reconstruction.Image(3).Point2D(0).HasPoint3D());
-    EXPECT_EQ(reconstruction.Image(2).Point2D(0).point3D_id, existing_id);
-    EXPECT_TRUE(reconstruction.IsValid());
-  };
-  check_rejected_track(false);
-  check_rejected_track(true);
-}
-
-TEST(Reconstruction, AddObservationToDeletedPointPreservesImage) {
-  Reconstruction reconstruction;
-  GenerateReconstruction(2, &reconstruction);
-  Track track;
-  track.AddElement(1, 0);
-  const point3D_t stale_id =
-      reconstruction.AddPoint3D(Eigen::Vector3d(1, 2, 3), track);
-  reconstruction.DeletePoint3D(stale_id);
-
-  EXPECT_THROW(reconstruction.AddObservation(stale_id, TrackElement(2, 0)),
-               std::out_of_range);
-  ASSERT_FALSE(reconstruction.Image(2).Point2D(0).HasPoint3D());
-  ASSERT_EQ(reconstruction.Image(2).NumPoints3D(), 0);
-  ASSERT_EQ(reconstruction.NumPoints3D(), 0);
-
-  const point3D_t retry_id =
-      reconstruction.AddPoint3D(Eigen::Vector3d(4, 5, 6), track);
-  reconstruction.AddObservation(retry_id, TrackElement(2, 0));
-  EXPECT_EQ(reconstruction.Point3D(retry_id).track.Length(), 2);
-  EXPECT_EQ(reconstruction.Image(2).Point2D(0).point3D_id, retry_id);
-  reconstruction.DeleteObservation(2, 0);
-  EXPECT_FALSE(reconstruction.Image(1).Point2D(0).HasPoint3D());
-  EXPECT_FALSE(reconstruction.Image(2).Point2D(0).HasPoint3D());
-  EXPECT_EQ(reconstruction.NumPoints3D(), 0);
+  EXPECT_EQ(reconstruction.AddPoint3D(Eigen::Vector3d::Zero(), Track()),
+            point3D_id + 1);
   EXPECT_TRUE(reconstruction.IsValid());
 }
 
@@ -932,131 +741,6 @@ TEST(Reconstruction, SetRigsAndFramesResetsNumRegImages) {
     EXPECT_TRUE(image.HasFramePtr());
     EXPECT_EQ(image.FramePtr(), &reconstruction.Frame(image.FrameId()));
   }
-}
-
-TEST(Reconstruction, SetRigsAndFramesFailurePreservesOriginalGraph) {
-  for (int invalid_case = 0; invalid_case < 4; ++invalid_case) {
-    SCOPED_TRACE(invalid_case);
-    Reconstruction reconstruction;
-    GenerateReconstruction(2, &reconstruction);
-    if (invalid_case == 3) {
-      reconstruction.AddCamera(
-          Camera::CreateFromModelId(2, CameraModelId::kPinhole, 1, 1, 1));
-    }
-
-    const Reconstruction original = reconstruction;
-    const class Rig* const original_rig = &reconstruction.Rig(1);
-    const class Frame* const original_frame1 = &reconstruction.Frame(1);
-    const class Frame* const original_frame2 = &reconstruction.Frame(2);
-    const struct Camera* const original_camera = &reconstruction.Camera(1);
-    const class Image* const original_image1 = &reconstruction.Image(1);
-    const class Image* const original_image2 = &reconstruction.Image(2);
-
-    std::vector<class Rig> rigs{reconstruction.Rig(1)};
-    class Frame frame1 = reconstruction.Frame(1);
-    class Frame frame2 = reconstruction.Frame(2);
-    frame1.ResetRigPtr();
-    frame2.ResetRigPtr();
-    std::vector<class Frame> frames;
-    if (invalid_case == 0) {
-      class Rig invalid_rig;
-      invalid_rig.SetRigId(2);
-      invalid_rig.AddRefSensor(sensor_t(SensorType::CAMERA, 99));
-      rigs.push_back(std::move(invalid_rig));
-    } else if (invalid_case == 1) {
-      frame2.SetRigId(99);
-    } else if (invalid_case == 3) {
-      class Rig second_rig;
-      second_rig.SetRigId(2);
-      second_rig.AddRefSensor(reconstruction.Camera(2).SensorId());
-      rigs.push_back(std::move(second_rig));
-      frame1.ClearDataIds();
-      frame1.SetRigId(2);
-      frame1.AddDataId(data_t(reconstruction.Camera(2).SensorId(), 1));
-    }
-    frames.push_back(std::move(frame1));
-    if (invalid_case != 2) {
-      frames.push_back(std::move(frame2));
-    }
-
-    EXPECT_THROW(
-        reconstruction.SetRigsAndFrames(std::move(rigs), std::move(frames)),
-        std::exception);
-
-    // Check map membership and object addresses before following any links:
-    // the original implementation can leave image pointers dangling here.
-    ASSERT_EQ(reconstruction.NumRigs(), original.NumRigs());
-    ASSERT_EQ(reconstruction.NumFrames(), original.NumFrames());
-    ASSERT_EQ(reconstruction.NumCameras(), original.NumCameras());
-    ASSERT_EQ(reconstruction.NumImages(), original.NumImages());
-    ASSERT_TRUE(reconstruction.ExistsRig(1));
-    ASSERT_TRUE(reconstruction.ExistsFrame(1));
-    ASSERT_TRUE(reconstruction.ExistsFrame(2));
-    ASSERT_TRUE(reconstruction.ExistsCamera(1));
-    ASSERT_TRUE(reconstruction.ExistsImage(1));
-    ASSERT_TRUE(reconstruction.ExistsImage(2));
-    ASSERT_EQ(&reconstruction.Rig(1), original_rig);
-    ASSERT_EQ(&reconstruction.Frame(1), original_frame1);
-    ASSERT_EQ(&reconstruction.Frame(2), original_frame2);
-    ASSERT_EQ(&reconstruction.Camera(1), original_camera);
-    ASSERT_EQ(&reconstruction.Image(1), original_image1);
-    ASSERT_EQ(&reconstruction.Image(2), original_image2);
-    ASSERT_TRUE(reconstruction.Frame(1).HasRigPtr());
-    ASSERT_TRUE(reconstruction.Frame(2).HasRigPtr());
-    ASSERT_TRUE(reconstruction.Image(1).HasFramePtr());
-    ASSERT_TRUE(reconstruction.Image(2).HasFramePtr());
-    EXPECT_EQ(reconstruction.Frame(1).RigPtr(), original_rig);
-    EXPECT_EQ(reconstruction.Frame(2).RigPtr(), original_rig);
-    EXPECT_EQ(reconstruction.Image(1).FramePtr(), original_frame1);
-    EXPECT_EQ(reconstruction.Image(2).FramePtr(), original_frame2);
-    EXPECT_EQ(reconstruction.RegFrameIds(), original.RegFrameIds());
-    EXPECT_EQ(reconstruction.NumRegImages(), original.NumRegImages());
-    ExpectEqualSerialization(reconstruction, original);
-    EXPECT_TRUE(reconstruction.IsValid());
-  }
-}
-
-TEST(Reconstruction, SetRigsAndFramesRewiresSuccessfulReplacement) {
-  Reconstruction reconstruction;
-  GenerateReconstruction(2, &reconstruction);
-  Track track;
-  track.AddElement(TrackElement(1, 0));
-  track.AddElement(TrackElement(2, 0));
-  const point3D_t point3D_id =
-      reconstruction.AddPoint3D(Eigen::Vector3d(0, 0, 0), std::move(track));
-  const struct Point3D* const point3D = &reconstruction.Point3D(point3D_id);
-  const struct Camera* const camera = &reconstruction.Camera(1);
-  const class Image* const image1 = &reconstruction.Image(1);
-  const class Image* const image2 = &reconstruction.Image(2);
-
-  class Rig rig = reconstruction.Rig(1);
-  rig.SetRigId(2);
-  class Frame frame;
-  frame.SetFrameId(10);
-  frame.SetRigId(2);
-  frame.AddDataId(image1->DataId());
-  frame.AddDataId(image2->DataId());
-  frame.SetRigFromWorld(Rigid3d());
-  reconstruction.SetRigsAndFrames({std::move(rig)}, {std::move(frame)});
-
-  ASSERT_EQ(reconstruction.NumRigs(), 1);
-  ASSERT_EQ(reconstruction.NumFrames(), 1);
-  ASSERT_TRUE(reconstruction.ExistsRig(2));
-  ASSERT_TRUE(reconstruction.ExistsFrame(10));
-  EXPECT_FALSE(reconstruction.ExistsRig(1));
-  EXPECT_FALSE(reconstruction.ExistsFrame(1));
-  EXPECT_FALSE(reconstruction.ExistsFrame(2));
-  EXPECT_EQ(reconstruction.NumRegFrames(), 1);
-  EXPECT_EQ(reconstruction.NumRegImages(), 2);
-  EXPECT_EQ(&reconstruction.Camera(1), camera);
-  EXPECT_EQ(&reconstruction.Image(1), image1);
-  EXPECT_EQ(&reconstruction.Image(2), image2);
-  EXPECT_EQ(&reconstruction.Point3D(point3D_id), point3D);
-  EXPECT_EQ(reconstruction.Frame(10).RigPtr(), &reconstruction.Rig(2));
-  EXPECT_EQ(reconstruction.Image(1).FrameId(), 10);
-  EXPECT_EQ(reconstruction.Image(2).FrameId(), 10);
-  ExpectValidPtrs(reconstruction);
-  EXPECT_TRUE(reconstruction.IsValid());
 }
 
 TEST(Reconstruction, RegisterFrame) {
@@ -1320,82 +1004,6 @@ TEST(Reconstruction, FindCommonRegImageIds) {
             reconstruction2.FindCommonRegImageIds(reconstruction1));
 }
 
-TEST(Reconstruction, FindCommonRegImageIdsPreservesNameLookup) {
-  // Use the public linear lookup as the independent first-match oracle.
-  const auto expected_pairs = [](const Reconstruction& source,
-                                 const Reconstruction& target) {
-    std::vector<std::pair<image_t, image_t>> pairs;
-    for (const frame_t frame_id : source.RegFrameIds()) {
-      for (const data_t& data_id : source.Frame(frame_id).ImageIds()) {
-        const auto& image = source.Image(data_id.id);
-        const auto* match = target.FindImageWithName(image.Name());
-        if (match != nullptr && match->FramePtr()->HasPose()) {
-          pairs.emplace_back(image.ImageId(), match->ImageId());
-        }
-      }
-    }
-    return pairs;
-  };
-  for (const image_t num_source : {0, 1, 2, 8}) {
-    for (const image_t num_target : {0, 1, 2, 8}) {
-      SCOPED_TRACE(num_source);
-      SCOPED_TRACE(num_target);
-      Reconstruction source;
-      Reconstruction target;
-      GenerateReconstruction(num_source, &source);
-      GenerateReconstruction(num_target, &target);
-      EXPECT_EQ(source.FindCommonRegImageIds(target),
-                expected_pairs(source, target));
-    }
-  }
-  Reconstruction source;
-  Reconstruction target;
-  GenerateReconstruction(8, &source);
-  GenerateReconstruction(8, &target);
-  source.Image(1).SetName("duplicate");
-  source.Image(2).SetName("duplicate");
-  source.Image(3).SetName("");
-  source.Image(4).SetName("missing");
-  source.DeRegisterFrame(5);
-  target.Image(1).SetName("duplicate");
-  target.Image(2).SetName("duplicate");
-  target.Image(3).SetName("");
-  const auto duplicate_frame_id =
-      target.FindImageWithName("duplicate")->FrameId();
-  target.DeRegisterFrame(duplicate_frame_id);
-  const Reconstruction source_before(source);
-  const Reconstruction target_before(target);
-  EXPECT_EQ(source.FindCommonRegImageIds(target),
-            expected_pairs(source, target));
-  EXPECT_THAT(source, ReconstructionEq(source_before));
-  EXPECT_THAT(target, ReconstructionEq(target_before));
-  EXPECT_EQ(source.FindCommonRegImageIds(source),
-            expected_pairs(source, source));
-  // The index must not survive this call or hide later name changes.
-  target.Image(6).SetName("missing");
-  EXPECT_EQ(source.FindCommonRegImageIds(target),
-            expected_pairs(source, target));
-  // One registered frame may contribute several camera images.
-  SyntheticDatasetOptions options;
-  options.num_rigs = 1;
-  options.num_cameras_per_rig = 2;
-  options.num_frames_per_rig = 1;
-  options.num_points3D = 0;
-  options.num_points2D_without_point3D = 0;
-  Reconstruction rig_source;
-  SynthesizeDataset(options, &rig_source);
-  ASSERT_EQ(rig_source.NumRegFrames(), 1);
-  ASSERT_EQ(rig_source.NumRegImages(), 2);
-  Reconstruction rig_target(rig_source);
-  EXPECT_EQ(rig_source.FindCommonRegImageIds(rig_target).size(), 2);
-  EXPECT_EQ(rig_source.FindCommonRegImageIds(rig_target),
-            expected_pairs(rig_source, rig_target));
-  rig_target.DeRegisterFrame(*rig_target.RegFrameIds().begin());
-  EXPECT_TRUE(rig_source.FindCommonRegImageIds(rig_target).empty());
-  EXPECT_EQ(rig_source.FindCommonRegImageIds(rig_target),
-            expected_pairs(rig_source, rig_target));
-}
-
 TEST(Reconstruction, ComputeNumObservations) {
   Reconstruction reconstruction;
   GenerateReconstruction(2, &reconstruction);
@@ -1503,67 +1111,6 @@ TEST(Reconstruction, DeleteAllPoints2DAndPoints3D) {
   EXPECT_TRUE(reconstruction.IsValid());
 }
 
-TEST(Reconstruction, TranscribeImageIdsMissingNamePreservesState) {
-  Reconstruction reconstruction;
-  GenerateReconstruction(3, &reconstruction);
-  Track track;
-  track.AddElement(1, 0);
-  track.AddElement(2, 0);
-  reconstruction.AddPoint3D(Eigen::Vector3d(0, 0, 1), track);
-  ASSERT_TRUE(reconstruction.IsValid());
-  const Reconstruction before = reconstruction;
-  auto database = Database::Open(kInMemorySqliteDatabasePath);
-  database->WriteCamera(reconstruction.Camera(1), /*use_camera_id=*/true);
-
-  // The first visited image is remappable; a later name is missing.
-  Image database_image;
-  database_image.SetName(reconstruction.Images().begin()->second.Name());
-  database_image.SetCameraId(reconstruction.Camera(1).camera_id);
-  database_image.SetImageId(100);
-  ASSERT_FALSE(database_image.HasFrameId());
-  ASSERT_EQ(database->WriteImage(database_image, /*use_image_id=*/true), 100);
-
-  EXPECT_THROW(reconstruction.TranscribeImageIdsToDatabase(*database),
-               std::exception);
-  EXPECT_EQ(reconstruction.Rigs(), before.Rigs());
-  EXPECT_EQ(reconstruction.Cameras(), before.Cameras());
-  EXPECT_EQ(reconstruction.Frames(), before.Frames());
-  EXPECT_EQ(reconstruction.Images(), before.Images());
-  EXPECT_EQ(reconstruction.Points3D(), before.Points3D());
-  EXPECT_TRUE(reconstruction.IsValid());
-  ExpectValidPtrs(reconstruction);
-}
-
-TEST(Reconstruction, TranscribeImageIdsDuplicateTargetPreservesState) {
-  Reconstruction reconstruction;
-  GenerateReconstruction(2, &reconstruction);
-  reconstruction.Image(2).SetName(reconstruction.Image(1).Name());
-  Track track;
-  track.AddElement(1, 0);
-  track.AddElement(2, 0);
-  reconstruction.AddPoint3D(Eigen::Vector3d(0, 0, 1), track);
-  ASSERT_TRUE(reconstruction.IsValid());
-  const Reconstruction before = reconstruction;
-  auto database = Database::Open(kInMemorySqliteDatabasePath);
-  database->WriteCamera(reconstruction.Camera(1), /*use_camera_id=*/true);
-  Image database_image;
-  database_image.SetName(reconstruction.Image(1).Name());
-  database_image.SetCameraId(reconstruction.Camera(1).camera_id);
-  database_image.SetImageId(100);
-  ASSERT_FALSE(database_image.HasFrameId());
-  ASSERT_EQ(database->WriteImage(database_image, /*use_image_id=*/true), 100);
-
-  EXPECT_THROW(reconstruction.TranscribeImageIdsToDatabase(*database),
-               std::exception);
-  EXPECT_EQ(reconstruction.Rigs(), before.Rigs());
-  EXPECT_EQ(reconstruction.Cameras(), before.Cameras());
-  EXPECT_EQ(reconstruction.Frames(), before.Frames());
-  EXPECT_EQ(reconstruction.Images(), before.Images());
-  EXPECT_EQ(reconstruction.Points3D(), before.Points3D());
-  EXPECT_TRUE(reconstruction.IsValid());
-  ExpectValidPtrs(reconstruction);
-}
-
 TEST(Reconstruction, TranscribeImageIdsToDatabase) {
   const std::vector<std::string> kImageNames = {
       "test_image1.jpg", "test_image2.jpg", "test_image3.jpg"};
@@ -1590,31 +1137,17 @@ TEST(Reconstruction, TranscribeImageIdsToDatabase) {
 
   // Create a reconstruction with different image IDs but same names.
   Reconstruction reconstruction;
-  reconstruction.AddCamera(camera);
-  Rig rig;
-  rig.SetRigId(1);
-  rig.AddRefSensor(camera.SensorId());
-  reconstruction.AddRig(rig);
+  reconstruction.AddCameraWithTrivialRig(camera);
 
   const std::vector<image_t> recon_image_ids = {100, 200, 300};
   for (size_t i = 0; i < 3; ++i) {
-    const image_t image_id = recon_image_ids.at(i);
-
-    Frame frame;
-    frame.SetFrameId(image_id);
-    frame.SetRigId(rig.RigId());
-    frame.AddDataId(data_t(camera.SensorId(), image_id));
-    frame.SetRigFromWorld(Rigid3d());
-    reconstruction.AddFrame(frame);
-
     Image image;
-    image.SetImageId(image_id);
+    image.SetImageId(recon_image_ids.at(i));
     image.SetCameraId(camera.camera_id);
-    image.SetFrameId(frame.FrameId());
     image.SetName(kImageNames.at(i));
     image.SetPoints2D(
         std::vector<Eigen::Vector2d>(10, Eigen::Vector2d::Zero()));
-    reconstruction.AddImage(image);
+    reconstruction.AddImageWithTrivialFrame(image, Rigid3d());
   }
 
   // Add a 3D point with observations to test track updates.
@@ -1684,14 +1217,6 @@ TEST(Reconstruction, IsValid) {
   {
     Reconstruction reconstruction_copy(reconstruction);
     reconstruction_copy.Point3D(1).track.SetElement(0, TrackElement(1, 5));
-    EXPECT_FALSE(reconstruction_copy.IsValid());
-  }
-
-  // Exercise the missing-image refusal after the original valid associations.
-  {
-    Reconstruction reconstruction_copy(reconstruction);
-    ASSERT_FALSE(reconstruction_copy.ExistsImage(999));
-    reconstruction_copy.Point3D(1).track.AddElement(999, 0);
     EXPECT_FALSE(reconstruction_copy.IsValid());
   }
 
@@ -2078,69 +1603,6 @@ void WriteSolidColorImages(const Reconstruction& reconstruction,
   }
 }
 
-TEST(Reconstruction, ExtractColorSamplesUseCurrentAssociationsAndColor) {
-  Reconstruction reconstruction;
-  GenerateReconstruction(1, &reconstruction);
-  std::vector<Eigen::Vector2d> coordinates(10, Eigen::Vector2d::Zero());
-  std::vector<std::optional<Eigen::Vector3ub>> colors(10, std::nullopt);
-  colors[0] = Eigen::Vector3ub(10, 20, 30);
-  colors[1] = Eigen::Vector3ub(40, 50, 60);
-  colors[2] = Eigen::Vector3ub(70, 80, 90);
-  colors[4] = Eigen::Vector3ub(0, 0, 0);
-  colors[5] = Eigen::Vector3ub(100, 110, 120);
-
-  // Samples precede triangulation: associations are established afterwards.
-  Track first_track;
-  first_track.AddElement(1, 0);
-  first_track.AddElement(1, 1);
-  Track colored_track;
-  colored_track.AddElement(1, 2);
-  Track invalid_track;
-  invalid_track.AddElement(1, 3);
-  Track black_track;
-  black_track.AddElement(1, 4);
-  black_track.AddElement(1, 5);
-  const auto first =
-      reconstruction.AddPoint3D(Eigen::Vector3d::Zero(), first_track);
-  const auto colored = reconstruction.AddPoint3D(
-      Eigen::Vector3d::Zero(), colored_track, Eigen::Vector3ub(1, 2, 3));
-  const auto invalid =
-      reconstruction.AddPoint3D(Eigen::Vector3d::Zero(), invalid_track);
-  const auto black =
-      reconstruction.AddPoint3D(Eigen::Vector3d::Zero(), black_track);
-
-  ASSERT_TRUE(
-      reconstruction.ExtractColorsForImageFromSamples(1, coordinates, colors));
-  EXPECT_EQ(reconstruction.Point3D(first).color, *colors[0]);
-  EXPECT_EQ(reconstruction.Point3D(colored).color, Eigen::Vector3ub(1, 2, 3));
-  EXPECT_EQ(reconstruction.Point3D(invalid).color, Eigen::Vector3ub(0, 0, 0));
-  EXPECT_EQ(reconstruction.Point3D(black).color, *colors[5]);
-}
-
-TEST(Reconstruction, ExtractColorSamplesRejectChangedSnapshotWithoutWrites) {
-  Reconstruction reconstruction;
-  GenerateReconstruction(1, &reconstruction);
-  Track track;
-  track.AddElement(1, 0);
-  const auto point = reconstruction.AddPoint3D(Eigen::Vector3d::Zero(), track);
-  std::vector<Eigen::Vector2d> coordinates(10, Eigen::Vector2d::Zero());
-  std::vector<std::optional<Eigen::Vector3ub>> colors(
-      10, Eigen::Vector3ub(10, 20, 30));
-  coordinates.back().x() = 1;
-  EXPECT_FALSE(
-      reconstruction.ExtractColorsForImageFromSamples(1, coordinates, colors));
-  EXPECT_EQ(reconstruction.Point3D(point).color, Eigen::Vector3ub(0, 0, 0));
-  coordinates.back().x() = 0;
-  colors.pop_back();
-  EXPECT_FALSE(
-      reconstruction.ExtractColorsForImageFromSamples(1, coordinates, colors));
-  colors.emplace_back(Eigen::Vector3ub(10, 20, 30));
-  coordinates.pop_back();
-  EXPECT_FALSE(
-      reconstruction.ExtractColorsForImageFromSamples(1, coordinates, colors));
-  EXPECT_EQ(reconstruction.Point3D(point).color, Eigen::Vector3ub(0, 0, 0));
-}
-
 TEST(Reconstruction, ExtractColorsForAllImages) {
   Reconstruction reconstruction;
   SyntheticDatasetOptions options;
@@ -2167,55 +1629,6 @@ TEST(Reconstruction, ExtractColorsForAllImages) {
     const auto& color = reconstruction.Point3D(point3D_id).color;
     EXPECT_EQ(color, Eigen::Vector3ub(kColor.r, kColor.g, kColor.b));
   }
-}
-
-TEST(Reconstruction, ExtractColorsForAllImagesPropagatesWorkerFailures) {
-  Reconstruction reconstruction;
-  SyntheticDatasetOptions options;
-  options.num_rigs = 1;
-  options.num_cameras_per_rig = 1;
-  options.num_frames_per_rig = 3;
-  options.num_points3D = 10;
-  SynthesizeDataset(options, &reconstruction);
-
-  const auto image_path = std::filesystem::absolute(CreateTestDir() / "images");
-  std::vector<std::filesystem::path> paths;
-  for (const image_t image_id : reconstruction.RegImageIds()) {
-    paths.push_back(image_path / reconstruction.Image(image_id).Name());
-  }
-  ASSERT_EQ(paths.size(), 3);
-  ASSERT_GT(reconstruction.NumPoints3D(), 0);
-  const Eigen::Vector3ub original_color(5, 6, 7);
-  for (const point3D_t point_id : reconstruction.Point3DIds()) {
-    reconstruction.Point3D(point_id).color = original_color;
-  }
-
-  std::atomic<int> reads{0};
-  auto reader = ScopedBitmapReader::Create(
-      paths, [&](const std::filesystem::path&, bool, bool, Bitmap*) -> bool {
-        ++reads;
-        throw std::runtime_error("injected color reader failure");
-      });
-  try {
-    reconstruction.ExtractColorsForAllImages(image_path, /*num_threads=*/2);
-    FAIL() << "Expected worker failures";
-  } catch (const AggregateException& error) {
-    EXPECT_EQ(error.exceptions().size(), paths.size());
-    for (const auto& exception : error.exceptions()) {
-      try {
-        std::rethrow_exception(exception);
-      } catch (const std::runtime_error& cause) {
-        EXPECT_STREQ(cause.what(), "injected color reader failure");
-      } catch (...) {
-        ADD_FAILURE() << "Unexpected worker exception type";
-      }
-    }
-  }
-  EXPECT_EQ(reads.load(), static_cast<int>(paths.size()));
-  for (const point3D_t point_id : reconstruction.Point3DIds()) {
-    EXPECT_EQ(reconstruction.Point3D(point_id).color, original_color);
-  }
-  reader->Close();
 }
 
 }  // namespace

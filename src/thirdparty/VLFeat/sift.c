@@ -660,8 +660,6 @@ Gaussian window size is set to have standard deviation
 #include "mathop.h"
 
 #include <assert.h>
-#include <fenv.h>
-#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -672,6 +670,7 @@ Gaussian window size is set to have standard deviation
 
 #define EXPN_SZ  256          /**< ::fast_expn table size @internal */
 #define EXPN_MAX 25.0         /**< ::fast_expn table max  @internal */
+double expn_tab [EXPN_SZ+1] ; /**< ::fast_expn table      @internal */
 
 #define NBO 8
 #define NBP 4
@@ -682,7 +681,6 @@ Gaussian window size is set to have standard deviation
  ** @internal
  ** @brief Fast @f$exp(-x)@f$ approximation
  **
- ** @param f SIFT filter owning the table.
  ** @param x argument.
  **
  ** The argument must be in the range [0, ::EXPN_MAX] .
@@ -691,7 +689,7 @@ Gaussian window size is set to have standard deviation
  **/
 
 VL_INLINE double
-fast_expn (VlSiftFilt const *f, double x)
+fast_expn (double x)
 {
   double a,b,r ;
   int i ;
@@ -702,9 +700,8 @@ fast_expn (VlSiftFilt const *f, double x)
   x *= EXPN_SZ / EXPN_MAX ;
   i = (int)vl_floor_d (x) ;
   r = x - i ;
-  a = f->expn_tab [i    ] ;
-  /* The last table point has no right neighbor, including after rounding. */
-  b = f->expn_tab [VL_MIN(i + 1, EXPN_SZ)] ;
+  a = expn_tab [i    ] ;
+  b = expn_tab [i + 1] ;
   return a + r * (b - a) ;
 }
 
@@ -714,11 +711,11 @@ fast_expn (VlSiftFilt const *f, double x)
  **/
 
 VL_INLINE void
-fast_expn_init (VlSiftFilt *f)
+fast_expn_init ()
 {
   int k  ;
   for(k = 0 ; k < EXPN_SZ + 1 ; ++ k) {
-    f->expn_tab [k] = exp (- (double) k * (EXPN_MAX / EXPN_SZ)) ;
+    expn_tab [k] = exp (- (double) k * (EXPN_MAX / EXPN_SZ)) ;
   }
 }
 
@@ -903,9 +900,8 @@ vl_sift_new (int width, int height,
                         * (f->s_max - f->s_min + 1)  ) ;
   f-> dog     = vl_malloc (sizeof(vl_sift_pix) * nel
                         * (f->s_max - f->s_min    )  ) ;
-  /* Only levels s_min + 1 through s_max - 2 contain gradients. */
   f-> grad    = vl_malloc (sizeof(vl_sift_pix) * nel * 2
-                        * (nlevels > 0 ? nlevels : f->s_max - f->s_min)) ;
+                        * (f->s_max - f->s_min    )  ) ;
 
   f-> sigman  = 0.5 ;
   f-> sigmak  = pow (2.0, 1.0 / nlevels) ;
@@ -932,7 +928,7 @@ vl_sift_new (int width, int height,
   f-> grad_o  = o_min - 1 ;
 
   /* initialize fast_expn stuff */
-  fast_expn_init (f) ;
+  fast_expn_init () ;
 
   return f ;
 }
@@ -1591,8 +1587,8 @@ vl_sift_calc_keypoint_orientations (VlSiftFilt *f,
   vl_sift_pix const * pt ;
   int xs, ys, iter, i ;
 
-  /* Gradients require at least a 2x2 octave; also check the octave. */
-  if(w < 2 || h < 2 || k->o != f->o_cur)
+  /* skip if the keypoint octave is not current */
+  if(k->o != f->o_cur)
     return 0 ;
 
   /* skip the keypoint if it is out of bounds */
@@ -1632,7 +1628,7 @@ vl_sift_calc_keypoint_orientations (VlSiftFilt *f,
       /* limit to a circular window */
       if (r2 >= W*W + 0.6) continue ;
 
-      wgt  = fast_expn (f, r2 / (2*sigmaw*sigmaw)) ;
+      wgt  = fast_expn (r2 / (2*sigmaw*sigmaw)) ;
       mod  = *(pt + xs*xo + ys*yo    ) ;
       ang  = *(pt + xs*xo + ys*yo + 1) ;
       fbin = nbins * ang / (2 * VL_PI) ;
@@ -1721,43 +1717,47 @@ normalize_histogram
   return norm;
 }
 
-typedef struct _VlSiftRawDescriptorSample {
-  vl_sift_pix win, rbinx, rbiny ;
-  int binx, biny ;
-} VlSiftRawDescriptorSample ;
+/** ------------------------------------------------------------------
+ ** @brief Run the SIFT descriptor on raw data
+ **
+ ** @param f        SIFT filter.
+ ** @param grad     image gradients.
+ ** @param descr    SIFT descriptor (output).
+ ** @param width    image width.
+ ** @param height   image height.
+ ** @param x        keypoint x coordinate.
+ ** @param y        keypoint y coordinate.
+ ** @param sigma    keypoint scale.
+ ** @param angle0   keypoint orientation.
+ **
+ ** The function runs the SIFT descriptor on raw data. Here @a image
+ ** is a 2 x @a width x @a height array (by convention, the memory
+ ** layout is a s such the first index is the fastest varying
+ ** one). The first @a width x @a height layer of the array contains
+ ** the gradient magnitude and the second the gradient angle (in
+ ** radians, between 0 and @f$ 2\pi @f$). @a x, @a y and @a sigma give
+ ** the keypoint center and scale respectively.
+ **
+ ** In order to be equivalent to a standard SIFT descriptor the image
+ ** gradient must be computed at a smoothing level equal to the scale
+ ** of the keypoint. In practice, the actual SIFT algorithm makes the
+ ** following additional approximation, which influence the result:
+ **
+ ** - Scale is discretized in @c S levels.
+ ** - The image is downsampled once for each octave (if you do this,
+ **   the parameters @a x, @a y and @a sigma must be
+ **   scaled too).
+ **/
 
-struct _VlSiftRawDescriptorGeometry {
-  int width, height, xi, yi, radius, rounding_mode ;
-  double x, y, sigma, angle0, magnif, windowSize ;
-  double expn_tab[EXPN_SZ + 1] ;
-  VlSiftRawDescriptorSample *samples ;
-} ;
-
-VL_INLINE void
-_vl_sift_raw_descriptor_sample(VlSiftFilt const *f,
-                               vl_sift_pix dx, vl_sift_pix dy,
-                               double ct0, double st0, double SBP,
-                               VlSiftRawDescriptorSample *sample)
-{
-  vl_sift_pix nx = ( ct0 * dx + st0 * dy) / SBP ;
-  vl_sift_pix ny = (-st0 * dx + ct0 * dy) / SBP ;
-  vl_sift_pix const wsigma = f->windowSize ;
-  sample->win = fast_expn(f, (nx*nx + ny*ny)/(2.0 * wsigma * wsigma)) ;
-  sample->binx = (int)vl_floor_f(nx - 0.5) ;
-  sample->biny = (int)vl_floor_f(ny - 0.5) ;
-  sample->rbinx = nx - (sample->binx + 0.5) ;
-  sample->rbiny = ny - (sample->biny + 0.5) ;
-}
-
-static void
-_vl_sift_calc_raw_descriptor (VlSiftFilt const *f,
+VL_EXPORT
+void
+vl_sift_calc_raw_descriptor (VlSiftFilt const *f,
                              vl_sift_pix const* grad,
                              vl_sift_pix *descr,
                              int width, int height,
                              double x, double y,
                              double sigma,
-                             double angle0,
-                             VlSiftRawDescriptorGeometry const *geometry)
+                             double angle0)
 {
   double const magnif = f-> magnif ;
 
@@ -1766,13 +1766,13 @@ _vl_sift_calc_raw_descriptor (VlSiftFilt const *f,
   int const    xo     = 2 ;         /* x-stride */
   int const    yo     = 2 * w ;     /* y-stride */
 
-  int          xi     = geometry ? geometry->xi : (int) (x + 0.5) ;
-  int          yi     = geometry ? geometry->yi : (int) (y + 0.5) ;
+  int          xi     = (int) (x + 0.5) ;
+  int          yi     = (int) (y + 0.5) ;
 
   double const st0    = sin (angle0) ;
   double const ct0    = cos (angle0) ;
   double const SBP    = magnif * sigma + VL_EPSILON_D ;
-  int    const W      = geometry ? geometry->radius : floor
+  int    const W      = floor
     (sqrt(2.0) * SBP * (NBP + 1) / 2.0 + 0.5) ;
 
   int const binto = 1 ;          /* bin theta-stride */
@@ -1780,7 +1780,6 @@ _vl_sift_calc_raw_descriptor (VlSiftFilt const *f,
   int const binxo = NBO ;        /* bin x-stride */
 
   int bin, dxi, dyi ;
-  vl_size sample_index = 0 ;
   vl_sift_pix const *pt ;
   vl_sift_pix       *dpt ;
 
@@ -1822,21 +1821,27 @@ _vl_sift_calc_raw_descriptor (VlSiftFilt const *f,
       vl_sift_pix dx = xi + dxi - x;
       vl_sift_pix dy = yi + dyi - y;
 
-      VlSiftRawDescriptorSample local ;
-      VlSiftRawDescriptorSample const *sample ;
-      if (geometry) {
-        sample = geometry->samples + sample_index++ ;
-      } else {
-        _vl_sift_raw_descriptor_sample(f, dx, dy, ct0, st0, SBP, &local) ;
-        sample = &local ;
-      }
+      /* get the displacement normalized w.r.t. the keypoint
+         orientation and extension */
+      vl_sift_pix nx = ( ct0 * dx + st0 * dy) / SBP ;
+      vl_sift_pix ny = (-st0 * dx + ct0 * dy) / SBP ;
       vl_sift_pix nt = NBO * theta / (2 * VL_PI) ;
-      vl_sift_pix win = sample->win ;
-      int binx = sample->binx ;
-      int biny = sample->biny ;
+
+      /* Get the Gaussian weight of the sample. The Gaussian window
+       * has a standard deviation equal to NBP/2. Note that dx and dy
+       * are in the normalized frame, so that -NBP/2 <= dx <=
+       * NBP/2. */
+      vl_sift_pix const wsigma = f->windowSize ;
+      vl_sift_pix win = fast_expn
+        ((nx*nx + ny*ny)/(2.0 * wsigma * wsigma)) ;
+
+      /* The sample will be distributed in 8 adjacent bins.
+         We start from the ``lower-left'' bin. */
+      int         binx = (int)vl_floor_f (nx - 0.5) ;
+      int         biny = (int)vl_floor_f (ny - 0.5) ;
       int         bint = (int)vl_floor_f (nt) ;
-      vl_sift_pix rbinx = sample->rbinx ;
-      vl_sift_pix rbiny = sample->rbiny ;
+      vl_sift_pix rbinx = nx - (binx + 0.5) ;
+      vl_sift_pix rbiny = ny - (biny + 0.5) ;
       vl_sift_pix rbint = nt - bint ;
       int         dbinx ;
       int         dbiny ;
@@ -1895,143 +1900,6 @@ _vl_sift_calc_raw_descriptor (VlSiftFilt const *f,
       normalize_histogram (descr, descr + NBO*NBP*NBP) ;
     }
   }
-}
-
-/** ------------------------------------------------------------------
- ** @brief Run the SIFT descriptor on raw data
- **
- ** @param f        SIFT filter.
- ** @param grad     image gradients.
- ** @param descr    SIFT descriptor (output).
- ** @param width    image width.
- ** @param height   image height.
- ** @param x        keypoint x coordinate.
- ** @param y        keypoint y coordinate.
- ** @param sigma    keypoint scale.
- ** @param angle0   keypoint orientation.
- **
- ** The function runs the SIFT descriptor on raw data. Here @a image
- ** is a 2 x @a width x @a height array (by convention, the memory
- ** layout is a s such the first index is the fastest varying
- ** one). The first @a width x @a height layer of the array contains
- ** the gradient magnitude and the second the gradient angle (in
- ** radians, between 0 and @f$ 2\pi @f$). @a x, @a y and @a sigma give
- ** the keypoint center and scale respectively.
- **
- ** In order to be equivalent to a standard SIFT descriptor the image
- ** gradient must be computed at a smoothing level equal to the scale
- ** of the keypoint. In practice, the actual SIFT algorithm makes the
- ** following additional approximation, which influence the result:
- **
- ** - Scale is discretized in @c S levels.
- ** - The image is downsampled once for each octave (if you do this,
- **   the parameters @a x, @a y and @a sigma must be
- **   scaled too).
- **/
-
-VL_EXPORT
-void
-vl_sift_calc_raw_descriptor (VlSiftFilt const *f,
-                             vl_sift_pix const* grad,
-                             vl_sift_pix *descr,
-                             int width, int height,
-                             double x, double y,
-                             double sigma,
-                             double angle0)
-{
-  _vl_sift_calc_raw_descriptor(f, grad, descr, width, height,
-                               x, y, sigma, angle0, NULL) ;
-}
-
-/** @brief Prepare reusable spatial geometry for raw descriptors.
- ** @return Owned geometry, or NULL on allocation failure or unsupported geometry.
- **
- ** Geometry is independent of the gradient samples. The original arithmetic and
- ** raster order are retained. Calls fall back to the ordinary implementation if
- ** filter magnification, window, table, or rounding mode changes. Floating-point
- ** exception flags and enabled-trap timing are not part of this API's contract.
- ** Other floating-point control modes must remain unchanged between preparation
- ** and evaluation. Cached raster bounds are used together with cached samples.
- **/
-VL_EXPORT VlSiftRawDescriptorGeometry *
-vl_sift_prepare_raw_descriptor(VlSiftFilt const *f, int width, int height,
-                               double x, double y, double sigma, double angle0)
-{
-  VlSiftRawDescriptorGeometry *geometry ;
-  vl_size count, index = 0 ;
-  int xi, yi, W, dxi, dyi, xmin, xmax, ymin, ymax, rounding_mode ;
-  double SBP, radius, ct0, st0, maxdx, maxdy ;
-  if (width <= 0 || height <= 1 ||
-      (vl_size)width > (vl_size)INT_MAX / 2 / (vl_size)height ||
-      !isfinite(x) || !isfinite(y) || !isfinite(sigma) ||
-      !isfinite(angle0) || !isfinite(f->magnif) || !isfinite(f->windowSize) ||
-      x < 0 || x > width - 1 || y < 0 || y >= height - 1 ||
-      sigma <= 0 || f->magnif <= 0 || f->windowSize <= 0 ||
-      !isfinite((vl_sift_pix)f->windowSize) || (vl_sift_pix)f->windowSize <= 0)
-    return NULL ;
-  SBP = f->magnif * sigma + VL_EPSILON_D ;
-  radius = floor(sqrt(2.0) * SBP * (NBP + 1) / 2.0 + 0.5) ;
-  if (!isfinite(radius) || radius > INT_MAX - 1) return NULL ;
-  rounding_mode = fegetround() ;
-  if (rounding_mode == -1) return NULL ;
-  W = (int)radius ;
-  xi = (int)(x + 0.5) ; yi = (int)(y + 0.5) ;
-  xmin = VL_MAX(-W, -xi) ; xmax = VL_MIN(W, width - xi - 1) ;
-  ymin = VL_MAX(-W, -yi) ; ymax = VL_MIN(W, height - yi - 1) ;
-  maxdx = VL_MAX(fabs(xi + xmin - x), fabs(xi + xmax - x)) ;
-  maxdy = VL_MAX(fabs(yi + ymin - y), fabs(yi + ymax - y)) ;
-  /* Keep normalized coordinates representable before integer bin conversion. */
-  if ((maxdx + maxdy) / SBP >= INT_MAX / 2) return NULL ;
-  count = (vl_size)(xmax - xmin + 1) * (vl_size)(ymax - ymin + 1) ;
-  if (count > ((vl_size)-1 - sizeof(*geometry)) / sizeof(*geometry->samples))
-    return NULL ;
-  geometry = vl_malloc(sizeof(*geometry) + count * sizeof(*geometry->samples)) ;
-  if (!geometry) return NULL ;
-  geometry->samples = (VlSiftRawDescriptorSample *)(geometry + 1) ;
-  geometry->width = width ; geometry->height = height ;
-  geometry->xi = xi ; geometry->yi = yi ; geometry->radius = W ;
-  geometry->x = x ; geometry->y = y ; geometry->sigma = sigma ;
-  geometry->angle0 = angle0 ; geometry->magnif = f->magnif ;
-  geometry->windowSize = f->windowSize ; geometry->rounding_mode = rounding_mode ;
-  /* Both arrays have the same extent; retain their exact representation. */
-  /* NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling) */
-  memcpy(geometry->expn_tab, f->expn_tab, sizeof(geometry->expn_tab)) ;
-  ct0 = cos(angle0) ; st0 = sin(angle0) ;
-  for (dyi = ymin ; dyi <= ymax ; ++dyi) {
-    for (dxi = xmin ; dxi <= xmax ; ++dxi) {
-      vl_sift_pix dx = xi + dxi - x ;
-      vl_sift_pix dy = yi + dyi - y ;
-      _vl_sift_raw_descriptor_sample(
-        f, dx, dy, ct0, st0, SBP, geometry->samples + index++) ;
-    }
-  }
-  return geometry ;
-}
-
-VL_EXPORT void
-vl_sift_delete_raw_descriptor_geometry(VlSiftRawDescriptorGeometry *geometry)
-{
-  vl_free(geometry) ;
-}
-
-/** @brief Evaluate with prepared geometry and a live normalization threshold.
- ** @a geometry must be a successful preparation result. Gradients retain the
- ** ordinary interleaved magnitude/orientation layout and descriptor has 128 floats.
- **/
-VL_EXPORT void
-vl_sift_calc_raw_descriptor_prepared(VlSiftFilt const *f,
-                                     VlSiftRawDescriptorGeometry const *geometry,
-                                     vl_sift_pix const *grad, vl_sift_pix *descr)
-{
-  vl_bool matches = f->magnif == geometry->magnif &&
-    f->windowSize == geometry->windowSize &&
-    fegetround() == geometry->rounding_mode &&
-    /* Conservative invalidation compares bytes, not numerical equality. */
-    /* NOLINTNEXTLINE(bugprone-suspicious-memory-comparison) */
-    memcmp(f->expn_tab, geometry->expn_tab, sizeof(geometry->expn_tab)) == 0 ;
-  _vl_sift_calc_raw_descriptor(f, grad, descr, geometry->width, geometry->height,
-    geometry->x, geometry->y, geometry->sigma, geometry->angle0,
-    matches ? geometry : NULL) ;
 }
 
 /** ------------------------------------------------------------------
@@ -2104,10 +1972,8 @@ vl_sift_calc_keypoint_descriptor (VlSiftFilt *f,
   vl_sift_pix const *pt ;
   vl_sift_pix       *dpt ;
 
-  /* Enforce the gradient geometry requirement before checking bounds. */
-  if(w     <  2               ||
-     h     <  2               ||
-     k->o  != f->o_cur        ||
+  /* check bounds */
+  if(k->o  != f->o_cur        ||
      xi    <  0               ||
      xi    >= w               ||
      yi    <  0               ||
@@ -2143,6 +2009,11 @@ vl_sift_calc_keypoint_descriptor (VlSiftFilt *f,
     for(dxi =  VL_MAX (- W, 1 - xi    ) ;
         dxi <= VL_MIN (+ W, w - xi - 2) ; ++ dxi) {
 
+      /* retrieve */
+      vl_sift_pix mod   = *( pt + dxi*xo + dyi*yo + 0 ) ;
+      vl_sift_pix angle = *( pt + dxi*xo + dyi*yo + 1 ) ;
+      vl_sift_pix theta = vl_mod_2pi_f (angle - angle0) ;
+
       /* fractional displacement */
       vl_sift_pix dx = xi + dxi - x;
       vl_sift_pix dy = yi + dyi - y;
@@ -2151,21 +2022,6 @@ vl_sift_calc_keypoint_descriptor (VlSiftFilt *f,
          orientation and extension */
       vl_sift_pix nx = ( ct0 * dx + st0 * dy) / SBP ;
       vl_sift_pix ny = (-st0 * dx + ct0 * dy) / SBP ;
-      int         binx = (int)vl_floor_f (nx - 0.5) ;
-      int         biny = (int)vl_floor_f (ny - 0.5) ;
-
-      /* A neighbor b+d, d in {0,1}, can enter [-NBP/2,NBP/2) only
-         when -NBP/2-1 <= b < NBP/2. Reject only pixels for which
-         the original eight updates all fail their spatial bounds. */
-      if (binx < -(NBP/2) - 1 || binx >= (NBP/2) ||
-          biny < -(NBP/2) - 1 || biny >= (NBP/2)) {
-        continue ;
-      }
-
-      /* Retrieve gradient/orientation only for retained spatial samples. */
-      vl_sift_pix mod   = *( pt + dxi*xo + dyi*yo + 0 ) ;
-      vl_sift_pix angle = *( pt + dxi*xo + dyi*yo + 1 ) ;
-      vl_sift_pix theta = vl_mod_2pi_f (angle - angle0) ;
       vl_sift_pix nt = NBO * theta / (2 * VL_PI) ;
 
       /* Get the Gaussian weight of the sample. The Gaussian window
@@ -2174,10 +2030,12 @@ vl_sift_calc_keypoint_descriptor (VlSiftFilt *f,
        * NBP/2. */
       vl_sift_pix const wsigma = f->windowSize ;
       vl_sift_pix win = fast_expn
-        (f, (nx*nx + ny*ny)/(2.0 * wsigma * wsigma)) ;
+        ((nx*nx + ny*ny)/(2.0 * wsigma * wsigma)) ;
 
       /* The sample will be distributed in 8 adjacent bins.
          We start from the ``lower-left'' bin. */
+      int         binx = (int)vl_floor_f (nx - 0.5) ;
+      int         biny = (int)vl_floor_f (ny - 0.5) ;
       int         bint = (int)vl_floor_f (nt) ;
       vl_sift_pix rbinx = nx - (binx + 0.5) ;
       vl_sift_pix rbiny = ny - (biny + 0.5) ;

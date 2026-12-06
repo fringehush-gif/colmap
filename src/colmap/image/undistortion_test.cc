@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
+#include <limits>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -64,8 +66,11 @@ TEST(UndistortCamera, Nominal) {
 
   distorted_camera =
       Camera::CreateFromModelId(1, CameraModelId::kSimpleRadial, 1, 1, 1);
+  distorted_camera.source = CameraSource::USER;
   undistorted_camera = UndistortCamera(options, distorted_camera);
   EXPECT_EQ(undistorted_camera.ModelName(), "PINHOLE");
+  EXPECT_EQ(undistorted_camera.camera_id, distorted_camera.camera_id);
+  EXPECT_EQ(undistorted_camera.source, CameraSource::USER);
   EXPECT_EQ(undistorted_camera.FocalLengthX(), 1);
   EXPECT_EQ(undistorted_camera.FocalLengthY(), 1);
   EXPECT_EQ(undistorted_camera.width, 1);
@@ -113,107 +118,38 @@ TEST(UndistortCamera, Nominal) {
   cropped_camera.height = 60;
   cropped_camera.SetPrincipalPointX(40);
   cropped_camera.SetPrincipalPointY(30);
-  options.roi_min_x = options.roi_min_y = 0.0;
-  options.roi_max_x = options.roi_max_y = 1.0;
+  options.roi_min_x = options.roi_min_y = 0;
+  options.roi_max_x = options.roi_max_y = 1;
   const Camera expected_camera = UndistortCamera(options, cropped_camera);
   EXPECT_EQ(undistorted_camera.width, expected_camera.width);
   EXPECT_EQ(undistorted_camera.height, expected_camera.height);
-  EXPECT_EQ(undistorted_camera.PrincipalPointX(),
-            expected_camera.PrincipalPointX());
-  EXPECT_EQ(undistorted_camera.PrincipalPointY(),
-            expected_camera.PrincipalPointY());
+  EXPECT_EQ(undistorted_camera.params, expected_camera.params);
 }
 
-TEST(UndistortCamera, PinholeRegionOfInterest) {
-  UndistortCameraOptions options;
-  options.roi_min_x = 0.1;
-  options.roi_min_y = 0.2;
-  options.roi_max_x = 0.9;
-  options.roi_max_y = 0.8;
-  for (const CameraModelId model :
-       {CameraModelId::kSimplePinhole, CameraModelId::kPinhole}) {
-    const Camera camera = Camera::CreateFromModelId(1, model, 100, 100, 100);
-    const Camera cropped = UndistortCamera(options, camera);
-    EXPECT_EQ(cropped.width, 80);
-    EXPECT_EQ(cropped.height, 60);
-    EXPECT_EQ(cropped.PrincipalPointX(), 40);
-    EXPECT_EQ(cropped.PrincipalPointY(), 30);
-    EXPECT_EQ(cropped.FocalLengthX(), 100);
-    EXPECT_EQ(cropped.FocalLengthY(), 100);
-  }
-}
-
-TEST(UndistortCamera, RegionOfInterestRoundingAndSizeLimit) {
-  const Camera camera =
-      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 100, 100, 100);
-  UndistortCameraOptions options;
-  options.roi_min_x = 0.1;
-  options.roi_min_y = 0.2;
-  options.roi_max_x = 0.9;
-  options.roi_max_y = 0.8;
-  options.max_image_size = 40;
-  const Camera limited = UndistortCamera(options, camera);
-  EXPECT_EQ(limited.width, 40);
-  EXPECT_EQ(limited.height, 30);
-  EXPECT_EQ(limited.FocalLengthX(), 50);
-  EXPECT_EQ(limited.FocalLengthY(), 50);
-  EXPECT_EQ(limited.PrincipalPointX(), 20);
-  EXPECT_EQ(limited.PrincipalPointY(), 15);
-
-  // Crops need not include the principal point.
-  options.max_image_size = -1;
-  options.roi_min_x = options.roi_min_y = 0.8;
-  options.roi_max_x = options.roi_max_y = 0.9;
-  const Camera off_center = UndistortCamera(options, camera);
-  EXPECT_EQ(off_center.width, 10);
-  EXPECT_EQ(off_center.height, 10);
-  EXPECT_EQ(off_center.PrincipalPointX(), -30);
-  EXPECT_EQ(off_center.PrincipalPointY(), -30);
-
-  // A positive normalized crop that rounds to one pixel boundary stays
-  // nonempty.
-  options.roi_min_x = options.roi_min_y = 0.501;
-  options.roi_max_x = options.roi_max_y = 0.502;
-  const Camera tiny = UndistortCamera(options, camera);
-  EXPECT_EQ(tiny.width, 1);
-  EXPECT_EQ(tiny.height, 1);
-  EXPECT_EQ(tiny.PrincipalPointX(), 0);
-  EXPECT_EQ(tiny.PrincipalPointY(), 0);
-}
-
-TEST(UndistortCamera, RegionOfInterestMatchesVirtualCrop) {
-  for (const CameraModelId model : {CameraModelId::kSimpleRadial,
-                                    CameraModelId::kOpenCVFisheye,
-                                    CameraModelId::kSimpleFisheye}) {
-    Camera camera = Camera::CreateFromModelId(1, model, 400, 400, 300);
-    if (!camera.ExtraParamsIdxs().empty()) {
-      camera.params[camera.ExtraParamsIdxs()[0]] = 0.05;
+TEST(UndistortCamera, RegionOfInterest) {
+  for (const auto model_id :
+       {CameraModelId::kPinhole, CameraModelId::kSimpleRadial}) {
+    Camera camera = Camera::CreateFromModelId(1, model_id, 100, 100, 80);
+    if (model_id == CameraModelId::kSimpleRadial) {
+      camera.params[3] = 0.2;
     }
-    camera.SetPrincipalPointX(210);
-    camera.SetPrincipalPointY(130);
-    Camera cropped = camera;
-    cropped.width = 280;
-    cropped.height = 210;
-    cropped.SetPrincipalPointX(170);
-    cropped.SetPrincipalPointY(70);
-    for (const double blank_pixels : {0.0, 1.0}) {
-      UndistortCameraOptions options;
-      options.blank_pixels = blank_pixels;
-      options.roi_min_x = 0.1;
-      options.roi_min_y = 0.2;
-      options.roi_max_x = 0.8;
-      options.roi_max_y = 0.9;
-      const Camera actual = UndistortCamera(options, camera);
-      options.roi_min_x = options.roi_min_y = 0.0;
-      options.roi_max_x = options.roi_max_y = 1.0;
-      const Camera expected = UndistortCamera(options, cropped);
-      EXPECT_EQ(actual.width, expected.width);
-      EXPECT_EQ(actual.height, expected.height);
-      EXPECT_NEAR(actual.PrincipalPointX(), expected.PrincipalPointX(), 1e-10);
-      EXPECT_NEAR(actual.PrincipalPointY(), expected.PrincipalPointY(), 1e-10);
-      EXPECT_EQ(actual.FocalLengthX(), expected.FocalLengthX());
-      EXPECT_EQ(actual.FocalLengthY(), expected.FocalLengthY());
-    }
+    // Oracle: crop first, then undistort.
+    Camera cropped_camera = camera;
+    cropped_camera.width = 60;
+    cropped_camera.height = 56;
+    cropped_camera.SetPrincipalPointX(camera.PrincipalPointX() - 20);
+    cropped_camera.SetPrincipalPointY(camera.PrincipalPointY() - 8);
+    UndistortCameraOptions options;
+    const Camera expected = UndistortCamera(options, cropped_camera);
+    options.roi_min_x = 0.2;
+    options.roi_min_y = 0.1;
+    options.roi_max_x = options.roi_max_y = 0.8;
+    const Camera actual = UndistortCamera(options, camera);
+    EXPECT_EQ(actual.width, expected.width);
+    EXPECT_EQ(actual.height, expected.height);
+    EXPECT_THAT(
+        actual.params,
+        testing::Pointwise(testing::DoubleNear(1e-12), expected.params));
   }
 }
 
@@ -252,6 +188,47 @@ TEST(UndistortCamera, MaxCamPointNorm) {
   // max_cam_point_norm = 0 is invalid (would skip every sample).
   options.max_cam_point_norm = 0;
   EXPECT_ANY_THROW(UndistortCamera(options, distorted_camera));
+}
+
+TEST(UndistortCamera, TargetCamera) {
+  Camera distorted_camera =
+      Camera::CreateFromModelId(1, CameraModelId::kSimpleRadial, 100, 100, 100);
+  distorted_camera.params[3] = 0.5;
+
+  UndistortCameraOptions options;
+  options.target_camera =
+      Camera::CreateFromModelId(2, CameraModelId::kPinhole, 50, 60, 40);
+  const Camera undistorted_camera = UndistortCamera(options, distorted_camera);
+  EXPECT_EQ(undistorted_camera.camera_id, 1);
+  EXPECT_EQ(undistorted_camera.model_id, CameraModelId::kPinhole);
+  EXPECT_EQ(undistorted_camera.width, 60);
+  EXPECT_EQ(undistorted_camera.height, 40);
+  EXPECT_EQ(undistorted_camera.params, options.target_camera->params);
+
+  // The target camera must be a PINHOLE camera.
+  options.target_camera = distorted_camera;
+  EXPECT_ANY_THROW(UndistortCamera(options, distorted_camera));
+  options.target_camera =
+      Camera::CreateFromModelId(2, CameraModelId::kSimplePinhole, 50, 60, 40);
+  EXPECT_ANY_THROW(UndistortCamera(options, distorted_camera));
+
+  // The target camera must have a valid size and parameters.
+  const Camera valid_target_camera =
+      Camera::CreateFromModelId(2, CameraModelId::kPinhole, 50, 60, 40);
+  for (const auto& invalidate : std::vector<std::function<void(Camera&)>>{
+           [](Camera& camera) { camera.width = 0; },
+           [](Camera& camera) { camera.height = 0; },
+           [](Camera& camera) { camera.params.pop_back(); },
+           [](Camera& camera) {
+             camera.params[2] = std::numeric_limits<double>::quiet_NaN();
+           },
+           [](Camera& camera) { camera.params[0] = 0; },
+           [](Camera& camera) { camera.params[1] = -50; },
+       }) {
+    options.target_camera = valid_target_camera;
+    invalidate(*options.target_camera);
+    EXPECT_ANY_THROW(UndistortCamera(options, distorted_camera));
+  }
 }
 
 TEST(UndistortCamera, BlankPixels) {
@@ -397,41 +374,60 @@ TEST(UndistortReconstruction, Nominal) {
 
   Camera camera = Camera::CreateFromModelId(1, CameraModelId::kOpenCV, 1, 1, 1);
   camera.params[4] = 1.0;
-  reconstruction.AddCamera(camera);
-  Rig rig;
-  rig.SetRigId(1);
-  rig.AddRefSensor(sensor_t(SensorType::CAMERA, 1));
-  reconstruction.AddRig(rig);
+  reconstruction.AddCameraWithTrivialRig(camera);
 
   for (image_t image_id = 1; image_id <= kNumImages; ++image_id) {
-    Frame frame;
-    frame.SetRigId(1);
-    frame.SetFrameId(image_id);
-    frame.SetRigFromWorld(Rigid3d());
     Image image;
     image.SetImageId(image_id);
     image.SetCameraId(1);
-    image.SetFrameId(frame.FrameId());
     image.SetName("image" + std::to_string(image_id));
     image.SetPoints2D(
         std::vector<Eigen::Vector2d>(kNumPoints2D, Eigen::Vector2d::Ones()));
-    frame.AddDataId(image.DataId());
-    reconstruction.AddFrame(frame);
-    reconstruction.AddImage(image);
-    reconstruction.RegisterFrame(frame.FrameId());
+    reconstruction.AddImageWithTrivialFrame(image, Rigid3d());
   }
 
   UndistortCameraOptions options;
   UndistortReconstruction(options, &reconstruction);
   for (const auto& camera : reconstruction.Cameras()) {
     EXPECT_EQ(camera.second.ModelName(), "PINHOLE");
+    EXPECT_EQ(camera.second.camera_id, camera.first);
   }
+  // Copying requires valid camera IDs to reconnect images to cameras.
+  const Reconstruction copy = reconstruction;
 
   for (const auto& image : reconstruction.Images()) {
     for (const auto& point2D : image.second.Points2D()) {
       EXPECT_NE(point2D.xy, Eigen::Vector2d::Ones());
     }
   }
+}
+
+TEST(UndistortReconstruction, UndistortsZeroDistortionFisheyeCameras) {
+  Reconstruction reconstruction;
+
+  // SIMPLE_FISHEYE has no distortion parameters, but its projection is still
+  // non-linear and must be converted to a pinhole camera.
+  const Camera distorted_camera = Camera::CreateFromModelId(
+      1, CameraModelId::kSimpleFisheye, 100, 200, 200);
+  reconstruction.AddCameraWithTrivialRig(distorted_camera);
+  // Off-axis observation, where fisheye and pinhole projections differ.
+  const Eigen::Vector2d point_xy(160, 70);
+  Image image;
+  image.SetImageId(1);
+  image.SetCameraId(1);
+  image.SetName("image1");
+  image.SetPoints2D({point_xy});
+  reconstruction.AddImageWithTrivialFrame(image, Rigid3d());
+
+  UndistortReconstruction(UndistortCameraOptions(), &reconstruction);
+
+  // The observation is rewritten so that it keeps its viewing ray.
+  const Camera& undistorted_camera = reconstruction.Camera(1);
+  EXPECT_EQ(undistorted_camera.model_id, CameraModelId::kPinhole);
+  EXPECT_THAT(
+      undistorted_camera.CamFromImg(reconstruction.Image(1).Point2D(0).xy)
+          .value(),
+      EigenMatrixNear(distorted_camera.CamFromImg(point_xy).value(), 1e-6));
 }
 
 TEST(UndistortReconstruction, RescalesAlreadyUndistortedCameras) {
@@ -444,64 +440,16 @@ TEST(UndistortReconstruction, RescalesAlreadyUndistortedCameras) {
   Camera camera =
       Camera::CreateFromModelId(1, CameraModelId::kPinhole, 100, 100, 100);
   ASSERT_TRUE(camera.IsUndistorted());
-  reconstruction.AddCamera(camera);
-  Rig rig;
-  rig.SetRigId(1);
-  rig.AddRefSensor(sensor_t(SensorType::CAMERA, 1));
-  reconstruction.AddRig(rig);
+  reconstruction.AddCameraWithTrivialRig(camera);
 
   const Eigen::Vector2d point_xy(60, 40);
   for (image_t image_id = 1; image_id <= kNumImages; ++image_id) {
-    Frame frame;
-    frame.SetRigId(1);
-    frame.SetFrameId(image_id);
-    frame.SetRigFromWorld(Rigid3d());
     Image image;
     image.SetImageId(image_id);
     image.SetCameraId(1);
-    image.SetFrameId(frame.FrameId());
     image.SetName("image" + std::to_string(image_id));
     image.SetPoints2D(std::vector<Eigen::Vector2d>(1, point_xy));
-    frame.AddDataId(image.DataId());
-    reconstruction.AddFrame(frame);
-    reconstruction.AddImage(image);
-    reconstruction.RegisterFrame(frame.FrameId());
-  }
-
-  Reconstruction unchanged = reconstruction;
-  UndistortReconstruction(UndistortCameraOptions(), &unchanged);
-  EXPECT_EQ(unchanged.Camera(1).width, 100);
-  EXPECT_EQ(unchanged.Camera(1).height, 100);
-  ASSERT_EQ(unchanged.NumImages(), kNumImages);
-  for (const auto& [image_id, image] : unchanged.Images()) {
-    ASSERT_EQ(image.NumPoints2D(), 1);
-    EXPECT_THAT(image.Point2D(0).xy, EigenMatrixNear(point_xy, 1e-10));
-  }
-
-  Reconstruction cropped = reconstruction;
-  // The crop shifts every observation, including those outside its bounds.
-  // It does not remove observations or filter tracks.
-  for (const auto& [image_id, image] : reconstruction.Images()) {
-    cropped.Image(image_id).SetPoints2D(
-        std::vector<Eigen::Vector2d>{point_xy, Eigen::Vector2d(0, 5)});
-  }
-  UndistortCameraOptions roi_options;
-  roi_options.roi_min_x = 0.1;
-  roi_options.roi_min_y = 0.2;
-  roi_options.roi_max_x = 0.9;
-  roi_options.roi_max_y = 0.8;
-  UndistortReconstruction(roi_options, &cropped);
-  EXPECT_EQ(cropped.Camera(1).width, 80);
-  EXPECT_EQ(cropped.Camera(1).height, 60);
-  EXPECT_EQ(cropped.Camera(1).PrincipalPointX(), 40);
-  EXPECT_EQ(cropped.Camera(1).PrincipalPointY(), 30);
-  ASSERT_EQ(cropped.NumImages(), kNumImages);
-  for (const auto& [image_id, image] : cropped.Images()) {
-    ASSERT_EQ(image.NumPoints2D(), 2);
-    EXPECT_THAT(image.Point2D(0).xy,
-                EigenMatrixNear(Eigen::Vector2d(50, 20), 1e-10));
-    EXPECT_THAT(image.Point2D(1).xy,
-                EigenMatrixNear(Eigen::Vector2d(-10, -15), 1e-10));
+    reconstruction.AddImageWithTrivialFrame(image, Rigid3d());
   }
 
   UndistortCameraOptions options;
@@ -528,6 +476,80 @@ TEST(UndistortReconstruction, RescalesAlreadyUndistortedCameras) {
   }
 }
 
+TEST(IsUndistortionNoOp, Nominal) {
+  const Camera undistorted_camera =
+      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 100, 100, 100);
+  Camera distorted_camera =
+      Camera::CreateFromModelId(1, CameraModelId::kSimpleRadial, 100, 100, 100);
+  distorted_camera.params[3] = 0.5;
+  const Camera spherical_camera = Camera::CreateFromModelId(
+      1, CameraModelId::kEquirectangular, /*focal_length=*/0.0, 100, 50);
+
+  UndistortCameraOptions options;
+  EXPECT_TRUE(IsUndistortionNoOp(options, undistorted_camera));
+  EXPECT_FALSE(IsUndistortionNoOp(options, distorted_camera));
+  EXPECT_TRUE(IsUndistortionNoOp(options, spherical_camera));
+  distorted_camera.params[3] = 0;
+  EXPECT_TRUE(IsUndistortionNoOp(options, distorted_camera));
+
+  // Fisheye cameras are always undistorted, even with zero distortion.
+  for (const CameraModelId model_id : {CameraModelId::kSimpleFisheye,
+                                       CameraModelId::kFisheye,
+                                       CameraModelId::kOpenCVFisheye}) {
+    const Camera camera = Camera::CreateFromModelId(1, model_id, 100, 100, 100);
+    ASSERT_TRUE(camera.IsUndistorted());
+    EXPECT_FALSE(IsUndistortionNoOp(options, camera));
+  }
+
+  // A target camera only applies to perspective cameras.
+  options.target_camera =
+      Camera::CreateFromModelId(2, CameraModelId::kPinhole, 50, 60, 40);
+  EXPECT_FALSE(IsUndistortionNoOp(options, undistorted_camera));
+  EXPECT_TRUE(IsUndistortionNoOp(options, spherical_camera));
+
+  options.target_camera.reset();
+
+  // A cropped ROI only applies to perspective cameras.
+  options.roi_min_x = 0.1;
+  EXPECT_FALSE(IsUndistortionNoOp(options, undistorted_camera));
+  EXPECT_TRUE(IsUndistortionNoOp(options, spherical_camera));
+  options.roi_min_x = 0.0;
+
+  // Rescaling applies to all cameras.
+  options.max_image_size = 50;
+  EXPECT_FALSE(IsUndistortionNoOp(options, undistorted_camera));
+  EXPECT_FALSE(IsUndistortionNoOp(options, spherical_camera));
+}
+
+TEST(UndistortReconstruction, TargetCamera) {
+  Reconstruction reconstruction;
+
+  // Already-undistorted cameras are also undistorted to the target camera.
+  const Camera camera =
+      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 100, 100, 100);
+  reconstruction.AddCameraWithTrivialRig(camera);
+  Image image;
+  image.SetImageId(1);
+  image.SetCameraId(1);
+  image.SetName("image1");
+  image.SetPoints2D(std::vector<Eigen::Vector2d>(1, Eigen::Vector2d(60, 40)));
+  reconstruction.AddImageWithTrivialFrame(image, Rigid3d());
+
+  UndistortCameraOptions options;
+  options.target_camera =
+      Camera::CreateFromModelId(2, CameraModelId::kPinhole, 50, 60, 40);
+  UndistortReconstruction(options, &reconstruction);
+
+  const Camera& undistorted_camera = reconstruction.Camera(1);
+  EXPECT_EQ(undistorted_camera.width, 60);
+  EXPECT_EQ(undistorted_camera.height, 40);
+  EXPECT_EQ(undistorted_camera.params, options.target_camera->params);
+  // (60, 40) maps to normalized (0.1, -0.1) and then to
+  // (0.1 * 50 + 30, -0.1 * 50 + 20) = (35, 15).
+  EXPECT_THAT(reconstruction.Image(1).Point2D(0).xy,
+              EigenMatrixNear(Eigen::Vector2d(35, 15), 1e-6));
+}
+
 TEST(UndistortReconstruction, RescalesSphericalCameras) {
   constexpr size_t kNumImages = 3;
 
@@ -539,11 +561,7 @@ TEST(UndistortReconstruction, RescalesSphericalCameras) {
   Camera camera = Camera::CreateFromModelId(
       1, CameraModelId::kEquirectangular, /*focal_length=*/0.0, 1000, 500);
   ASSERT_TRUE(camera.IsSpherical());
-  reconstruction.AddCamera(camera);
-  Rig rig;
-  rig.SetRigId(1);
-  rig.AddRefSensor(sensor_t(SensorType::CAMERA, 1));
-  reconstruction.AddRig(rig);
+  reconstruction.AddCameraWithTrivialRig(camera);
 
   // A front-hemisphere pixel (azimuth 36 deg) and a back-hemisphere pixel
   // (azimuth -144 deg, behind the camera). The back-hemisphere observation has
@@ -552,35 +570,12 @@ TEST(UndistortReconstruction, RescalesSphericalCameras) {
   const std::vector<Eigen::Vector2d> points_xy = {Eigen::Vector2d(600, 200),
                                                   Eigen::Vector2d(100, 400)};
   for (image_t image_id = 1; image_id <= kNumImages; ++image_id) {
-    Frame frame;
-    frame.SetRigId(1);
-    frame.SetFrameId(image_id);
-    frame.SetRigFromWorld(Rigid3d());
     Image image;
     image.SetImageId(image_id);
     image.SetCameraId(1);
-    image.SetFrameId(frame.FrameId());
     image.SetName("image" + std::to_string(image_id));
     image.SetPoints2D(points_xy);
-    frame.AddDataId(image.DataId());
-    reconstruction.AddFrame(frame);
-    reconstruction.AddImage(image);
-    reconstruction.RegisterFrame(frame.FrameId());
-  }
-
-  Reconstruction unchanged = reconstruction;
-  UndistortCameraOptions roi_options;
-  roi_options.roi_min_x = roi_options.roi_min_y = 0.2;
-  roi_options.roi_max_x = roi_options.roi_max_y = 0.8;
-  UndistortReconstruction(roi_options, &unchanged);
-  EXPECT_EQ(unchanged.Camera(1), camera);
-  ASSERT_EQ(unchanged.NumImages(), kNumImages);
-  for (const auto& [image_id, image] : unchanged.Images()) {
-    ASSERT_EQ(image.NumPoints2D(), points_xy.size());
-    for (point2D_t idx = 0; idx < image.NumPoints2D(); ++idx) {
-      EXPECT_THAT(image.Point2D(idx).xy,
-                  EigenMatrixNear(points_xy[idx], 1e-10));
-    }
+    reconstruction.AddImageWithTrivialFrame(image, Rigid3d());
   }
 
   UndistortCameraOptions options;
@@ -730,83 +725,6 @@ TEST(RectifyAndUndistortStereoImages, Nominal) {
   EXPECT_EQ(undistorted_camera.height, undistorted_image1.Height());
   EXPECT_EQ(undistorted_image1.Width(), undistorted_image2.Width());
   EXPECT_EQ(undistorted_image1.Height(), undistorted_image2.Height());
-}
-
-TEST(RectifyAndUndistortStereoImages, PreservesMetadataAcrossWarpModes) {
-  const Camera camera =
-      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 100, 64, 64);
-  const Rigid3d cam2_from_cam1(Eigen::Quaterniond::Identity(),
-                               Eigen::Vector3d(1, 0, 0));
-  for (const bool as_rgb : {false, true}) {
-    Bitmap left(64, 64, as_rgb);
-    Bitmap right(64, 64, as_rgb);
-    left.Fill(BitmapColor<uint8_t>(73, 91, 115));
-    right.Fill(BitmapColor<uint8_t>(167, 153, 129));
-    left.SetMetaData("stereo-source", "left");
-    right.SetMetaData("stereo-source", "right");
-    for (const auto interpolation :
-         {WarpImageOptions::Interpolation::kNearestNeighbor,
-          WarpImageOptions::Interpolation::kBilinear}) {
-      for (const double direct_warp_min_scale : {0.0, 2.0}) {
-        UndistortCameraOptions options;
-        options.max_image_size = 32;
-        options.warp_options.interpolation = interpolation;
-        options.warp_options.direct_warp_min_scale = direct_warp_min_scale;
-        Bitmap rectified_left;
-        Bitmap rectified_right;
-        Camera rectified_camera;
-        Eigen::Matrix4d Q;
-        RectifyAndUndistortStereoImages(options,
-                                        left,
-                                        right,
-                                        camera,
-                                        camera,
-                                        cam2_from_cam1,
-                                        &rectified_left,
-                                        &rectified_right,
-                                        &rectified_camera,
-                                        &Q);
-        EXPECT_EQ(rectified_left.GetMetaData("stereo-source"), "left");
-        EXPECT_EQ(rectified_right.GetMetaData("stereo-source"), "right");
-        EXPECT_EQ(rectified_left.Width(), 32);
-        EXPECT_EQ(rectified_left.Height(), 32);
-        EXPECT_EQ(rectified_right.Width(), 32);
-        EXPECT_EQ(rectified_right.Height(), 32);
-        EXPECT_EQ(rectified_left.IsRGB(), as_rgb);
-        EXPECT_EQ(rectified_right.IsRGB(), as_rgb);
-      }
-    }
-  }
-}
-
-TEST(RectifyAndUndistortStereoImages, FirstOutputCompleteWhenSecondWarpFails) {
-  const Camera camera =
-      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 100, 64, 64);
-  Camera invalid_camera = camera;
-  invalid_camera.params.clear();
-  Bitmap left(64, 64, true);
-  Bitmap right(64, 64, true);
-  left.SetMetaData("stereo-source", "left");
-  right.SetMetaData("stereo-source", "right");
-  Bitmap rectified_left;
-  Bitmap rectified_right;
-  Camera rectified_camera;
-  Eigen::Matrix4d Q;
-  const Rigid3d cam2_from_cam1(Eigen::Quaterniond::Identity(),
-                               Eigen::Vector3d(1, 0, 0));
-  EXPECT_ANY_THROW(RectifyAndUndistortStereoImages(UndistortCameraOptions(),
-                                                   left,
-                                                   right,
-                                                   camera,
-                                                   invalid_camera,
-                                                   cam2_from_cam1,
-                                                   &rectified_left,
-                                                   &rectified_right,
-                                                   &rectified_camera,
-                                                   &Q));
-  EXPECT_EQ(rectified_left.GetMetaData("stereo-source"), "left");
-  EXPECT_EQ(rectified_left.Width(), 64);
-  EXPECT_EQ(rectified_left.Height(), 64);
 }
 
 }  // namespace

@@ -37,27 +37,10 @@ DAMAGE.
 #include <sys/time.h> 
 #include <sys/resource.h> 
 #endif // _WIN32 || _WIN64
-#include <atomic>
-#include <cstring>
 #include <mutex>
-#include <new>
 
 namespace PoissonRecon
 {
-	// Acquire a published object pointer without writing to its storage.
-	template< typename Value >
-	Value* ReadAtomicAcquire( Value* const volatile &value )
-	{
-#if defined( _WIN32 ) || defined( _WIN64 )
-		auto source = reinterpret_cast< const volatile void* const volatile* >( &value );
-		Value* result = static_cast< Value* >( ReadPointerAcquire( const_cast< void* const volatile* >( source ) ) );
-		// Retain acquire ordering with either MSVC volatile interpretation.
-		std::atomic_thread_fence( std::memory_order_acquire );
-		return result;
-#else // !_WIN32 && !_WIN64
-		return __atomic_load_n( &value , __ATOMIC_ACQUIRE );
-#endif // _WIN32 || _WIN64
-	}
 	template< typename Value > Value ReadAtomic8_( const volatile Value * value );
 	template< typename Value > Value ReadAtomic32_( const volatile Value * value );
 	template< typename Value > Value ReadAtomic64_( const volatile Value * value );
@@ -196,25 +179,16 @@ namespace PoissonRecon
 	///////////////////////////////////////////////
 	///////////////////////////////////////////////
 
-	template< typename Value , typename Loaded >
-	Value AtomicReadValue_( const Loaded &loaded )
-	{
-		static_assert( sizeof(Value)==sizeof(Loaded) , "atomic read representation size mismatch" );
-		alignas(Value) unsigned char buffer[sizeof(Value)];
-		// memcpy creates implicit-lifetime values here under the C++17 defect resolution.
-		std::memcpy( buffer , &loaded , sizeof(loaded) );
-		return *std::launder( reinterpret_cast< Value* >( buffer ) );
-	}
-
 	template< typename Value >
 	Value ReadAtomic8_( const volatile Value * value )
 	{
 #if defined( _WIN32 ) || defined( _WIN64 )
 		char _value = InterlockedExchangeAdd8( (char*)value , 0 );
+		return *(Value*)(&_value);
 #else // !_WIN32 && !_WIN64
 		uint8_t _value =  __atomic_load_n( (uint8_t *)value , __ATOMIC_SEQ_CST );
 #endif // _WIN32 || _WIN64
-		return AtomicReadValue_< Value >( _value );
+		return *(Value*)(&_value);
 	}
 
 	template< typename Value >
@@ -222,10 +196,11 @@ namespace PoissonRecon
 	{
 #if defined( _WIN32 ) || defined( _WIN64 )
 		long _value = InterlockedExchangeAdd( (long*)value , 0 );
+		return *(Value*)(&_value);
 #else // !_WIN32 && !_WIN64
 		uint32_t _value =  __atomic_load_n( (uint32_t *)value , __ATOMIC_SEQ_CST );
 #endif // _WIN32 || _WIN64
-		return AtomicReadValue_< Value >( _value );
+		return *(Value*)(&_value);
 	}
 
 	template< typename Value >
@@ -236,7 +211,7 @@ namespace PoissonRecon
 #else // !_WIN32 && !_WIN64
 		uint64_t _value = __atomic_load_n( (uint64_t *)value , __ATOMIC_SEQ_CST );
 #endif // _WIN32 || _WIN64
-		return AtomicReadValue_< Value >( _value );
+		return *(Value*)(&_value);
 	}
 
 	template< typename Value >

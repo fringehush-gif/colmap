@@ -9,12 +9,9 @@
 #include "colmap/util/string.h"
 
 #include <algorithm>
-#include <array>
 #include <cstring>
 #include <fstream>
-#include <limits>
 #include <sstream>
-#include <vector>
 
 #include <Eigen/Core>
 
@@ -31,8 +28,10 @@ T ReadFromBuffer(const char* buffer, size_t offset) {
   return value;
 }
 
-// Scalar byte width shared by header validation and binary decoding.
-// Throws for unsupported PLY scalar types.
+// Byte size of a PLY scalar property type (e.g. "float", "int", "uchar").
+// Shared by header stride computation, bounds validation, and binary decoding
+// so that all of them agree on every type's width. Terminates on unknown
+// types; callers must only pass validated header types.
 size_t PlyScalarTypeSize(const std::string& type) {
   if (type == "float" || type == "float32" || type == "int" ||
       type == "int32" || type == "uint" || type == "uint32") {
@@ -59,11 +58,7 @@ bool IsPlyFloatType(const std::string& type) {
 }  // namespace
 
 std::vector<PlyPoint> ReadPly(const std::filesystem::path& path) {
-  // Coalesce record reads; the buffer must outlive the stream.
-  std::vector<char> file_buffer(256 * 1024);
-  std::ifstream file;
-  file.rdbuf()->pubsetbuf(file_buffer.data(), file_buffer.size());
-  file.open(path, std::ios::binary);
+  std::ifstream file(path, std::ios::binary);
   THROW_CHECK_FILE_OPEN(file, path);
 
   std::vector<PlyPoint> points;
@@ -101,7 +96,6 @@ std::vector<PlyPoint> ReadPly(const std::filesystem::path& path) {
   bool NZ_double = false;
 
   bool in_vertex_section = false;
-  bool seen_vertex_section = false;
   bool is_binary = false;
   bool is_little_endian = false;
   size_t num_bytes_per_line = 0;
@@ -119,29 +113,27 @@ std::vector<PlyPoint> ReadPly(const std::filesystem::path& path) {
       break;
     }
 
-    if (line.size() >= 6 && line.substr(0, 6) == "format") {
-      if (line == "format ascii 1.0") {
+    const std::vector<std::string> line_elems = StringSplit(line, " \t");
+
+    if (line_elems.size() == 3 && line_elems[0] == "format" &&
+        line_elems[2] == "1.0") {
+      if (line_elems[1] == "ascii") {
         is_binary = false;
-      } else if (line == "format binary_little_endian 1.0") {
+      } else if (line_elems[1] == "binary_little_endian") {
         is_binary = true;
         is_little_endian = true;
-      } else if (line == "format binary_big_endian 1.0") {
+      } else if (line_elems[1] == "binary_big_endian") {
         is_binary = true;
         is_little_endian = false;
       }
     }
-
-    const std::vector<std::string> line_elems = StringSplit(line, " ");
 
     if (line_elems.size() >= 3 && line_elems[0] == "element") {
       in_vertex_section = false;
       if (line_elems[1] == "vertex") {
         num_vertices = std::stoll(line_elems[2]);
         in_vertex_section = true;
-        seen_vertex_section = true;
       } else if (std::stoll(line_elems[2]) > 0) {
-        THROW_CHECK(seen_vertex_section)
-            << "PLY import does not support nonempty elements before vertices";
         LOG(WARNING) << "Only vertex elements supported; ignoring "
                      << line_elems[1];
       }
@@ -154,60 +146,50 @@ std::vector<PlyPoint> ReadPly(const std::filesystem::path& path) {
     // Show diffuse, ambient, specular colors as regular colors.
 
     if (line_elems.size() >= 3 && line_elems[0] == "property") {
-      THROW_CHECK(line_elems[1] == "float" || line_elems[1] == "float32" ||
-                  line_elems[1] == "double" || line_elems[1] == "float64" ||
-                  line_elems[1] == "uchar")
+      const std::string& dtype = line_elems[1];
+      const std::string& pname = line_elems[2];
+      const bool is_float = IsPlyFloatType(dtype);
+      THROW_CHECK(is_float || dtype == "uchar")
           << "PLY import only supports float, double, and uchar data types";
 
-      if (line == "property float x" || line == "property float32 x" ||
-          line == "property double x" || line == "property float64 x") {
+      if (is_float && pname == "x") {
         X_index = index;
         X_byte_pos = num_bytes_per_line;
-        X_double = (line_elems[1] == "double" || line_elems[1] == "float64");
-      } else if (line == "property float y" || line == "property float32 y" ||
-                 line == "property double y" || line == "property float64 y") {
+        X_double = (dtype == "double" || dtype == "float64");
+      } else if (is_float && pname == "y") {
         Y_index = index;
         Y_byte_pos = num_bytes_per_line;
-        Y_double = (line_elems[1] == "double" || line_elems[1] == "float64");
-      } else if (line == "property float z" || line == "property float32 z" ||
-                 line == "property double z" || line == "property float64 z") {
+        Y_double = (dtype == "double" || dtype == "float64");
+      } else if (is_float && pname == "z") {
         Z_index = index;
         Z_byte_pos = num_bytes_per_line;
-        Z_double = (line_elems[1] == "double" || line_elems[1] == "float64");
-      } else if (line == "property float nx" || line == "property float32 nx" ||
-                 line == "property double nx" ||
-                 line == "property float64 nx") {
+        Z_double = (dtype == "double" || dtype == "float64");
+      } else if (is_float && pname == "nx") {
         NX_index = index;
         NX_byte_pos = num_bytes_per_line;
-        NX_double = (line_elems[1] == "double" || line_elems[1] == "float64");
-      } else if (line == "property float ny" || line == "property float32 ny" ||
-                 line == "property double ny" ||
-                 line == "property float64 ny") {
+        NX_double = (dtype == "double" || dtype == "float64");
+      } else if (is_float && pname == "ny") {
         NY_index = index;
         NY_byte_pos = num_bytes_per_line;
-        NY_double = (line_elems[1] == "double" || line_elems[1] == "float64");
-      } else if (line == "property float nz" || line == "property float32 nz" ||
-                 line == "property double nz" ||
-                 line == "property float64 nz") {
+        NY_double = (dtype == "double" || dtype == "float64");
+      } else if (is_float && pname == "nz") {
         NZ_index = index;
         NZ_byte_pos = num_bytes_per_line;
-        NZ_double = (line_elems[1] == "double" || line_elems[1] == "float64");
-      } else if (line == "property uchar r" || line == "property uchar red" ||
-                 line == "property uchar diffuse_red" ||
-                 line == "property uchar ambient_red" ||
-                 line == "property uchar specular_red") {
+        NZ_double = (dtype == "double" || dtype == "float64");
+      } else if (dtype == "uchar" &&
+                 (pname == "r" || pname == "red" || pname == "diffuse_red" ||
+                  pname == "ambient_red" || pname == "specular_red")) {
         R_index = index;
         R_byte_pos = num_bytes_per_line;
-      } else if (line == "property uchar g" || line == "property uchar green" ||
-                 line == "property uchar diffuse_green" ||
-                 line == "property uchar ambient_green" ||
-                 line == "property uchar specular_green") {
+      } else if (dtype == "uchar" &&
+                 (pname == "g" || pname == "green" ||
+                  pname == "diffuse_green" || pname == "ambient_green" ||
+                  pname == "specular_green")) {
         G_index = index;
         G_byte_pos = num_bytes_per_line;
-      } else if (line == "property uchar b" || line == "property uchar blue" ||
-                 line == "property uchar diffuse_blue" ||
-                 line == "property uchar ambient_blue" ||
-                 line == "property uchar specular_blue") {
+      } else if (dtype == "uchar" &&
+                 (pname == "b" || pname == "blue" || pname == "diffuse_blue" ||
+                  pname == "ambient_blue" || pname == "specular_blue")) {
         B_index = index;
         B_byte_pos = num_bytes_per_line;
       }
@@ -275,46 +257,30 @@ std::vector<PlyPoint> ReadPly(const std::filesystem::path& path) {
       }
     };
 
-    // Bound read-ahead to complete vertex records, or one oversized record.
-    constexpr size_t kBlockBytes = 32 * 1024;
-    const size_t vertices_per_block =
-        num_bytes_per_line > 0 && num_bytes_per_line <= kBlockBytes
-            ? kBlockBytes / num_bytes_per_line
-            : 1;
-    std::vector<char> buffer(num_bytes_per_line * vertices_per_block);
-    size_t buffered_vertices = 0;
-    const char* record = buffer.data();
+    std::vector<char> buffer(num_bytes_per_line);
     for (size_t i = 0; i < num_vertices; ++i) {
-      if (buffered_vertices == 0) {
-        buffered_vertices = std::min(vertices_per_block, num_vertices - i);
-        file.read(buffer.data(), num_bytes_per_line * buffered_vertices);
-        THROW_CHECK(file.good())
-            << "Unexpected end of PLY file at vertex "
-            << i + static_cast<size_t>(file.gcount()) / num_bytes_per_line;
-        record = buffer.data();
-      }
+      file.read(buffer.data(), num_bytes_per_line);
+      THROW_CHECK(file.good()) << "Unexpected end of PLY file at vertex " << i;
 
       PlyPoint point;
 
-      point.x = ReadCoord(record, X_double, X_byte_pos);
-      point.y = ReadCoord(record, Y_double, Y_byte_pos);
-      point.z = ReadCoord(record, Z_double, Z_byte_pos);
+      point.x = ReadCoord(buffer.data(), X_double, X_byte_pos);
+      point.y = ReadCoord(buffer.data(), Y_double, Y_byte_pos);
+      point.z = ReadCoord(buffer.data(), Z_double, Z_byte_pos);
 
       if (!is_normal_missing) {
-        point.nx = ReadCoord(record, NX_double, NX_byte_pos);
-        point.ny = ReadCoord(record, NY_double, NY_byte_pos);
-        point.nz = ReadCoord(record, NZ_double, NZ_byte_pos);
+        point.nx = ReadCoord(buffer.data(), NX_double, NX_byte_pos);
+        point.ny = ReadCoord(buffer.data(), NY_double, NY_byte_pos);
+        point.nz = ReadCoord(buffer.data(), NZ_double, NZ_byte_pos);
       }
 
       if (!is_rgb_missing) {
-        point.r = ReadFromBuffer<uint8_t>(record, R_byte_pos);
-        point.g = ReadFromBuffer<uint8_t>(record, G_byte_pos);
-        point.b = ReadFromBuffer<uint8_t>(record, B_byte_pos);
+        point.r = ReadFromBuffer<uint8_t>(buffer.data(), R_byte_pos);
+        point.g = ReadFromBuffer<uint8_t>(buffer.data(), G_byte_pos);
+        point.b = ReadFromBuffer<uint8_t>(buffer.data(), B_byte_pos);
       }
 
       points.push_back(point);
-      record += num_bytes_per_line;
-      --buffered_vertices;
     }
   } else {
     for (size_t i = 0; i < num_vertices; ++i) {
@@ -400,7 +366,6 @@ void WriteTextPlyPoints(const std::filesystem::path& path,
   }
 
   file.close();
-  THROW_CHECK(file.good()) << "Failed to write PLY file: " << path;
 }
 
 void WriteBinaryPlyPoints(const std::filesystem::path& path,
@@ -433,54 +398,30 @@ void WriteBinaryPlyPoints(const std::filesystem::path& path,
 
   text_file << "end_header\n";
   text_file.close();
-  THROW_CHECK(text_file.good()) << "Failed to write PLY file: " << path;
 
-  // Coalesce scalar writes; the buffer must outlive the stream's final flush.
-  std::vector<char> file_buffer(256 * 1024);
-  std::fstream binary_file;
-  binary_file.rdbuf()->pubsetbuf(file_buffer.data(), file_buffer.size());
-  binary_file.open(path, std::ios::out | std::ios::binary | std::ios::app);
+  std::fstream binary_file(path,
+                           std::ios::out | std::ios::binary | std::ios::app);
   THROW_CHECK_FILE_OPEN(binary_file, path);
 
-  // Pack complete wire records without emitting struct padding or invoking
-  // the stream for every scalar. The final chunk may be partially filled.
-  constexpr size_t kMaxRecordBytes = 6 * sizeof(float) + 3 * sizeof(uint8_t);
-  std::array<char, 1024 * kMaxRecordBytes> payload;
-  const size_t record_bytes = 3 * sizeof(float) +
-                              (write_normal ? 3 * sizeof(float) : 0) +
-                              (write_rgb ? 3 * sizeof(uint8_t) : 0);
-  const bool native_little_endian = IsLittleEndian();
-  size_t used = 0;
-  const auto append = [&](auto value) {
-    if (!native_little_endian) value = ReverseBytes(value);
-    std::memcpy(payload.data() + used, &value, sizeof(value));
-    used += sizeof(value);
-  };
   for (const auto& point : points) {
-    if (payload.size() - used < record_bytes) {
-      binary_file.write(payload.data(), static_cast<std::streamsize>(used));
-      used = 0;
-    }
-    append(point.x);
-    append(point.y);
-    append(point.z);
+    WriteBinaryLittleEndian<float>(&binary_file, point.x);
+    WriteBinaryLittleEndian<float>(&binary_file, point.y);
+    WriteBinaryLittleEndian<float>(&binary_file, point.z);
+
     if (write_normal) {
-      append(point.nx);
-      append(point.ny);
-      append(point.nz);
+      WriteBinaryLittleEndian<float>(&binary_file, point.nx);
+      WriteBinaryLittleEndian<float>(&binary_file, point.ny);
+      WriteBinaryLittleEndian<float>(&binary_file, point.nz);
     }
+
     if (write_rgb) {
-      append(point.r);
-      append(point.g);
-      append(point.b);
+      WriteBinaryLittleEndian<uint8_t>(&binary_file, point.r);
+      WriteBinaryLittleEndian<uint8_t>(&binary_file, point.g);
+      WriteBinaryLittleEndian<uint8_t>(&binary_file, point.b);
     }
-  }
-  if (used != 0) {
-    binary_file.write(payload.data(), static_cast<std::streamsize>(used));
   }
 
   binary_file.close();
-  THROW_CHECK(binary_file.good()) << "Failed to write PLY file: " << path;
 }
 
 PlyTexturedMesh ReadPlyMesh(const std::filesystem::path& path) {
@@ -528,13 +469,16 @@ PlyTexturedMesh ReadPlyMesh(const std::filesystem::path& path) {
       break;
     }
 
-    if (line.size() >= 6 && line.substr(0, 6) == "format") {
-      if (line == "format ascii 1.0") {
+    const std::vector<std::string> line_elems = StringSplit(line, " \t");
+
+    if (line_elems.size() == 3 && line_elems[0] == "format" &&
+        line_elems[2] == "1.0") {
+      if (line_elems[1] == "ascii") {
         is_binary = false;
-      } else if (line == "format binary_little_endian 1.0") {
+      } else if (line_elems[1] == "binary_little_endian") {
         is_binary = true;
         is_little_endian = true;
-      } else if (line == "format binary_big_endian 1.0") {
+      } else if (line_elems[1] == "binary_big_endian") {
         is_binary = true;
         is_little_endian = false;
       }
@@ -546,8 +490,6 @@ PlyTexturedMesh ReadPlyMesh(const std::filesystem::path& path) {
         result.texture_file = elems[2];
       }
     }
-
-    const std::vector<std::string> line_elems = StringSplit(line, " ");
 
     if (line_elems.size() >= 3 && line_elems[0] == "element") {
       in_vertex_section = false;
@@ -690,6 +632,23 @@ PlyTexturedMesh ReadPlyMesh(const std::filesystem::path& path) {
           return static_cast<uint8_t>(std::clamp(scaled, 0.0f, 255.0f));
         };
 
+    auto ReadInt =
+        [&](const char* buf, size_t num_bytes, bool is_unsigned) -> int64_t {
+      auto ReadTyped = [&](auto type_tag) {
+        using T = decltype(type_tag);
+        const auto val = ReadFromBuffer<T>(buf, 0);
+        return static_cast<int64_t>(is_little_endian ? LittleEndianToNative(val)
+                                                     : BigEndianToNative(val));
+      };
+      if (num_bytes == 4) {
+        return is_unsigned ? ReadTyped(uint32_t{}) : ReadTyped(int32_t{});
+      } else if (num_bytes == 2) {
+        return is_unsigned ? ReadTyped(uint16_t{}) : ReadTyped(int16_t{});
+      } else {
+        return is_unsigned ? ReadTyped(uint8_t{}) : ReadTyped(int8_t{});
+      }
+    };
+
     // Read binary vertex data
     std::vector<char> buffer(num_bytes_per_vertex);
     for (size_t i = 0; i < num_vertices; ++i) {
@@ -721,27 +680,9 @@ PlyTexturedMesh ReadPlyMesh(const std::filesystem::path& path) {
 
     const size_t face_count_bytes = PlyTypeBytes(face_count_type);
     const size_t face_index_bytes = PlyTypeBytes(face_index_type);
-
-    const auto IsSigned = [](const std::string& type) {
-      return type == "char" || type == "int8" || type == "short" ||
-             type == "int16" || type == "int" || type == "int32";
-    };
-    const bool face_count_signed = IsSigned(face_count_type);
-    const bool face_index_signed = IsSigned(face_index_type);
-    auto ReadInt = [&](const char* buf, size_t num_bytes, bool is_signed) {
-      auto ReadTyped = [&](auto type_tag) -> int64_t {
-        using T = decltype(type_tag);
-        const auto val = ReadFromBuffer<T>(buf, 0);
-        return is_little_endian ? LittleEndianToNative(val)
-                                : BigEndianToNative(val);
-      };
-      if (num_bytes == 4) {
-        return is_signed ? ReadTyped(int32_t{}) : ReadTyped(uint32_t{});
-      } else if (num_bytes == 2) {
-        return is_signed ? ReadTyped(int16_t{}) : ReadTyped(uint16_t{});
-      }
-      return is_signed ? ReadTyped(int8_t{}) : ReadTyped(uint8_t{});
-    };
+    // All supported unsigned type names and their aliases start with 'u'.
+    const bool face_count_is_unsigned = face_count_type[0] == 'u';
+    const bool face_index_is_unsigned = face_index_type[0] == 'u';
 
     std::vector<char> face_buffer(std::max(face_count_bytes, face_index_bytes));
     for (size_t i = 0; i < num_faces; ++i) {
@@ -749,21 +690,21 @@ PlyTexturedMesh ReadPlyMesh(const std::filesystem::path& path) {
       THROW_CHECK(file.good()) << "Unexpected end of PLY file at face " << i;
 
       const int64_t num_face_vertices =
-          ReadInt(face_buffer.data(), face_count_bytes, face_count_signed);
+          ReadInt(face_buffer.data(), face_count_bytes, face_count_is_unsigned);
       THROW_CHECK_EQ(num_face_vertices, 3)
           << "Only triangular faces are supported";
 
-      size_t indices[3];
+      int64_t indices[3];
       for (int j = 0; j < 3; ++j) {
         file.read(face_buffer.data(), face_index_bytes);
         THROW_CHECK(file.good())
             << "Unexpected end of PLY file at face " << i << " index " << j;
-        const int64_t index =
-            ReadInt(face_buffer.data(), face_index_bytes, face_index_signed);
-        THROW_CHECK_GE(index, 0) << "Negative face vertex index at face " << i;
-        THROW_CHECK_LT(static_cast<uint64_t>(index), num_vertices)
+        indices[j] = ReadInt(
+            face_buffer.data(), face_index_bytes, face_index_is_unsigned);
+        THROW_CHECK_GE(indices[j], 0)
+            << "Negative face vertex index at face " << i;
+        THROW_CHECK_LT(static_cast<uint64_t>(indices[j]), num_vertices)
             << "Face vertex index out of bounds at face " << i;
-        indices[j] = static_cast<size_t>(index);
       }
 
       result.mesh.faces.emplace_back(indices[0], indices[1], indices[2]);
@@ -771,16 +712,12 @@ PlyTexturedMesh ReadPlyMesh(const std::filesystem::path& path) {
       if (has_texcoord) {
         uint8_t num_texcoords;
         file.read(reinterpret_cast<char*>(&num_texcoords), sizeof(uint8_t));
-        THROW_CHECK(file.good())
-            << "Unexpected end of PLY file at face " << i << " texcoord count";
         THROW_CHECK_EQ(num_texcoords, 6)
             << "Expected 6 texture coordinates per triangular face";
 
         for (int j = 0; j < 6; ++j) {
           float uv;
           file.read(reinterpret_cast<char*>(&uv), sizeof(float));
-          THROW_CHECK(file.good()) << "Unexpected end of PLY file at face " << i
-                                   << " texcoord " << j;
           if (is_little_endian) {
             uv = LittleEndianToNative(uv);
           } else {
@@ -918,32 +855,19 @@ void WriteTextPlyMesh(const std::filesystem::path& path,
     }
     file << '\n';
   }
-
-  file.close();
-  THROW_CHECK(file.good()) << "Failed to write PLY file: " << path;
 }
 
 void WriteBinaryPlyMesh(const std::filesystem::path& path,
                         const PlyTexturedMesh& mesh) {
+  std::fstream text_file(path, std::ios::out);
+  THROW_CHECK_FILE_OPEN(text_file, path);
+  SetFullPrecTextStream(text_file);
+
   const bool has_texcoords = !mesh.face_uvs.empty();
   if (has_texcoords) {
     THROW_CHECK_EQ(mesh.face_uvs.size(), mesh.mesh.faces.size() * 6)
         << "Expected 6 UV coordinates per face";
   }
-
-  for (const auto& face : mesh.mesh.faces) {
-    for (const size_t index :
-         {face.vertex_idx1, face.vertex_idx2, face.vertex_idx3}) {
-      THROW_CHECK_LE(index,
-                     static_cast<size_t>(std::numeric_limits<int32_t>::max()))
-          << "Face vertex index exceeds binary PLY int range";
-      THROW_CHECK_LT(index, mesh.mesh.vertices.size());
-    }
-  }
-
-  std::fstream text_file(path, std::ios::out);
-  THROW_CHECK_FILE_OPEN(text_file, path);
-  SetFullPrecTextStream(text_file);
 
   text_file << "ply\n";
   text_file << "format binary_little_endian 1.0\n";
@@ -963,7 +887,6 @@ void WriteBinaryPlyMesh(const std::filesystem::path& path,
   }
   text_file << "end_header\n";
   text_file.close();
-  THROW_CHECK(text_file.good()) << "Failed to write PLY file: " << path;
 
   std::fstream binary_file(path,
                            std::ios::out | std::ios::binary | std::ios::app);
@@ -977,11 +900,14 @@ void WriteBinaryPlyMesh(const std::filesystem::path& path,
 
   for (size_t i = 0; i < mesh.mesh.faces.size(); ++i) {
     const auto& face = mesh.mesh.faces[i];
+    THROW_CHECK_LT(face.vertex_idx1, mesh.mesh.vertices.size());
+    THROW_CHECK_LT(face.vertex_idx2, mesh.mesh.vertices.size());
+    THROW_CHECK_LT(face.vertex_idx3, mesh.mesh.vertices.size());
     const uint8_t kNumVertices = 3;
     WriteBinaryLittleEndian<uint8_t>(&binary_file, kNumVertices);
-    WriteBinaryLittleEndian<int32_t>(&binary_file, face.vertex_idx1);
-    WriteBinaryLittleEndian<int32_t>(&binary_file, face.vertex_idx2);
-    WriteBinaryLittleEndian<int32_t>(&binary_file, face.vertex_idx3);
+    WriteBinaryLittleEndian<int>(&binary_file, face.vertex_idx1);
+    WriteBinaryLittleEndian<int>(&binary_file, face.vertex_idx2);
+    WriteBinaryLittleEndian<int>(&binary_file, face.vertex_idx3);
 
     if (has_texcoords) {
       const uint8_t kNumTexcoords = 6;
@@ -993,7 +919,6 @@ void WriteBinaryPlyMesh(const std::filesystem::path& path,
   }
 
   binary_file.close();
-  THROW_CHECK(binary_file.good()) << "Failed to write PLY file: " << path;
 }
 
 bool HasPlyMeshFaces(const std::filesystem::path& path) {
@@ -1008,7 +933,7 @@ bool HasPlyMeshFaces(const std::filesystem::path& path) {
       break;
     }
 
-    const std::vector<std::string> line_elems = StringSplit(line, " ");
+    const std::vector<std::string> line_elems = StringSplit(line, " \t");
     if (line_elems.size() >= 3 && line_elems[0] == "element" &&
         line_elems[1] == "face") {
       try {

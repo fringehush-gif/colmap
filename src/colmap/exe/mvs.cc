@@ -13,14 +13,9 @@
 #include "colmap/mvs/poisson_meshing.h"
 #include "colmap/mvs/texture_mapping.h"
 #include "colmap/scene/reconstruction.h"
-#if defined(COLMAP_CUDA_ENABLED)
-#include "colmap/util/cuda.h"
-#endif
 #include "colmap/util/file.h"
-#include "colmap/util/misc.h"
 #include "colmap/util/ply.h"
 
-#include <exception>
 #include <utility>
 
 namespace colmap {
@@ -209,8 +204,6 @@ int RunPatchMatchStereo(int argc, char** argv) {
   std::string pmvs_option_name = "option-all";
   std::filesystem::path config_path;
 
-  bool blocking_cuda_wait = false;
-
   OptionManager options;
   options.AddRequiredOption(
       "workspace_path",
@@ -221,33 +214,14 @@ int RunPatchMatchStereo(int argc, char** argv) {
   options.AddDefaultOption("pmvs_option_name", &pmvs_option_name);
   options.AddDefaultOption("config_path", &config_path);
   options.AddPatchMatchStereoOptions();
-  options.AddDefaultOption(
-      "PatchMatchStereo.blocking_cuda_wait",
-      &blocking_cuda_wait,
-      "Block CPU threads waiting for CUDA instead of the default scheduling "
-      "policy. May reduce CPU work or increase latency; CUDA >= 12, CLI only.");
   if (!options.Parse(argc, argv)) {
     return EXIT_FAILURE;
   }
-  try {
-    if (blocking_cuda_wait) {
-#if defined(COLMAP_CUDA_ENABLED)
-      SetCudaDevicesBlockingSync(
-          CSVToVector<int>(options.patch_match_stereo->gpu_index));
-#else
-      LOG(ERROR) << "Blocking CUDA host synchronization requires CUDA >= 12";
-      return EXIT_FAILURE;
-#endif
-    }
-    RunPatchMatchStereoImpl(workspace_path,
-                            workspace_format,
-                            pmvs_option_name,
-                            *options.patch_match_stereo,
-                            config_path);
-  } catch (const std::exception& error) {
-    LOG(ERROR) << "PatchMatch stereo failed: " << error.what();
-    return EXIT_FAILURE;
-  }
+  RunPatchMatchStereoImpl(workspace_path,
+                          workspace_format,
+                          pmvs_option_name,
+                          *options.patch_match_stereo,
+                          config_path);
   return EXIT_SUCCESS;
 }
 
@@ -295,21 +269,6 @@ int RunPoissonMesher(int argc, char** argv) {
   return EXIT_SUCCESS;
 }
 
-namespace {
-
-Reconstruction RunStereoFuserInternal(
-    bool return_reconstruction,
-    const std::filesystem::path& output_path,
-    const std::filesystem::path& workspace_path,
-    std::string workspace_format,
-    const std::string& pmvs_option_name,
-    std::string input_type,
-    const mvs::StereoFusionOptions& options,
-    std::string output_type,
-    std::function<bool()> check_if_stopped);
-
-}  // namespace
-
 int RunStereoFuser(int argc, char** argv) {
   std::filesystem::path workspace_path;
   std::string input_type = "geometric";
@@ -332,31 +291,25 @@ int RunStereoFuser(int argc, char** argv) {
     return EXIT_FAILURE;
   }
 
-  RunStereoFuserInternal(false,
-                         output_path,
-                         workspace_path,
-                         workspace_format,
-                         pmvs_option_name,
-                         input_type,
-                         *options.stereo_fusion,
-                         output_type,
-                         {});
+  RunStereoFuserImpl(output_path,
+                     workspace_path,
+                     workspace_format,
+                     pmvs_option_name,
+                     input_type,
+                     *options.stereo_fusion,
+                     output_type);
 
   return EXIT_SUCCESS;
 }
 
-namespace {
-
-Reconstruction RunStereoFuserInternal(
-    bool return_reconstruction,
-    const std::filesystem::path& output_path,
-    const std::filesystem::path& workspace_path,
-    std::string workspace_format,
-    const std::string& pmvs_option_name,
-    std::string input_type,
-    const mvs::StereoFusionOptions& options,
-    std::string output_type,
-    std::function<bool()> check_if_stopped) {
+Reconstruction RunStereoFuserImpl(const std::filesystem::path& output_path,
+                                  const std::filesystem::path& workspace_path,
+                                  std::string workspace_format,
+                                  const std::string& pmvs_option_name,
+                                  std::string input_type,
+                                  const mvs::StereoFusionOptions& options,
+                                  std::string output_type,
+                                  std::function<bool()> check_if_stopped) {
   StringToLower(&workspace_format);
   THROW_CHECK(workspace_format == "colmap" || workspace_format == "pmvs")
       << "Invalid `workspace_format` " << workspace_format
@@ -380,24 +333,19 @@ Reconstruction RunStereoFuserInternal(
   fuser.Run();
 
   const bool stopped = fuser.CheckIfStopped();
-  if (const auto diagnostic = fuser.GetBoundedCacheDiagnosticRow()) {
-    LOG(INFO) << *diagnostic << " stopped=" << stopped;
-  }
   if (stopped && fuser.GetFusedPoints().empty()) {
     return {};
   }
 
   Reconstruction reconstruction;
 
-  // PLY writers consume fused points directly. Only materialize a dense
-  // reconstruction when returning it to an API caller or writing BIN/TXT.
-  if (return_reconstruction || output_type != "ply") {
-    if (workspace_format == "colmap") {
-      reconstruction.Read(workspace_path / "sparse");
-    }
-
-    reconstruction.ImportPLY(fuser.GetFusedPoints());
+  // read data from sparse reconstruction
+  if (workspace_format == "colmap") {
+    reconstruction.Read(workspace_path / "sparse");
   }
+
+  // overwrite sparse point cloud with dense point cloud from fuser
+  reconstruction.ImportPLY(fuser.GetFusedPoints());
 
   std::filesystem::path write_path = output_path;
   if (stopped) {
@@ -426,34 +374,14 @@ Reconstruction RunStereoFuserInternal(
   } else if (output_type == "txt") {
     reconstruction.WriteText(write_path);
   } else if (output_type == "ply") {
-    mvs::WriteFusedPointCloud(
-        write_path, fuser.GetFusedPoints(), fuser.GetFusedPointsVisibility());
+    WriteBinaryPlyPoints(write_path, fuser.GetFusedPoints());
+    mvs::WritePointsVisibility(AddFileExtension(write_path, ".vis"),
+                               fuser.GetFusedPointsVisibility());
   } else {
     LOG(FATAL_THROW) << "Invalid output_type: " << output_type;
   }
 
   return reconstruction;
-}
-
-}  // namespace
-
-Reconstruction RunStereoFuserImpl(const std::filesystem::path& output_path,
-                                  const std::filesystem::path& workspace_path,
-                                  std::string workspace_format,
-                                  const std::string& pmvs_option_name,
-                                  std::string input_type,
-                                  const mvs::StereoFusionOptions& options,
-                                  std::string output_type,
-                                  std::function<bool()> check_if_stopped) {
-  return RunStereoFuserInternal(true,
-                                output_path,
-                                workspace_path,
-                                std::move(workspace_format),
-                                pmvs_option_name,
-                                std::move(input_type),
-                                options,
-                                std::move(output_type),
-                                std::move(check_if_stopped));
 }
 
 }  // namespace colmap

@@ -532,39 +532,20 @@ returns a pointer to a PlyFile, used to refer to this file, or NULL if error
 
 PlyFile *PlyFile::_Read( FILE *fp , std::vector< std::string > &elem_names )
 {
-	return _ReadInternal( fp , elem_names , false );
-}
-
-PlyFile *PlyFile::_ReadInternal( FILE *fp , std::vector< std::string > &elem_names , bool filenameOwned )
-{
 	char *orig_line;
 	/* check for NULL file pointer */
 	if( fp==NULL ) return NULL;
-	std::unique_ptr< FILE , decltype(&fclose) > input( filenameOwned ? fp : NULL , &fclose );
 
 	if( native_binary_type==-1 ) get_native_binary_type();
 	if( !types_checked ) check_types();
 
 	/* create record for this object */
 	std::vector< std::string > words;
-	auto dispose = [filenameOwned]( PlyFile *reader )
-	{
-		if( reader && !filenameOwned ) reader->fp = NULL;
-		delete reader;
-	};
-	std::unique_ptr< PlyFile , decltype(dispose) > plyfile( new PlyFile( NULL ) , dispose );
-	plyfile->fp = filenameOwned ? input.release() : fp;
-	if( filenameOwned )
-	{
-		try { plyfile->_readBuffer.resize( 64 * 1024 ); }
-		catch( const std::bad_alloc & ) { /* Buffering is optional. */ }
-		if( !plyfile->_readBuffer.empty() ) setvbuf( plyfile->fp , plyfile->_readBuffer.data() , _IOFBF , plyfile->_readBuffer.size() );
-	}
+	PlyFile *plyfile = new PlyFile( fp );
 
 	/* read and parse the file's header */
 	words = get_words( plyfile->fp , &orig_line );
 	if( !words.size() || words[0]!="ply" ) return NULL;
-	bool hasFormat = false , hasEndHeader = false;
 	while( words.size() )
 	{
 		/* parse words */
@@ -576,17 +557,15 @@ PlyFile *PlyFile::_ReadInternal( FILE *fp , std::vector< std::string > &elem_nam
 			else if( words[1]=="binary_little_endian" ) plyfile->file_type = PLY_BINARY_LE;
 			else return NULL;
 			plyfile->version = (float)atof( words[2].c_str() );
-			hasFormat = true;
 		}
 		else if( words[0]=="element"    ) plyfile->add_element ( words );
 		else if( words[0]=="property"   ) plyfile->add_property( words );
 		else if( words[0]=="comment"    ) plyfile->add_comment ( orig_line );
 		else if( words[0]=="obj_info"   ) plyfile->add_obj_info( orig_line );
-		else if( words[0]=="end_header" ) { hasEndHeader = true; break; }
+		else if( words[0]=="end_header" ) break;
 
 		words = get_words( plyfile->fp , &orig_line );
 	}
-	if( !hasFormat || !hasEndHeader ) return NULL;
 
 	/* create tags for each property of each element, to be used */
 	/* later to say whether or not to store each property for the user */
@@ -601,7 +580,7 @@ PlyFile *PlyFile::_ReadInternal( FILE *fp , std::vector< std::string > &elem_nam
 	for( int i=0 ; i<elem_names.size() ; i++ ) elem_names[i] = plyfile->elems[i].name;
 
 	/* return a pointer to the file's information */
-	return plyfile.release();
+	return plyfile;
 }
 
 
@@ -630,8 +609,7 @@ PlyFile *PlyFile::Read( const std::string &filename , std::vector< std::string >
 	if( fp==NULL ) return NULL;
 
 	/* create the PlyFile data structure */
-	PlyFile *plyfile = _ReadInternal( fp , elem_names , true );
-	if( !plyfile ) return NULL;
+	PlyFile *plyfile = _Read( fp , elem_names );
 
 	/* determine the file type and version */
 	file_type = plyfile->file_type;

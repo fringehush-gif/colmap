@@ -8,7 +8,6 @@ add_subdirectory(solvers)
 set(ESTIMATORS_SRCS
     alignment.h alignment.cc
     bundle_adjustment.h bundle_adjustment.cc
-    bundle_adjustment_internal.h
     bundle_adjustment_caspar.h bundle_adjustment_caspar.cc
     bundle_adjustment_ceres.h bundle_adjustment_ceres.cc
     ceres_loss_function.h ceres_loss_function.cc
@@ -76,18 +75,12 @@ if(CASPAR_ENABLED)
         SRCS bundle_adjustment_caspar_test.cc
         LINK_LIBS colmap_estimators
     )
-    # Wrap only the static GNU/Linux Caspar test link; other configurations
-    # retain an explicit skipped fault test rather than claiming coverage.
-    if(TESTS_ENABLED AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
-       AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT BUILD_SHARED_LIBS)
-        target_compile_definitions(colmap_estimators_bundle_adjustment_caspar_test PRIVATE
-            COLMAP_TEST_CASPAR_READBACK_WRAPPING=1)
-        target_link_options(colmap_estimators_bundle_adjustment_caspar_test PRIVATE
-            "LINKER:--wrap=cudaSetDevice"
-            "LINKER:--wrap=cudaGetLastError"
-            "LINKER:--wrap=cudaMemcpy")
-    endif()
 endif()
+COLMAP_ADD_TEST(
+    NAME ceres_loss_function_test
+    SRCS ceres_loss_function_test.cc
+    LINK_LIBS colmap_estimators
+)
 COLMAP_ADD_TEST(
     NAME coordinate_frame_test
     SRCS coordinate_frame_test.cc
@@ -111,11 +104,6 @@ COLMAP_ADD_TEST(
 COLMAP_ADD_TEST(
     NAME pose_test
     SRCS pose_test.cc
-    LINK_LIBS colmap_estimators
-)
-COLMAP_ADD_TEST(
-    NAME triangulation_test
-    SRCS triangulation_test.cc
     LINK_LIBS colmap_estimators
 )
 COLMAP_ADD_TEST(

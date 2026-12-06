@@ -73,8 +73,6 @@ class Thread {
   enum {
     STARTED_CALLBACK = INT_MIN,
     FINISHED_CALLBACK,
-    // Run returned without error and no stop was observed before dispatch.
-    SUCCEEDED_CALLBACK,
   };
 
   Thread();
@@ -85,8 +83,8 @@ class Thread {
   virtual void Stop();
   virtual void Pause();
   virtual void Resume();
-  // Wait for the worker and its lifecycle callbacks. Rethrow their first
-  // exception in the calling thread, once.
+  // Wait for the thread to finish. If the main run function threw an
+  // exception, it is rethrown here, in the calling thread, once.
   virtual void Wait();
 
   // Check the state of the thread.
@@ -136,8 +134,6 @@ class Thread {
   void SignalInvalidSetup();
 
  private:
-  friend class Thread_StopDuringRestartIsNotLost_Test;
-
   // Wrapper around the main run function to set the finished flag and to
   // capture exceptions, which Wait rethrows.
   void RunFunc();
@@ -157,14 +153,12 @@ class Thread {
   bool finished_;
   bool setup_;
   bool setup_valid_;
-  bool starting_;
-  bool stop_pending_;
 
   NodeHashMap<int, std::list<std::function<void()>>> callbacks_;
 };
 
 // Exception that aggregates multiple exceptions from parallel tasks.
-// Thrown by ThreadPool::Wait() or Stop() when tasks threw exceptions.
+// Thrown by ThreadPool::Wait() when one or more tasks threw exceptions.
 class AggregateException : public std::exception {
  public:
   explicit AggregateException(std::vector<std::exception_ptr> excs)
@@ -232,9 +226,7 @@ class ThreadPool {
   auto AddTask(func_t&& f, args_t&&... args)
       -> std::shared_future<result_of_t<func_t, args_t...>>;
 
-  // Discard pending tasks, join workers, and report completed task errors.
-  // Errors reported by Wait() or Stop() are consumed once. The external owner
-  // must serialize calls to Wait() and Stop(); workers must not call Stop().
+  // Stop the execution of all workers.
   void Stop();
 
   // Wait until tasks are finished.
@@ -451,9 +443,8 @@ template <typename T>
 size_t JobQueue<T>::Clear() {
   std::unique_lock<std::mutex> lock(mutex_);
   const size_t num_cleared = jobs_.size();
-  while (!jobs_.empty()) {
-    jobs_.pop();
-  }
+  std::queue<T> empty_jobs;
+  std::swap(jobs_, empty_jobs);
   pop_condition_.notify_all();
   empty_condition_.notify_all();
   return num_cleared;

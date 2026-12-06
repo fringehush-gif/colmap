@@ -4,8 +4,6 @@
 
 #include "colmap/feature/utils.h"
 #include "colmap/geometry/pose_prior.h"
-#include "colmap/util/cuda.h"
-#include "colmap/util/misc.h"
 #include "colmap/util/onnx.h"
 
 #ifdef COLMAP_CUDA_ENABLED
@@ -14,8 +12,6 @@
 
 #include <cstring>
 #include <memory>
-#include <string>
-#include <vector>
 
 #include <OpenImageIO/imagebuf.h>
 #include <OpenImageIO/imagebufalgo.h>

@@ -31,6 +31,7 @@
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <utility>
 
 #include <Eigen/Geometry>
 
@@ -451,19 +452,6 @@ class CovariantSiftCPUFeatureExtractor : public FeatureExtractor {
       }
 
       vl_sift_set_magnif(sift.get(), 3.0);
-      std::unique_ptr<VlSiftRawDescriptorGeometry,
-                      decltype(&vl_sift_delete_raw_descriptor_geometry)>
-          geometry(!keypoints->empty() &&
-                           (keypoints->size() > 1 || dsp_num_scales > 1)
-                       ? vl_sift_prepare_raw_descriptor(sift.get(),
-                                                        kPatchSide,
-                                                        kPatchSide,
-                                                        kPatchResolution,
-                                                        kPatchResolution,
-                                                        kSigma,
-                                                        0)
-                       : nullptr,
-                   vl_sift_delete_raw_descriptor_geometry);
 
       for (size_t i = 0; i < keypoints->size(); ++i) {
         for (int s = 0; s < dsp_num_scales; ++s) {
@@ -491,23 +479,15 @@ class CovariantSiftCPUFeatureExtractor : public FeatureExtractor {
                                 kPatchSide,
                                 kPatchSide);
 
-          if (geometry) {
-            vl_sift_calc_raw_descriptor_prepared(
-                sift.get(),
-                geometry.get(),
-                patchXY.data(),
-                scaled_descriptors.row(s).data());
-          } else {
-            vl_sift_calc_raw_descriptor(sift.get(),
-                                        patchXY.data(),
-                                        scaled_descriptors.row(s).data(),
-                                        kPatchSide,
-                                        kPatchSide,
-                                        kPatchResolution,
-                                        kPatchResolution,
-                                        kSigma,
-                                        0);
-          }
+          vl_sift_calc_raw_descriptor(sift.get(),
+                                      patchXY.data(),
+                                      scaled_descriptors.row(s).data(),
+                                      kPatchSide,
+                                      kPatchSide,
+                                      kPatchResolution,
+                                      kPatchResolution,
+                                      kSigma,
+                                      0);
         }
 
         if (options_.sift->domain_size_pooling) {
@@ -1408,32 +1388,15 @@ class SiftGPUFeatureMatcher : public FeatureMatcher {
           *sift_opengl_mutexes_.at(sift_match_gpu_.gpu_index));
     }
 
-    try {
-      if (prev_image_id1_ == kInvalidImageId ||
-          prev_image_id1_ != image1.image_id) {
-        WarnIfMaxNumMatchesReachedGPU(image1.descriptors->data);
-        sift_match_gpu_.SetDescriptors(0,
-                                       image1.descriptors->data.rows(),
-                                       image1.descriptors->data.data());
-        prev_image_id1_ = image1.image_id;
-      }
-
-      if (prev_image_id2_ == kInvalidImageId ||
-          prev_image_id2_ != image2.image_id) {
-        WarnIfMaxNumMatchesReachedGPU(image2.descriptors->data);
-        sift_match_gpu_.SetDescriptors(1,
-                                       image2.descriptors->data.rows(),
-                                       image2.descriptors->data.data());
-        prev_image_id2_ = image2.image_id;
-      }
-
-      prev_is_guided_ = false;
-    } catch (...) {
-      // A partial update can invalidate either slot and the shared mode key.
-      prev_image_id1_ = kInvalidImageId;
-      prev_image_id2_ = kInvalidImageId;
-      throw;
-    }
+    const image_t previous_id1 =
+        std::exchange(prev_image_id1_, kInvalidImageId);
+    const image_t previous_id2 =
+        std::exchange(prev_image_id2_, kInvalidImageId);
+    UploadDescriptorsIfChanged(0, image1, previous_id1);
+    UploadDescriptorsIfChanged(1, image2, previous_id2);
+    prev_image_id1_ = image1.image_id;
+    prev_image_id2_ = image2.image_id;
+    prev_is_guided_ = false;
 
     matches->resize(static_cast<size_t>(options_.max_num_matches));
 
@@ -1502,79 +1465,48 @@ class SiftGPUFeatureMatcher : public FeatureMatcher {
     // not a function of the image alone: a shared-focal pair carries a focal
     // length estimated per pair, so the same image matched against different
     // partners normalizes differently. The camera is therefore part of the
-    // cache key, alongside the image id and the coordinate space. Descriptors
-    // depend only on the image id and remain resident when locations change.
-    try {
-      if (prev_image_id1_ == kInvalidImageId || !prev_is_guided_ ||
-          prev_image_id1_ != image1.image_id ||
-          use_essential_matrix != prev_use_essential_matrix_ ||
-          (use_essential_matrix &&
-           !SameNormalizationCamera(prev_norm_camera1_, effective_camera1))) {
-        constexpr size_t kIndex = 0;
-        if (prev_image_id1_ == kInvalidImageId ||
-            prev_image_id1_ != image1.image_id) {
-          WarnIfMaxNumMatchesReachedGPU(image1.descriptors->data);
-          sift_match_gpu_.SetDescriptors(kIndex,
-                                         image1.descriptors->data.rows(),
-                                         image1.descriptors->data.data());
-        }
-        if (use_essential_matrix) {
-          const std::vector<float> cam_rays1 =
-              PackCamRaysWithJac(effective_camera1, *image1.keypoints);
-          sift_match_gpu_.SetFeatureLocation(kIndex,
-                                             cam_rays1.data(),
-                                             /*gap=*/0,
-                                             kNumCamRayWithJacElems);
-          prev_norm_camera1_ = effective_camera1;
-        } else {
-          sift_match_gpu_.SetFeatureLocation(
-              kIndex,
-              reinterpret_cast<const float*>(image1.keypoints->data()),
-              kFeatureShapeNumElems);
-          prev_norm_camera1_.reset();
-        }
-        prev_image_id1_ = image1.image_id;
+    // cache key, alongside the image id and the coordinate space.
+    const auto prepare_slot = [&](size_t index,
+                                  const Image& image,
+                                  const Camera& effective_camera,
+                                  image_t previous_id,
+                                  std::optional<Camera>& previous_camera) {
+      if (previous_id != kInvalidImageId && previous_id == image.image_id &&
+          prev_is_guided_ &&
+          use_essential_matrix == prev_use_essential_matrix_ &&
+          (!use_essential_matrix ||
+           SameNormalizationCamera(previous_camera, effective_camera))) {
+        return;
       }
 
-      if (prev_image_id2_ == kInvalidImageId || !prev_is_guided_ ||
-          prev_image_id2_ != image2.image_id ||
-          use_essential_matrix != prev_use_essential_matrix_ ||
-          (use_essential_matrix &&
-           !SameNormalizationCamera(prev_norm_camera2_, effective_camera2))) {
-        constexpr size_t kIndex = 1;
-        if (prev_image_id2_ == kInvalidImageId ||
-            prev_image_id2_ != image2.image_id) {
-          WarnIfMaxNumMatchesReachedGPU(image2.descriptors->data);
-          sift_match_gpu_.SetDescriptors(kIndex,
-                                         image2.descriptors->data.rows(),
-                                         image2.descriptors->data.data());
-        }
-        if (use_essential_matrix) {
-          const std::vector<float> cam_rays2 =
-              PackCamRaysWithJac(effective_camera2, *image2.keypoints);
-          sift_match_gpu_.SetFeatureLocation(kIndex,
-                                             cam_rays2.data(),
-                                             /*gap=*/0,
-                                             kNumCamRayWithJacElems);
-          prev_norm_camera2_ = effective_camera2;
-        } else {
-          sift_match_gpu_.SetFeatureLocation(
-              kIndex,
-              reinterpret_cast<const float*>(image2.keypoints->data()),
-              kFeatureShapeNumElems);
-          prev_norm_camera2_.reset();
-        }
-        prev_image_id2_ = image2.image_id;
+      UploadDescriptorsIfChanged(index, image, previous_id);
+      if (use_essential_matrix) {
+        const std::vector<float> cam_rays =
+            PackCamRaysWithJac(effective_camera, *image.keypoints);
+        sift_match_gpu_.SetFeatureLocation(
+            index, cam_rays.data(), /*gap=*/0, kNumCamRayWithJacElems);
+        previous_camera = effective_camera;
+      } else {
+        sift_match_gpu_.SetFeatureLocation(
+            index,
+            reinterpret_cast<const float*>(image.keypoints->data()),
+            kFeatureShapeNumElems);
+        previous_camera.reset();
       }
-
-      prev_is_guided_ = true;
-      prev_use_essential_matrix_ = use_essential_matrix;
-    } catch (...) {
-      // A partial update can invalidate either slot and the shared mode key.
-      prev_image_id1_ = kInvalidImageId;
-      prev_image_id2_ = kInvalidImageId;
-      throw;
-    }
+    };
+    // Publish the IDs only after both slots were prepared successfully.
+    const image_t previous_id1 =
+        std::exchange(prev_image_id1_, kInvalidImageId);
+    const image_t previous_id2 =
+        std::exchange(prev_image_id2_, kInvalidImageId);
+    prepare_slot(
+        0, image1, effective_camera1, previous_id1, prev_norm_camera1_);
+    prepare_slot(
+        1, image2, effective_camera2, previous_id2, prev_norm_camera2_);
+    prev_image_id1_ = image1.image_id;
+    prev_image_id2_ = image2.image_id;
+    prev_is_guided_ = true;
+    prev_use_essential_matrix_ = use_essential_matrix;
 
     Eigen::Matrix<float, 3, 3, Eigen::RowMajor> E_or_F;
     Eigen::Matrix<float, 3, 3, Eigen::RowMajor> H;
@@ -1639,8 +1571,13 @@ class SiftGPUFeatureMatcher : public FeatureMatcher {
            prev->params == camera.params;
   }
 
-  void WarnIfMaxNumMatchesReachedGPU(
-      const FeatureDescriptorsData& descriptors) {
+  void UploadDescriptorsIfChanged(size_t index,
+                                  const Image& image,
+                                  image_t previous_id) {
+    if (previous_id != kInvalidImageId && previous_id == image.image_id) {
+      return;
+    }
+    const auto& descriptors = image.descriptors->data;
     if (sift_match_gpu_.GetMaxSift() < descriptors.rows()) {
       LOG(WARNING) << StringPrintf(
           "Clamping features from %d to %d - consider "
@@ -1648,6 +1585,8 @@ class SiftGPUFeatureMatcher : public FeatureMatcher {
           descriptors.rows(),
           sift_match_gpu_.GetMaxSift());
     }
+    sift_match_gpu_.SetDescriptors(
+        index, descriptors.rows(), descriptors.data());
   }
 
   const FeatureMatchingOptions options_;

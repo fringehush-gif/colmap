@@ -6,10 +6,6 @@
 #include "colmap/controllers/incremental_pipeline.h"
 #include "colmap/feature/flexglue.h"
 #include "colmap/feature/sift.h"
-
-#if defined(COLMAP_MVS_ENABLED)
-#include "colmap/mvs/fusion.h"
-#endif
 #include "colmap/mvs/patch_match_options.h"
 #include "colmap/util/file.h"
 #include "colmap/util/testing.h"
@@ -94,100 +90,6 @@ TEST(OptionManager, AddAllOptions) {
   EXPECT_NE(options.patch_match_stereo, nullptr);
 #endif
 }
-
-#if defined(COLMAP_MVS_ENABLED)
-TEST(OptionManager, PatchMatchSourceUploadRoundTrip) {
-  const auto config_path = CreateTestDir() / "source-upload.ini";
-  OptionManager writer;
-  writer.AddPatchMatchStereoOptions();
-  EXPECT_FALSE(writer.patch_match_stereo->direct_source_upload);
-  writer.patch_match_stereo->direct_source_upload = true;
-  writer.Write(config_path);
-  OptionManager reader;
-  reader.AddPatchMatchStereoOptions();
-  ASSERT_TRUE(reader.Read(config_path));
-  EXPECT_TRUE(reader.patch_match_stereo->direct_source_upload);
-  reader.ResetOptions(/*reset_paths=*/false);
-  EXPECT_FALSE(reader.patch_match_stereo->direct_source_upload);
-}
-
-TEST(OptionManager, PatchMatchSparseSourceSharingRoundTrip) {
-  const auto config_path = CreateTestDir() / "sparse-source-sharing.ini";
-  OptionManager writer;
-  writer.AddPatchMatchStereoOptions();
-  EXPECT_TRUE(writer.patch_match_stereo->sparse_source_sharing);
-  writer.patch_match_stereo->sparse_source_sharing = false;
-  writer.Write(config_path);
-  OptionManager reader;
-  reader.AddPatchMatchStereoOptions();
-  ASSERT_TRUE(reader.Read(config_path));
-  EXPECT_FALSE(reader.patch_match_stereo->sparse_source_sharing);
-  reader.ResetOptions(/*reset_paths=*/false);
-  EXPECT_TRUE(reader.patch_match_stereo->sparse_source_sharing);
-}
-
-TEST(OptionManager, PatchMatchRotationBufferReuseRoundTrip) {
-  const auto config_path = CreateTestDir() / "rotation-buffer-reuse.ini";
-  OptionManager writer;
-  writer.AddPatchMatchStereoOptions();
-  EXPECT_FALSE(writer.patch_match_stereo->rotation_buffer_reuse);
-  EXPECT_TRUE(writer.patch_match_stereo->Check());
-  writer.patch_match_stereo->rotation_buffer_reuse = true;
-#ifdef COLMAP_HIP_ENABLED
-  EXPECT_FALSE(writer.patch_match_stereo->Check());
-#else
-  EXPECT_TRUE(writer.patch_match_stereo->Check());
-  writer.Write(config_path);
-  OptionManager reader;
-  reader.AddPatchMatchStereoOptions();
-  ASSERT_TRUE(reader.Read(config_path));
-  EXPECT_TRUE(reader.patch_match_stereo->rotation_buffer_reuse);
-  reader.ResetOptions(/*reset_paths=*/false);
-  EXPECT_FALSE(reader.patch_match_stereo->rotation_buffer_reuse);
-#endif
-}
-
-TEST(OptionManager, StereoFusionDiagnosticOptionRoundTrip) {
-  const auto config_path = CreateTestDir() / "fusion-diagnostic.ini";
-  OptionManager writer;
-  writer.AddStereoFusionOptions();
-  EXPECT_FALSE(writer.stereo_fusion->bounded_cache_diagnostics);
-  writer.stereo_fusion->bounded_cache = true;
-  writer.stereo_fusion->bounded_cache_diagnostics = true;
-  writer.Write(config_path);
-
-  OptionManager reader;
-  reader.AddStereoFusionOptions();
-  EXPECT_TRUE(reader.Read(config_path));
-  EXPECT_TRUE(reader.stereo_fusion->bounded_cache);
-  EXPECT_TRUE(reader.stereo_fusion->bounded_cache_diagnostics);
-  reader.ResetOptions(/*reset_paths=*/false);
-  EXPECT_FALSE(reader.stereo_fusion->bounded_cache_diagnostics);
-}
-
-TEST(OptionManager, StereoFusionExperimentalDepthCompactionRoundTrip) {
-  const auto config_path = CreateTestDir() / "fusion-compact-depth.ini";
-  OptionManager writer;
-  writer.AddStereoFusionOptions();
-  EXPECT_FALSE(writer.stereo_fusion->bounded_cache_compact_depth);
-  writer.stereo_fusion->bounded_cache = true;
-  writer.stereo_fusion->bounded_cache_components = true;
-  writer.stereo_fusion->bounded_cache_neighborhood = true;
-  writer.stereo_fusion->bounded_cache_normal_tile_size = 7;
-  writer.stereo_fusion->bounded_cache_normal_mapped_bytes = 1 << 20;
-  writer.stereo_fusion->bounded_cache_normal_mapped_files = 2;
-  writer.stereo_fusion->bounded_cache_compact_depth = true;
-  writer.Write(config_path);
-
-  OptionManager reader;
-  reader.AddStereoFusionOptions();
-  EXPECT_TRUE(reader.Read(config_path));
-  EXPECT_TRUE(reader.stereo_fusion->bounded_cache_compact_depth);
-  EXPECT_TRUE(reader.stereo_fusion->Check());
-  reader.ResetOptions(/*reset_paths=*/false);
-  EXPECT_FALSE(reader.stereo_fusion->bounded_cache_compact_depth);
-}
-#endif
 
 TEST(OptionManager, WriteAndRead) {
   const auto test_dir = CreateTestDir();
@@ -302,17 +204,13 @@ TEST(OptionManager, ReadDefaultsFlexGlueImagePath) {
   const auto config_path = test_dir / "config.ini";
   CreateDirIfNotExists(test_dir / "images");
 
-  // Select FlexGlue with only the global image path. Model placeholders keep
-  // this option test independent of DOWNLOAD_ENABLED and do not load models.
+  // A project file that selects FlexGlue with only the global image path.
   {
     std::ofstream file(config_path);
     file << "database_path=" << (test_dir / "database.db").string() << "\n"
          << "image_path=" << (test_dir / "images").string() << "\n"
          << "[FeatureMatching]\n"
-         << "type=FLEXGLUE\n"
-         << "[FlexGlueMatching]\n"
-         << "descriptor_model_path=unused_descriptor.onnx\n"
-         << "matcher_model_path=unused_matcher.onnx\n";
+         << "type=FLEXGLUE\n";
   }
 
   OptionManager options_read;

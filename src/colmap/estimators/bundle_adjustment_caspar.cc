@@ -3,7 +3,6 @@
 #include "colmap/estimators/bundle_adjustment_caspar.h"
 
 #include "colmap/estimators/bundle_adjustment.h"
-#include "colmap/estimators/bundle_adjustment_internal.h"
 #include "colmap/geometry/rigid3.h"
 #include "colmap/scene/camera.h"
 #include "colmap/scene/image.h"
@@ -29,7 +28,6 @@ class CasparBundleAdjuster : public BundleAdjuster {
 
     LogUnsupportedOptions();
     BuildObservationCounts();
-    FixGauge();
     BuildFactors();
   }
 
@@ -138,17 +136,7 @@ class CasparBundleAdjuster : public BundleAdjuster {
     for (const image_t image_id : config_.Images()) {
       const Image& image = reconstruction_.Image(image_id);
       const Camera& camera = reconstruction_.Camera(image.CameraId());
-      if (!GetAdapter(camera.model_id)) {
-        continue;
-      }
-      const auto [it, inserted] =
-          frame_to_model.emplace(image.FrameId(), camera.model_id);
-      if (!inserted && it->second != camera.model_id &&
-          IsPoseVariable(image.FrameId())) {
-        LOG(FATAL_THROW)
-            << "Caspar cannot refine a frame with multiple camera models. "
-               "Use Ceres or hold the frame's rig_from_world pose constant.";
-      }
+      frame_to_model.emplace(image.FrameId(), camera.model_id);
     }
     for (const auto& [frame_id, model_id] : frame_to_model) {
       GetOrCreatePose(frame_id, model_id);
@@ -273,10 +261,11 @@ class CasparBundleAdjuster : public BundleAdjuster {
                      << camera.ModelName();
         continue;
       }
-      // Configured cameras remain shared; only external-only cameras are fixed.
-      if (!camera_to_calib_index_.count(camera.camera_id)) {
-        cameras_from_outside_config_.insert(camera.camera_id);
-      }
+      // Mark frame and camera as external so that IsPoseVariable and
+      // IsFocalAndExtraVariable return false for all external
+      // observations.
+      frames_from_outside_config_.insert(image.FrameId());
+      cameras_from_outside_config_.insert(camera.camera_id);
       if (options_.refine_sensor_from_rig) {
         const Frame& frame = *image.FramePtr();
         if (frame.HasRigPtr() && !image.IsRefInFrame()) {
@@ -293,8 +282,8 @@ class CasparBundleAdjuster : public BundleAdjuster {
                     point2D,
                     point3D,
                     /*pose_var=*/false,
-                    IsFocalAndExtraVariable(camera.camera_id),
-                    IsPrincipalPointVariable(camera.camera_id),
+                    /*focal_and_extra=*/false,
+                    /*principal_point_var=*/false,
                     calib_idx,
                     *adapter);
     }
@@ -468,7 +457,7 @@ class CasparBundleAdjuster : public BundleAdjuster {
   bool IsPoseVariable(const frame_t frame_id) const {
     return options_.refine_rig_from_world &&
            !config_.HasConstantRigFromWorldPose(frame_id) &&
-           !gauge_fixed_frames_.count(frame_id);
+           !frames_from_outside_config_.count(frame_id);
   }
 
   // Both focal and extra_params must be refined together (merged block).
@@ -491,8 +480,7 @@ class CasparBundleAdjuster : public BundleAdjuster {
   }
 
   bool IsPointVariable(const point3D_t point3D_id) const {
-    if (!options_.refine_points3D || config_.HasConstantPoint(point3D_id) ||
-        gauge_fixed_points_.count(point3D_id)) {
+    if (!options_.refine_points3D || config_.HasConstantPoint(point3D_id)) {
       return false;
     }
     const auto it = point3D_num_observations_.find(point3D_id);
@@ -505,114 +493,6 @@ class CasparBundleAdjuster : public BundleAdjuster {
            static_cast<int>(
                reconstruction_.Point3D(point3D_id).track.Length()) >=
                options_.min_track_length;
-  }
-
-  void FixGauge() {
-    switch (config_.FixedGauge()) {
-      case BundleAdjustmentGauge::UNSPECIFIED:
-        break;
-      case BundleAdjustmentGauge::TWO_CAMS_FROM_WORLD:
-        FixGaugeWithOneFrameFromWorld();
-        break;
-      case BundleAdjustmentGauge::THREE_POINTS:
-        FixGaugeWithThreePoints();
-        break;
-      default:
-        LOG(FATAL_THROW) << "Unknown BundleAdjustmentGauge";
-    }
-  }
-
-  // Partial two-view gauge fix: fixes one pose only. Caspar can express the
-  // second camera's 1-DOF translation manifold, but the gain is minimal and
-  // the extra shared-memory cost is not worth it, so scale is left as the one
-  // unfixed gauge DOF.
-  void FixGaugeWithOneFrameFromWorld() {
-    if (!options_.refine_rig_from_world) {
-      return;
-    }
-
-    // Sort image IDs for deterministic selection (matches Ceres BA behavior).
-    std::vector<image_t> sorted_image_ids(config_.Images().begin(),
-                                          config_.Images().end());
-    std::sort(sorted_image_ids.begin(), sorted_image_ids.end());
-
-    for (const image_t image_id : sorted_image_ids) {
-      const Image& image = reconstruction_.Image(image_id);
-      if (config_.HasConstantRigFromWorldPose(image.FrameId())) {
-        VLOG(1) << "Gauge fix: frame " << image.FrameId()
-                << " already constant, skipping TWO_CAMS_FROM_WORLD fix";
-        return;
-      }
-    }
-
-    // Require a ref-sensor image so fixing the frame moves factors into
-    // fixed-pose variants rather than being silently skipped.
-    for (const image_t image_id : sorted_image_ids) {
-      const Image& image = reconstruction_.Image(image_id);
-      if (image.IsRefInFrame()) {
-        gauge_fixed_frames_.insert(image.FrameId());
-        VLOG(1) << "Gauge fix: fixed frame " << image.FrameId() << " (image "
-                << image_id << ") for TWO_CAMS_FROM_WORLD";
-        return;
-      }
-    }
-
-    LOG(WARNING) << "Caspar TWO_CAMS_FROM_WORLD gauge fix: no ref-sensor "
-                    "frame found, gauge left unfixed.";
-  }
-
-  // Additional implicit anchors must observe a variable pose. Calibration-only
-  // factors do not anchor the similarity of variable scene geometry.
-  bool HasVariablePoseObservation(const Point3D& point3D) const {
-    for (const auto& track_el : point3D.track.Elements()) {
-      if (!config_.HasImage(track_el.image_id)) continue;
-      const Image& image = reconstruction_.Image(track_el.image_id);
-      const Camera& camera = reconstruction_.Camera(image.CameraId());
-      if (!adapters_.count(camera.model_id)) continue;
-      if (IsPoseVariable(image.FrameId())) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  // Three-point gauge fix: mirrors the Ceres BA equivalent but promotes points
-  // into gauge_fixed_points_ instead of calling SetParameterBlockConstant.
-  void FixGaugeWithThreePoints() {
-    internal::FixedGaugeWithThreePoints fixed_gauge;
-
-    // First pass: include effective constants attached to variable poses while
-    // preserving the existing treatment of explicitly constant points.
-    for (const auto& [point3D_id, _] : point3D_num_observations_) {
-      const bool explicitly_constant = config_.HasConstantPoint(point3D_id);
-      if (!explicitly_constant && IsPointVariable(point3D_id)) continue;
-      const Point3D& pt = reconstruction_.Point3D(point3D_id);
-      if (!explicitly_constant && !HasVariablePoseObservation(pt)) continue;
-      if (fixed_gauge.MaybeAddFixedPoint(pt.xyz) &&
-          fixed_gauge.num_fixed_points >= 3) {
-        VLOG(1) << "Gauge fix: 3 non-collinear constant points found, "
-                   "THREE_POINTS gauge fixed";
-        return;
-      }
-    }
-
-    // Second pass: promote variable points to gauge-fixed.
-    for (const auto& [point3D_id, _] : point3D_num_observations_) {
-      if (!IsPointVariable(point3D_id)) continue;
-      const Point3D& pt = reconstruction_.Point3D(point3D_id);
-      if (fixed_gauge.MaybeAddFixedPoint(pt.xyz)) {
-        gauge_fixed_points_.insert(point3D_id);
-        if (fixed_gauge.num_fixed_points >= 3) {
-          VLOG(1) << "Gauge fix: fixed " << gauge_fixed_points_.size()
-                  << " points for THREE_POINTS gauge";
-          return;
-        }
-      }
-    }
-
-    LOG(WARNING) << "Caspar THREE_POINTS gauge fix: only "
-                 << fixed_gauge.num_fixed_points
-                 << " of 3 non-collinear points found.";
   }
 
   void SetupSolverData(caspar::GraphSolver& solver) {
@@ -870,8 +750,6 @@ class CasparBundleAdjuster : public BundleAdjuster {
                 << " factors=" << md.variants[v].num_factors;
       }
     }
-    VLOG(1) << "  Gauge-fixed frames: " << gauge_fixed_frames_.size()
-            << "  Gauge-fixed points: " << gauge_fixed_points_.size();
     VLOG(1) << "  refine_focal_length=" << options_.refine_focal_length
             << " refine_extra_params=" << options_.refine_extra_params
             << " refine_pp=" << options_.refine_principal_point
@@ -1012,9 +890,8 @@ class CasparBundleAdjuster : public BundleAdjuster {
   FlatHashMap<point3D_t, size_t> point3D_id_to_idx_;
   std::vector<point3D_t> point3D_idx_to_id_;
 
+  FlatHashSet<frame_t> frames_from_outside_config_;
   FlatHashSet<camera_t> cameras_from_outside_config_;
-  FlatHashSet<frame_t> gauge_fixed_frames_;
-  FlatHashSet<point3D_t> gauge_fixed_points_;
   FlatHashMap<point3D_t, size_t> point3D_num_observations_;
 };
 }  // namespace

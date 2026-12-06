@@ -156,21 +156,17 @@ class GpuMat {
 template <typename T>
 GpuMat<T>::GpuMat(const size_t width, const size_t height, const size_t depth)
     : array_ptr_(nullptr), width_(width), height_(height), depth_(depth) {
-  CUDA_SAFE_ALLOCATE(
-      "cudaMallocPitch",
-      array_ptr_,
-      cudaMallocPitch(
-          (void**)&array_ptr_, &pitch_, width_ * sizeof(T), height_ * depth_));
+  CUDA_SAFE_CALL(cudaMallocPitch(
+      (void**)&array_ptr_, &pitch_, width_ * sizeof(T), height_ * depth_));
 
   ComputeCudaConfig();
 }
 
 template <typename T>
 GpuMat<T>::~GpuMat() {
-  // Optional construction observes release failures; ordinary destruction
-  // retains best-effort cleanup.
-  const auto status = cudaFree(array_ptr_);
-  (void)CudaCleanupScope::ObserveCleanup("cudaFree", static_cast<int>(status));
+  // Errors during destruction would be invisible to callers anyway; explicitly
+  // discard the return value so HIP's [[nodiscard]] cudaFree does not warn.
+  (void)cudaFree(array_ptr_);
 }
 
 template <typename T>
@@ -210,30 +206,24 @@ GpuMatView<T> GpuMat<T>::View() const {
 
 template <typename T>
 void GpuMat<T>::CopyToDevice(const T* data, const size_t pitch) {
-  ::colmap::internal::CudaSafeCallWithLocation(
-      cudaMemcpy2D((void*)array_ptr_,
-                   (size_t)pitch_,
-                   (void*)data,
-                   pitch,
-                   width_ * sizeof(T),
-                   height_ * depth_,
-                   cudaMemcpyHostToDevice),
-      __FILE__,
-      __LINE__);
+  CUDA_SAFE_CALL(cudaMemcpy2D((void*)array_ptr_,
+                              (size_t)pitch_,
+                              (void*)data,
+                              pitch,
+                              width_ * sizeof(T),
+                              height_ * depth_,
+                              cudaMemcpyHostToDevice));
 }
 
 template <typename T>
 void GpuMat<T>::CopyToHost(T* data, const size_t pitch) const {
-  ::colmap::internal::CudaSafeCallWithLocation(
-      cudaMemcpy2D((void*)data,
-                   pitch,
-                   (void*)array_ptr_,
-                   (size_t)pitch_,
-                   width_ * sizeof(T),
-                   height_ * depth_,
-                   cudaMemcpyDeviceToHost),
-      __FILE__,
-      __LINE__);
+  CUDA_SAFE_CALL(cudaMemcpy2D((void*)data,
+                              pitch,
+                              (void*)array_ptr_,
+                              (size_t)pitch_,
+                              width_ * sizeof(T),
+                              height_ * depth_,
+                              cudaMemcpyDeviceToHost));
 }
 
 template <typename T>

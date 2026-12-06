@@ -9,9 +9,7 @@
 #include "colmap/util/testing.h"
 
 #include <filesystem>
-#include <stdexcept>
-#include <string>
-#include <vector>
+#include <fstream>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -25,16 +23,16 @@ Reconstruction CreateSyntheticReconstructionWithBitmaps(
     int image_width = 100,
     int image_height = 100,
     const std::string& image_extension = ".png",
-    const std::vector<double>& camera_params = {}) {
+    CameraModelId camera_model_id = SimpleRadialCameraModel::model_id,
+    const std::vector<double>& camera_params = {1280, 512, 384, 0.05}) {
   SyntheticDatasetOptions synthetic_dataset_options;
   synthetic_dataset_options.num_rigs = 1;
   synthetic_dataset_options.num_cameras_per_rig = 1;
   synthetic_dataset_options.num_frames_per_rig = num_images;
   synthetic_dataset_options.camera_width = image_width;
   synthetic_dataset_options.camera_height = image_height;
-  if (!camera_params.empty()) {
-    synthetic_dataset_options.camera_params = camera_params;
-  }
+  synthetic_dataset_options.camera_model_id = camera_model_id;
+  synthetic_dataset_options.camera_params = camera_params;
   synthetic_dataset_options.image_extension = image_extension;
 
   Reconstruction reconstruction;
@@ -44,203 +42,22 @@ Reconstruction CreateSyntheticReconstructionWithBitmaps(
   for (const auto& [image_id, image] : reconstruction.Images()) {
     Bitmap bitmap(image_width, image_height, true);
     bitmap.Fill(BitmapColor<uint8_t>(128, 128, 128));
-    EXPECT_TRUE(bitmap.Write(image_path / image.Name()));
+    bitmap.Write(image_path / image.Name());
   }
 
   return reconstruction;
 }
 
-template <typename Func>
-void ExpectOutputOpenFailure(Func&& run, const std::string& filename) {
-  try {
-    run();
-    FAIL() << "Expected output open failure";
-  } catch (const std::invalid_argument& e) {
-    EXPECT_THAT(e.what(), testing::HasSubstr("Could not open"));
-    EXPECT_THAT(e.what(), testing::HasSubstr(filename));
-  }
-}
-
-template <typename Func>
-void ExpectCopyFailure(Func&& run, const std::filesystem::path& output) {
-  try {
-    run();
-    FAIL() << "Expected copy failure";
-  } catch (const std::filesystem::filesystem_error& e) {
-    EXPECT_TRUE(std::filesystem::is_regular_file(e.path1()));
-    EXPECT_EQ(e.path2().parent_path(), output);
-    EXPECT_TRUE(std::filesystem::is_directory(e.path2()));
-  }
-}
-
-TEST(COLMAPUndistorter, PropagatesCopyFailure) {
-  const auto root = CreateTestDir();
-  const auto input = root / "input";
-  const auto output = root / "output";
-  CreateDirIfNotExists(input);
-  Reconstruction reconstruction = CreateSyntheticReconstructionWithBitmaps(
-      input, 2, 16, 16, ".png", {16, 8, 8, 0.05});
-  for (const auto& [id, image] : reconstruction.Images()) {
-    Bitmap bitmap;
-    ASSERT_TRUE(bitmap.Read(input / image.Name()));
-  }
-  for (const auto& [id, image] : reconstruction.Images()) {
-    Camera& camera = reconstruction.Camera(image.CameraId());
-    camera.model_id = SimplePinholeCameraModel::model_id;
-    camera.params = {16, 8, 8};
-    CreateDirIfNotExists(output / "images" / image.Name(), /*recursive=*/true);
-  }
-  COLMAPUndistorter::Options options;
-  options.num_threads = 1;
-  COLMAPUndistorter owner(
-      options, UndistortCameraOptions(), reconstruction, input, output);
-  ExpectCopyFailure([&]() { owner.Run(); }, output / "images");
-}
-
-TEST(PMVSUndistorter, PropagatesOutputOpenFailure) {
-  const auto root = CreateTestDir();
-  const auto input = root / "input";
-  const auto output = root / "output";
-  CreateDirIfNotExists(input);
-  const Reconstruction reconstruction =
-      CreateSyntheticReconstructionWithBitmaps(
-          input, 2, 16, 16, ".png", {16, 8, 8, 0.05});
-  for (const auto& [id, image] : reconstruction.Images()) {
-    Bitmap bitmap;
-    ASSERT_TRUE(bitmap.Read(input / image.Name()));
-  }
-  CreateDirIfNotExists(output / "pmvs" / "txt" / "00000000.txt",
-                       /*recursive=*/true);
-  PMVSUndistorter::Options options;
-  options.num_threads = 1;
-  PMVSUndistorter owner(
-      options, UndistortCameraOptions(), reconstruction, input, output);
-  ExpectOutputOpenFailure([&]() { owner.Run(); }, "00000000.txt");
-}
-
-TEST(CMPMVSUndistorter, PropagatesOutputOpenFailure) {
-  const auto root = CreateTestDir();
-  const auto input = root / "input";
-  const auto output = root / "output";
-  CreateDirIfNotExists(input);
-  const Reconstruction reconstruction =
-      CreateSyntheticReconstructionWithBitmaps(
-          input, 2, 16, 16, ".png", {16, 8, 8, 0.05});
-  for (const auto& [id, image] : reconstruction.Images()) {
-    Bitmap bitmap;
-    ASSERT_TRUE(bitmap.Read(input / image.Name()));
-  }
-  CreateDirIfNotExists(output / "00001_P.txt", /*recursive=*/true);
-  CMPMVSUndistorter::Options options;
-  options.num_threads = 1;
-  CMPMVSUndistorter owner(
-      options, UndistortCameraOptions(), reconstruction, input, output);
-  ExpectOutputOpenFailure([&]() { owner.Run(); }, "00001_P.txt");
-}
-
-TEST(StandaloneImageUndistorter, PropagatesCopyFailure) {
-  const auto root = CreateTestDir();
-  const auto input = root / "input";
-  const auto output = root / "output";
-  CreateDirIfNotExists(input);
-  Reconstruction reconstruction = CreateSyntheticReconstructionWithBitmaps(
-      input, 2, 16, 16, ".png", {16, 8, 8, 0.05});
-  for (const auto& [id, image] : reconstruction.Images()) {
-    Bitmap bitmap;
-    ASSERT_TRUE(bitmap.Read(input / image.Name()));
-  }
-  StandaloneImageUndistorter::Options options;
-  options.num_threads = 1;
-  for (const auto& [id, image] : reconstruction.Images()) {
-    Camera& camera = reconstruction.Camera(image.CameraId());
-    camera.model_id = SimplePinholeCameraModel::model_id;
-    camera.params = {16, 8, 8};
-    options.image_names_and_cameras.emplace_back(image.Name(),
-                                                 *image.CameraPtr());
-    CreateDirIfNotExists(output / image.Name(), /*recursive=*/true);
-  }
-  StandaloneImageUndistorter owner(
-      options, UndistortCameraOptions(), input, output);
-  ExpectCopyFailure([&]() { owner.Run(); }, output);
-}
-
-TEST(StereoImageRectifier, PropagatesOutputOpenFailure) {
-  const auto root = CreateTestDir();
-  const auto input = root / "input";
-  const auto output = root / "output";
-  CreateDirIfNotExists(input);
-  const Reconstruction reconstruction =
-      CreateSyntheticReconstructionWithBitmaps(
-          input, 2, 16, 16, ".png", {16, 8, 8, 0.05});
-  for (const auto& [id, image] : reconstruction.Images()) {
-    Bitmap bitmap;
-    ASSERT_TRUE(bitmap.Read(input / image.Name()));
-  }
-  const auto ids = reconstruction.RegImageIds();
-  ASSERT_GE(ids.size(), 2);
-  const auto pair_name =
-      StringReplace(reconstruction.Image(ids[0]).Name(), "/", "-") + "-" +
-      StringReplace(reconstruction.Image(ids[1]).Name(), "/", "-");
-  CreateDirIfNotExists(output / pair_name / "Q.txt", /*recursive=*/true);
-  StereoImageRectifier::Options options;
-  options.num_threads = 1;
-  options.stereo_pairs.emplace_back(ids[0], ids[1]);
-  StereoImageRectifier owner(
-      options, UndistortCameraOptions(), reconstruction, input, output);
-  ExpectOutputOpenFailure([&]() { owner.Run(); }, "Q.txt");
-}
-
-TEST(ImageUndistorters, ApplyRegionOfInterestToPinhole) {
-  const auto temp_dir = CreateTestDir();
-  const auto image_path = temp_dir / "input_images";
-  const auto output_path = temp_dir / "output";
-  const auto standalone_path = temp_dir / "standalone";
-  CreateDirIfNotExists(image_path);
-  CreateDirIfNotExists(output_path);
-  Reconstruction reconstruction =
-      CreateSyntheticReconstructionWithBitmaps(image_path);
-  for (const auto& [camera_id, camera] : reconstruction.Cameras()) {
-    reconstruction.Camera(camera_id) = Camera::CreateFromModelId(
-        camera_id, CameraModelId::kPinhole, 100, 100, 100);
-  }
-  ASSERT_EQ(reconstruction.NumImages(), 2);
-  UndistortCameraOptions camera_options;
-  camera_options.roi_min_x = 0.1;
-  camera_options.roi_min_y = 0.2;
-  camera_options.roi_max_x = 0.9;
-  camera_options.roi_max_y = 0.8;
-  COLMAPUndistorter::Options options;
-  options.num_threads = 1;
-  COLMAPUndistorter undistorter(
-      options, camera_options, reconstruction, image_path, output_path);
-  undistorter.Run();
-  StandaloneImageUndistorter::Options standalone_options;
-  standalone_options.num_threads = 1;
-  for (const auto& [image_id, image] : reconstruction.Images()) {
-    standalone_options.image_names_and_cameras.emplace_back(image.Name(),
-                                                            *image.CameraPtr());
-  }
-  StandaloneImageUndistorter standalone(
-      standalone_options, camera_options, image_path, standalone_path);
-  standalone.Run();
-
-  Reconstruction output_reconstruction;
-  output_reconstruction.Read(output_path / "sparse");
-  ASSERT_EQ(output_reconstruction.NumImages(), reconstruction.NumImages());
-  ASSERT_EQ(output_reconstruction.NumCameras(), reconstruction.NumCameras());
-  for (const auto& [image_id, image] : reconstruction.Images()) {
-    for (const auto& path : {output_path / "images", standalone_path}) {
-      Bitmap bitmap;
-      ASSERT_TRUE(bitmap.Read(path / image.Name()));
-      EXPECT_EQ(bitmap.Width(), 80);
-      EXPECT_EQ(bitmap.Height(), 60);
+// Every generated COLMAP command must end at its --output_path line.
+void ExpectCommandsTerminated(const std::filesystem::path& script) {
+  int num_output_paths = 0;
+  for (const auto& line : ReadTextFileLines(script)) {
+    if (StringContains(line, "--output_path")) {
+      ++num_output_paths;
+      EXPECT_NE(line.back(), '\\') << line;
     }
-    const Camera& camera = output_reconstruction.Camera(image.CameraId());
-    EXPECT_EQ(camera.width, 80);
-    EXPECT_EQ(camera.height, 60);
-    EXPECT_EQ(camera.PrincipalPointX(), 40);
-    EXPECT_EQ(camera.PrincipalPointY(), 30);
   }
+  EXPECT_EQ(num_output_paths, 3);
 }
 
 TEST(COLMAPUndistorter, Integration) {
@@ -275,6 +92,73 @@ TEST(COLMAPUndistorter, Integration) {
   // Expect dense reconstruction files to be written.
   EXPECT_TRUE(ExistsFile(output_path / "stereo/patch-match.cfg"));
   EXPECT_TRUE(ExistsFile(output_path / "stereo/fusion.cfg"));
+  ExpectCommandsTerminated(output_path / "run-colmap-geometric.sh");
+}
+
+TEST(COLMAPUndistorter, UndistortsZeroDistortionFisheyeCameras) {
+  const auto temp_dir = CreateTestDir();
+  const auto image_path = temp_dir / "input_images";
+  const auto output_path = temp_dir / "output";
+  CreateDirIfNotExists(image_path);
+  CreateDirIfNotExists(output_path);
+
+  // SIMPLE_FISHEYE has no distortion parameters, but MVS needs pinhole cameras.
+  const Reconstruction reconstruction =
+      CreateSyntheticReconstructionWithBitmaps(
+          image_path,
+          /*num_images=*/1,
+          /*image_width=*/100,
+          /*image_height=*/100,
+          /*image_extension=*/".png",
+          SimpleFisheyeCameraModel::model_id,
+          /*camera_params=*/{50, 50, 50});
+
+  COLMAPUndistorter undistorter(COLMAPUndistorter::Options(),
+                                UndistortCameraOptions(),
+                                reconstruction,
+                                image_path,
+                                output_path);
+  undistorter.Run();
+
+  Reconstruction undistorted_reconstruction;
+  undistorted_reconstruction.Read(output_path / "sparse");
+  EXPECT_EQ(undistorted_reconstruction.Camera(1).model_id,
+            PinholeCameraModel::model_id);
+}
+
+TEST(COLMAPUndistorter, RegionOfInterest) {
+  const auto temp_dir = CreateTestDir();
+  const auto image_path = temp_dir / "input_images";
+  const auto output_path = temp_dir / "output";
+  CreateDirIfNotExists(image_path);
+  CreateDirIfNotExists(output_path);
+  const Reconstruction reconstruction =
+      CreateSyntheticReconstructionWithBitmaps(image_path,
+                                               1,
+                                               100,
+                                               80,
+                                               ".png",
+                                               CameraModelId::kPinhole,
+                                               {100, 100, 50, 40});
+  UndistortCameraOptions camera_options;
+  camera_options.roi_min_x = camera_options.roi_min_y = 0.25;
+  camera_options.roi_max_x = camera_options.roi_max_y = 0.75;
+  COLMAPUndistorter undistorter(COLMAPUndistorter::Options(),
+                                camera_options,
+                                reconstruction,
+                                image_path,
+                                output_path);
+  undistorter.Run();
+
+  Reconstruction output_reconstruction;
+  output_reconstruction.Read(output_path / "sparse");
+  EXPECT_EQ(output_reconstruction.Camera(1).width, 50);
+  EXPECT_EQ(output_reconstruction.Camera(1).height, 40);
+  Bitmap bitmap;
+  ASSERT_TRUE(bitmap.Read(output_path / "images" /
+                          reconstruction.Images().begin()->second.Name()));
+  EXPECT_EQ(bitmap.Width(), 50);
+  EXPECT_EQ(bitmap.Height(), 40);
 }
 
 TEST(COLMAPUndistorter, StopsPendingWork) {
@@ -367,6 +251,50 @@ TEST(COLMAPUndistorter, JpegQuality) {
   }
 }
 
+TEST(COLMAPUndistorter, TargetCamera) {
+  const auto temp_dir = CreateTestDir();
+  const auto image_path = temp_dir / "input_images";
+  const auto output_path = temp_dir / "output";
+  CreateDirIfNotExists(image_path);
+  CreateDirIfNotExists(output_path);
+
+  // Already-undistorted images are also undistorted to the target camera
+  // instead of being copied.
+  Reconstruction reconstruction =
+      CreateSyntheticReconstructionWithBitmaps(image_path);
+  for (const auto& [camera_id, _] : reconstruction.Cameras()) {
+    reconstruction.Camera(camera_id) = Camera::CreateFromModelId(
+        camera_id, CameraModelId::kPinhole, 100, 100, 100);
+  }
+
+  UndistortCameraOptions camera_options;
+  camera_options.target_camera =
+      Camera::CreateFromModelId(2, CameraModelId::kPinhole, 50, 60, 40);
+  COLMAPUndistorter undistorter(COLMAPUndistorter::Options(),
+                                camera_options,
+                                reconstruction,
+                                image_path,
+                                output_path);
+  undistorter.Run();
+
+  for (const auto& [image_id, image] : reconstruction.Images()) {
+    Bitmap bitmap;
+    ASSERT_TRUE(bitmap.Read(output_path / "images" / image.Name()));
+    EXPECT_EQ(bitmap.Width(), 60);
+    EXPECT_EQ(bitmap.Height(), 40);
+  }
+  Reconstruction undistorted_reconstruction;
+  undistorted_reconstruction.Read(output_path / "sparse");
+  EXPECT_EQ(undistorted_reconstruction.NumCameras(),
+            reconstruction.NumCameras());
+  for (const auto& [camera_id, camera] : undistorted_reconstruction.Cameras()) {
+    EXPECT_TRUE(reconstruction.ExistsCamera(camera_id));
+    EXPECT_EQ(camera.width, 60);
+    EXPECT_EQ(camera.height, 40);
+    EXPECT_EQ(camera.params, camera_options.target_camera->params);
+  }
+}
+
 TEST(PMVSUndistorter, Integration) {
   const auto temp_dir = CreateTestDir();
   const auto image_path = temp_dir / "input_images";
@@ -374,9 +302,17 @@ TEST(PMVSUndistorter, Integration) {
   CreateDirIfNotExists(image_path);
   CreateDirIfNotExists(output_path);
 
-  // Create synthetic reconstruction with dummy images.
+  // Create synthetic reconstruction with dummy images. The camera must fit the
+  // image so that both images observe common 3D points.
   const Reconstruction reconstruction =
-      CreateSyntheticReconstructionWithBitmaps(image_path);
+      CreateSyntheticReconstructionWithBitmaps(
+          image_path,
+          /*num_images=*/2,
+          /*image_width=*/100,
+          /*image_height=*/100,
+          ".png",
+          SimpleRadialCameraModel::model_id,
+          {100, 50, 50, 0.05});
 
   // Run PMVS undistorter.
   PMVSUndistorter undistorter(PMVSUndistorter::Options(),
@@ -399,6 +335,11 @@ TEST(PMVSUndistorter, Integration) {
     const std::string image_name = StringPrintf("%08zu.jpg", i);
     EXPECT_TRUE(ExistsFile(output_path / "pmvs" / "visualize" / image_name));
   }
+  ExpectCommandsTerminated(output_path / "run-cmvs-colmap-geometric.sh");
+
+  // Visibility refers to the exported image indices, not the image IDs.
+  EXPECT_THAT(ReadTextFileLines(output_path / "pmvs" / "vis.dat"),
+              testing::ElementsAre("VISDATA", "2", "0 1 1", "1 1 0"));
 }
 
 TEST(CMPMVSUndistorter, Integration) {
@@ -459,6 +400,88 @@ TEST(StandaloneImageUndistorter, Integration) {
   // Verify undistorted images were written.
   for (const auto& [image_name, camera] : options.image_names_and_cameras) {
     EXPECT_TRUE(ExistsFile(output_path / image_name));
+  }
+}
+
+TEST(StandaloneImageUndistorter, NestedImagePaths) {
+  const auto temp_dir = CreateTestDir();
+  const auto image_path = temp_dir / "input_images";
+  const std::string image_name = "a/b/image.png";
+  CreateDirIfNotExists((image_path / image_name).parent_path(),
+                       /*recursive=*/true);
+  ASSERT_TRUE(Bitmap(32, 24, true).Write(image_path / image_name));
+  // PINHOLE images are copied, SIMPLE_RADIAL images are warped.
+  for (const CameraModelId model_id :
+       {CameraModelId::kPinhole, CameraModelId::kSimpleRadial}) {
+    Camera camera = Camera::CreateFromModelId(1, model_id, 32, 32, 24);
+    if (model_id == CameraModelId::kSimpleRadial) {
+      camera.params[3] = 0.05;
+    }
+    const auto output_path = temp_dir / camera.ModelName();
+    StandaloneImageUndistorter::Options options;
+    options.image_names_and_cameras.emplace_back(image_name, camera);
+    StandaloneImageUndistorter undistorter(
+        options, UndistortCameraOptions(), image_path, output_path);
+    undistorter.Run();
+    EXPECT_TRUE(ExistsFile(output_path / image_name));
+  }
+}
+
+TEST(StandaloneImageUndistorter, TargetCamera) {
+  const auto temp_dir = CreateTestDir();
+  const auto image_path = temp_dir / "input_images";
+  const auto output_path = temp_dir / "pure_output";
+  CreateDirIfNotExists(image_path);
+
+  // Already-undistorted images are also undistorted to the target camera
+  // instead of being copied.
+  const Reconstruction reconstruction =
+      CreateSyntheticReconstructionWithBitmaps(image_path);
+  StandaloneImageUndistorter::Options options;
+  for (const auto& [_, image] : reconstruction.Images()) {
+    options.image_names_and_cameras.emplace_back(
+        image.Name(),
+        Camera::CreateFromModelId(
+            image.CameraId(), CameraModelId::kPinhole, 100, 100, 100));
+  }
+  // Spherical images are still copied, since the target camera only applies to
+  // perspective cameras. Trailing bytes, which image readers ignore, are only
+  // kept by copying.
+  auto& [spherical_image_name, spherical_camera] =
+      options.image_names_and_cameras.back();
+  Bitmap spherical_bitmap;
+  ASSERT_TRUE(spherical_bitmap.Read(image_path / spherical_image_name));
+  {
+    std::ofstream file(image_path / spherical_image_name,
+                       std::ios::binary | std::ios::app);
+    file << "trailing";
+  }
+  spherical_camera = Camera::CreateFromModelId(spherical_camera.camera_id,
+                                               CameraModelId::kEquirectangular,
+                                               /*focal_length=*/0.0,
+                                               spherical_bitmap.Width(),
+                                               spherical_bitmap.Height());
+
+  UndistortCameraOptions camera_options;
+  camera_options.target_camera =
+      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 50, 60, 40);
+  StandaloneImageUndistorter undistorter(
+      options, camera_options, image_path, output_path);
+  undistorter.Run();
+
+  for (const auto& [image_name, camera] : options.image_names_and_cameras) {
+    if (camera.IsSpherical()) {
+      std::vector<char> output_data;
+      ReadBinaryBlob(output_path / image_name, &output_data);
+      std::vector<char> input_data;
+      ReadBinaryBlob(image_path / image_name, &input_data);
+      EXPECT_EQ(output_data, input_data);
+      continue;
+    }
+    Bitmap bitmap;
+    ASSERT_TRUE(bitmap.Read(output_path / image_name));
+    EXPECT_EQ(bitmap.Width(), 60);
+    EXPECT_EQ(bitmap.Height(), 40);
   }
 }
 

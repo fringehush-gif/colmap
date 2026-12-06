@@ -6,14 +6,8 @@
 #include "colmap/util/testing.h"
 
 #include <array>
-#include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <fstream>
-#include <iterator>
-#include <limits>
-#include <sstream>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -25,20 +19,17 @@ namespace {
 // Write a binary PLY mesh with the given vertex properties (e.g. "short x")
 // and triangular faces. The payload callback receives a Write function that
 // encodes one scalar in the file's endianness; it must write exactly
-// num_vertices vertices, followed by the raw faces if face_properties is set.
-// Otherwise, faces are appended using the default uchar/int layout.
-// Pass explicitly typed values (e.g. int16_t(-300))
+// num_vertices vertices. Pass explicitly typed values (e.g. int16_t(-300))
 // so that scalars get the intended width.
-template <typename WritePayload>
+template <typename WritePayload, typename FaceIndex = int32_t>
 std::filesystem::path WriteBinaryPlyMesh(
     const std::string& file_name,
     const std::string& format,
     size_t num_vertices,
     const std::vector<std::string>& properties,
     WritePayload&& write_payload,
-    const std::vector<std::array<int, 3>>& faces = {},
-    const std::string& face_properties = {},
-    size_t raw_face_count = 0) {
+    const std::vector<std::array<FaceIndex, 3>>& faces = {},
+    const std::string& face_index_type = "int") {
   const auto test_file = CreateTestDir() / file_name;
   {
     std::ofstream text_file(test_file);
@@ -48,12 +39,8 @@ std::filesystem::path WriteBinaryPlyMesh(
     for (const auto& property : properties) {
       text_file << "property " << property << "\n";
     }
-    text_file << "element face "
-              << (face_properties.empty() ? faces.size() : raw_face_count)
-              << "\n";
-    text_file << (face_properties.empty()
-                      ? "property list uchar int vertex_index\n"
-                      : face_properties);
+    text_file << "element face " << faces.size() << "\n";
+    text_file << "property list uchar " << face_index_type << " vertex_index\n";
     text_file << "end_header\n";
     text_file.close();
 
@@ -69,8 +56,8 @@ std::filesystem::path WriteBinaryPlyMesh(
     write_payload(Write);
     for (const auto& face : faces) {
       Write(uint8_t(3));
-      for (int idx : face) {
-        Write(int32_t(idx));
+      for (const FaceIndex idx : face) {
+        Write(idx);
       }
     }
   }
@@ -102,18 +89,6 @@ std::filesystem::path WriteTextPlyMesh(
     file << face_line << "\n";
   }
   return test_file;
-}
-
-void ExpectPlyMeshError(const std::filesystem::path& path,
-                        const std::string& expected_message) {
-  try {
-    ReadPlyMesh(path);
-    ADD_FAILURE() << "Expected PLY mesh read to fail: " << path;
-  } catch (const std::exception& error) {
-    EXPECT_NE(std::string(error.what()).find(expected_message),
-              std::string::npos)
-        << error.what();
-  }
 }
 
 // Check a mesh vertex or point position.
@@ -176,201 +151,6 @@ TEST(PlyMeshFace, ParameterizedConstructor) {
   EXPECT_EQ(face.vertex_idx1, 10);
   EXPECT_EQ(face.vertex_idx2, 20);
   EXPECT_EQ(face.vertex_idx3, 30);
-}
-
-#ifdef __linux__
-TEST(Ply, FailedOutputIsReported) {
-  const std::filesystem::path path = "/dev/full";
-  const std::vector<PlyPoint> points(1);
-  const PlyTexturedMesh mesh;
-  for (const bool normals : {false, true}) {
-    for (const bool colors : {false, true}) {
-      EXPECT_THROW(WriteTextPlyPoints(path, points, normals, colors),
-                   std::invalid_argument);
-      EXPECT_THROW(WriteBinaryPlyPoints(path, points, normals, colors),
-                   std::invalid_argument);
-    }
-  }
-  EXPECT_THROW(WriteTextPlyMesh(path, mesh), std::invalid_argument);
-  EXPECT_THROW(WriteBinaryPlyMesh(path, mesh), std::invalid_argument);
-}
-#endif  // __linux__
-
-TEST(Ply, BinaryPointWireBytes) {
-  const auto test_dir = CreateTestDir();
-  const auto test_file = test_dir / "wire.ply";
-  const std::array<float, 7> values = {0.0f,
-                                       -0.0f,
-                                       std::numeric_limits<float>::denorm_min(),
-                                       std::numeric_limits<float>::max(),
-                                       std::numeric_limits<float>::lowest(),
-                                       std::numeric_limits<float>::infinity(),
-                                       std::numeric_limits<float>::quiet_NaN()};
-  for (const size_t count : {size_t{0}, size_t{1}, size_t{4097}}) {
-    std::vector<PlyPoint> points(count);
-    for (size_t i = 0; i < count; ++i) {
-      auto& point = points[i];
-      point.x = values[i % values.size()];
-      point.y = values[(i + 1) % values.size()];
-      point.z = values[(i + 2) % values.size()];
-      point.nx = values[(i + 3) % values.size()];
-      point.ny = values[(i + 4) % values.size()];
-      point.nz = values[(i + 5) % values.size()];
-      point.r = static_cast<uint8_t>(i);
-      point.g = static_cast<uint8_t>(17 * i + 3);
-      point.b = static_cast<uint8_t>(31 * i + 7);
-    }
-    for (const bool write_normal : {false, true}) {
-      for (const bool write_rgb : {false, true}) {
-        SCOPED_TRACE(::testing::Message()
-                     << count << " points, normal=" << write_normal
-                     << ", rgb=" << write_rgb);
-        WriteBinaryPlyPoints(test_file, points, write_normal, write_rgb);
-        std::ifstream file(test_file, std::ios::binary);
-        ASSERT_TRUE(file.is_open());
-        const std::string actual((std::istreambuf_iterator<char>(file)),
-                                 std::istreambuf_iterator<char>());
-        const size_t marker = actual.find("end_header");
-        ASSERT_NE(marker, std::string::npos);
-        const size_t header_end = actual.find('\n', marker);
-        ASSERT_NE(header_end, std::string::npos);
-        // The scalar wire writer independently defines field order and endian
-        // conversion, including signed zero and non-finite float bits.
-        std::ostringstream expected(std::ios::out | std::ios::binary);
-        for (const auto& point : points) {
-          WriteBinaryLittleEndian<float>(&expected, point.x);
-          WriteBinaryLittleEndian<float>(&expected, point.y);
-          WriteBinaryLittleEndian<float>(&expected, point.z);
-          if (write_normal) {
-            WriteBinaryLittleEndian<float>(&expected, point.nx);
-            WriteBinaryLittleEndian<float>(&expected, point.ny);
-            WriteBinaryLittleEndian<float>(&expected, point.nz);
-          }
-          if (write_rgb) {
-            WriteBinaryLittleEndian<uint8_t>(&expected, point.r);
-            WriteBinaryLittleEndian<uint8_t>(&expected, point.g);
-            WriteBinaryLittleEndian<uint8_t>(&expected, point.b);
-          }
-        }
-        EXPECT_EQ(actual.substr(header_end + 1), expected.str());
-        const auto decoded = ReadPly(test_file);
-        ASSERT_EQ(decoded.size(), points.size());
-        const auto bits = [](float value) {
-          uint32_t result;
-          std::memcpy(&result, &value, sizeof(result));
-          return result;
-        };
-        for (size_t i = 0; i < points.size(); ++i) {
-          const auto& a = decoded[i];
-          const auto& b = points[i];
-          const std::array<float, 6> actual_values = {
-              a.x, a.y, a.z, a.nx, a.ny, a.nz};
-          const std::array<float, 6> expected_values = {
-              b.x,
-              b.y,
-              b.z,
-              write_normal ? b.nx : 0.0f,
-              write_normal ? b.ny : 0.0f,
-              write_normal ? b.nz : 0.0f};
-          for (size_t field = 0; field < actual_values.size(); ++field) {
-            EXPECT_EQ(bits(actual_values[field]), bits(expected_values[field]));
-          }
-          EXPECT_EQ(a.r, write_rgb ? b.r : 0);
-          EXPECT_EQ(a.g, write_rgb ? b.g : 0);
-          EXPECT_EQ(a.b, write_rgb ? b.b : 0);
-        }
-      }
-    }
-  }
-}
-
-TEST(Ply, ReadBinaryMixedLayoutAndOversizedRecords) {
-  const auto path = CreateTestDir() / "mixed.ply";
-  for (const bool little_endian : {false, true}) {
-    for (const size_t extra_doubles : {size_t{0}, size_t{4096}}) {
-      SCOPED_TRACE(::testing::Message() << "little=" << little_endian
-                                        << ", extra=" << extra_doubles);
-      const size_t count = extra_doubles == 0 ? 2049 : 3;
-      std::ofstream file(path, std::ios::binary);
-      file << "ply\nformat binary_" << (little_endian ? "little" : "big")
-           << "_endian 1.0\nelement vertex " << count
-           << "\nproperty uchar green\nproperty double z\nproperty float nx\n"
-              "property float x\n";
-      for (size_t i = 0; i < extra_doubles; ++i) {
-        file << "property double ignored" << i << '\n';
-      }
-      file << "property uchar blue\nproperty double ny\nproperty float y\n"
-              "property float nz\nproperty uchar red\nend_header\n";
-      const auto write = [&](const auto value) {
-        if (little_endian) {
-          WriteBinaryLittleEndian(&file, value);
-        } else {
-          const auto encoded = NativeToBigEndian(value);
-          file.write(reinterpret_cast<const char*>(&encoded), sizeof(encoded));
-        }
-      };
-      for (size_t i = 0; i < count; ++i) {
-        write(static_cast<uint8_t>(i));
-        write(-2.75 - 0.25 * i);
-        write(0.125f);
-        write(i == 0 ? -0.0f : static_cast<float>(i) + 0.25f);
-        for (size_t extra = 0; extra < extra_doubles; ++extra) write(123.5);
-        write(static_cast<uint8_t>(31 * i + 7));
-        write(-0.5);
-        write(static_cast<float>(i) - 0.75f);
-        write(1.0f);
-        write(static_cast<uint8_t>(17 * i + 3));
-      }
-      file.close();
-      const auto points = ReadPly(path);
-      ASSERT_EQ(points.size(), count);
-      EXPECT_TRUE(std::signbit(points.front().x));
-      for (size_t i = 0; i < count; ++i) {
-        const auto& point = points[i];
-        EXPECT_FLOAT_EQ(point.x,
-                        i == 0 ? -0.0f : static_cast<float>(i) + 0.25f);
-        EXPECT_FLOAT_EQ(point.y, static_cast<float>(i) - 0.75f);
-        EXPECT_FLOAT_EQ(point.z, static_cast<float>(-2.75 - 0.25 * i));
-        EXPECT_FLOAT_EQ(point.nx, 0.125f);
-        EXPECT_FLOAT_EQ(point.ny, -0.5f);
-        EXPECT_FLOAT_EQ(point.nz, 1.0f);
-        EXPECT_EQ(point.r, static_cast<uint8_t>(17 * i + 3));
-        EXPECT_EQ(point.g, static_cast<uint8_t>(i));
-        EXPECT_EQ(point.b, static_cast<uint8_t>(31 * i + 7));
-      }
-    }
-  }
-}
-
-TEST(Ply, ReadBinaryTruncationReportsFirstIncompleteVertex) {
-  const auto path = CreateTestDir() / "truncated-binary.ply";
-  for (const size_t complete_vertices :
-       {size_t{0}, size_t{2730}, size_t{2731}}) {
-    for (const size_t trailing_bytes : {size_t{0}, size_t{7}}) {
-      SCOPED_TRACE(::testing::Message() << complete_vertices << " complete, "
-                                        << trailing_bytes << " trailing bytes");
-      std::ofstream file(path, std::ios::binary);
-      file << "ply\nformat binary_little_endian 1.0\nelement vertex 4097\n"
-              "property float x\nproperty float y\nproperty float z\n"
-              "end_header\n";
-      for (size_t i = 0; i < complete_vertices; ++i) {
-        WriteBinaryLittleEndian<float>(&file, 1.0f);
-        WriteBinaryLittleEndian<float>(&file, 2.0f);
-        WriteBinaryLittleEndian<float>(&file, 3.0f);
-      }
-      const std::array<char, 7> partial{};
-      file.write(partial.data(), trailing_bytes);
-      file.close();
-      try {
-        ReadPly(path);
-        FAIL() << "Expected truncated PLY input to be rejected";
-      } catch (const std::invalid_argument& error) {
-        EXPECT_NE(std::string(error.what())
-                      .find("vertex " + std::to_string(complete_vertices)),
-                  std::string::npos);
-      }
-    }
-  }
 }
 
 TEST(Ply, RoundTripTextPlyPointsFullData) {
@@ -488,43 +268,6 @@ TEST(Ply, RoundTripBinaryPlyPointsFullData) {
   }
 }
 
-TEST(Ply, RoundTripLargeBinaryPlyPointsFullData) {
-  const auto test_file = CreateTestDir() / "large.ply";
-  // Full records exceed 1 MiB and leave a partial final output buffer.
-  std::vector<PlyPoint> original_points(40001);
-  for (size_t i = 0; i < original_points.size(); ++i) {
-    const float value = static_cast<float>(static_cast<int>(i % 2048) - 1024);
-    auto& point = original_points[i];
-    point.x = value / 8.0f;
-    point.y = -value / 16.0f;
-    point.z = static_cast<float>(i) / 32.0f;
-    point.nx = value / 1024.0f;
-    point.ny = -value / 2048.0f;
-    point.nz = static_cast<float>(i % 513) / 512.0f;
-    point.r = static_cast<uint8_t>(i % 256);
-    point.g = static_cast<uint8_t>((i * 7 + 31) % 256);
-    point.b = static_cast<uint8_t>((i * 13 + 127) % 256);
-  }
-
-  WriteBinaryPlyPoints(test_file, original_points, true, true);
-  ASSERT_GT(std::filesystem::file_size(test_file), 1024 * 1024);
-  const auto loaded_points = ReadPly(test_file);
-  ASSERT_EQ(loaded_points.size(), original_points.size());
-  for (size_t i = 0; i < original_points.size(); ++i) {
-    const auto& expected = original_points[i];
-    const auto& actual = loaded_points[i];
-    EXPECT_EQ(actual.x, expected.x);
-    EXPECT_EQ(actual.y, expected.y);
-    EXPECT_EQ(actual.z, expected.z);
-    EXPECT_EQ(actual.nx, expected.nx);
-    EXPECT_EQ(actual.ny, expected.ny);
-    EXPECT_EQ(actual.nz, expected.nz);
-    EXPECT_EQ(actual.r, expected.r);
-    EXPECT_EQ(actual.g, expected.g);
-    EXPECT_EQ(actual.b, expected.b);
-  }
-}
-
 TEST(Ply, RoundTripBinaryPlyPointsXYZOnly) {
   const auto test_dir = CreateTestDir();
   const auto test_file = test_dir / "test.ply";
@@ -581,46 +324,27 @@ TEST(Ply, ReadMeshVerticesAsPoints) {
   }
 }
 
-TEST(Ply, ReadRejectsNonemptyElementsBeforeVertices) {
-  for (const std::string format :
-       {"ascii", "binary_little_endian", "binary_big_endian"}) {
-    SCOPED_TRACE(format);
-    const auto path = CreateTestDir() / "preceding.ply";
-    std::ofstream file(path, std::ios::binary);
-    file << "ply\nformat " << format
-         << " 1.0\n"
-            "element junk 1\nproperty float a\nproperty float b\nproperty "
-            "float c\n"
-            "element vertex 1\nproperty float x\nproperty float y\nproperty "
-            "float z\nend_header\n";
-    if (format == "ascii") {
-      file << "99 98 97\n1 2 3\n";
-    } else {
-      for (const float value : {99.0f, 98.0f, 97.0f, 1.0f, 2.0f, 3.0f}) {
-        if (format == "binary_little_endian")
-          WriteBinaryLittleEndian<float>(&file, value);
-        else {
-          const float encoded = NativeToBigEndian(value);
-          file.write(reinterpret_cast<const char*>(&encoded), sizeof(encoded));
-        }
-      }
-    }
-    file.close();
-    EXPECT_THROW(ReadPly(path), std::exception);
+TEST(Ply, ReadHeaderWithTabsAndRepeatedSpaces) {
+  const auto path = CreateTestDir() / "whitespace.ply";
+  {
+    std::ofstream file(path);
+    file << "ply\nformat  ascii\t1.0\nelement\tvertex 3\n"
+         << "property\tfloat  x\nproperty float\ty\nproperty  float z\n"
+         << "property\tuchar\tred\nproperty uchar green\nproperty uchar blue\n"
+         << "element\tface 1\nproperty list  uchar int vertex_indices\n"
+         << "end_header\n"
+         << "0 0 0 10 20 30\n1 0 0 10 20 30\n0 1 0 10 20 30\n3 0 1 2\n";
   }
-}
-
-TEST(Ply, ReadAllowsEmptyElementsBeforeVertices) {
-  const auto path = CreateTestDir() / "preceding-empty.ply";
-  std::ofstream file(path);
-  file << "ply\nformat ascii 1.0\nelement junk 0\nproperty float value\n"
-          "element vertex 1\nproperty float x\nproperty float y\nproperty "
-          "float z\n"
-          "end_header\n1 2 3\n";
-  file.close();
   const auto points = ReadPly(path);
-  ASSERT_EQ(points.size(), 1);
-  ExpectPositionEq(points.front(), 1.0f, 2.0f, 3.0f);
+  ASSERT_EQ(points.size(), 3);
+  ExpectPositionEq(points[1], 1, 0, 0);
+  ExpectColorEq(points[1], 10, 20, 30);
+  EXPECT_TRUE(HasPlyMeshFaces(path));
+  const auto mesh = ReadPlyMesh(path).mesh;
+  ASSERT_EQ(mesh.vertices.size(), 3);
+  ExpectPositionEq(mesh.vertices[1], 1, 0, 0);
+  ExpectColorEq(mesh.vertices[1], 10, 20, 30);
+  ASSERT_EQ(mesh.faces.size(), 1);
 }
 
 TEST(Ply, ReadTextZeroVerticesIgnoresFollowingElements) {
@@ -800,53 +524,6 @@ TEST(Ply, RoundTripBinaryTexturedPlyMesh) {
   WriteBinaryPlyMesh(test_file, original);
   PlyTexturedMesh loaded = ReadPlyMesh(test_file);
   VerifyTexturedMesh(loaded, original);
-}
-
-TEST(Ply, BinaryMeshRejectsInvalidInputBeforeOpeningOutput) {
-  const auto path = CreateTestDir() / "existing_mesh.ply";
-  const std::string previous = "Retain existing output on invalid mesh";
-  const auto ExpectRefusal = [&](const PlyTexturedMesh& mesh,
-                                 const std::string& message) {
-    {
-      std::ofstream output(path, std::ios::binary);
-      output << previous;
-    }
-    try {
-      WriteBinaryPlyMesh(path, mesh);
-      ADD_FAILURE() << "Expected invalid binary PLY mesh refusal";
-    } catch (const std::invalid_argument& error) {
-      if (!message.empty()) {
-        EXPECT_NE(std::string(error.what()).find(message), std::string::npos);
-      }
-    }
-    std::ifstream input(path, std::ios::binary);
-    const std::string retained((std::istreambuf_iterator<char>(input)), {});
-    EXPECT_EQ(retained, previous);
-  };
-  for (const bool textured : {false, true}) {
-    for (const size_t index :
-         {static_cast<size_t>(std::numeric_limits<int32_t>::max()) + 1,
-          std::numeric_limits<size_t>::max()}) {
-      for (const size_t face_index : {0, 1}) {
-        for (int slot = 0; slot < 3; ++slot) {
-          auto mesh = CreateTestTexturedMesh();
-          if (!textured) mesh.face_uvs.clear();
-          auto& face = mesh.mesh.faces[face_index];
-          const std::array<size_t*, 3> indices = {
-              &face.vertex_idx1, &face.vertex_idx2, &face.vertex_idx3};
-          *indices[slot] = index;
-          ExpectRefusal(mesh, "binary PLY int range");
-        }
-      }
-    }
-    auto mesh = CreateTestTexturedMesh();
-    if (!textured) mesh.face_uvs.clear();
-    mesh.mesh.faces.back().vertex_idx3 = mesh.mesh.vertices.size();
-    ExpectRefusal(mesh, "");
-  }
-  auto mesh = CreateTestTexturedMesh();
-  mesh.face_uvs.pop_back();
-  ExpectRefusal(mesh, "Expected 6 UV coordinates");
 }
 
 TEST(Ply, ReadPlyMeshWithoutTexcoords) {
@@ -1150,214 +827,31 @@ TEST(Ply, ReadBinaryPlyMeshWithMixedColorTypes) {
   ExpectColorEq(mesh.vertices[1], 10, 255, 127);
 }
 
-TEST(Ply, ReadBinaryMeshFaceIntegerTypes) {
-  for (const std::string format :
-       {"binary_little_endian", "binary_big_endian"}) {
-    for (const std::string type :
-         {"ushort", "uint16", "uchar", "uint8", "uint", "uint32"}) {
-      const size_t num_vertices =
-          (type == "ushort" || type == "uint16") ? 32769 : 256;
-      const uint32_t index = static_cast<uint32_t>(num_vertices - 1);
-      const auto path = WriteBinaryPlyMesh(
-          "face_types.ply",
-          format,
-          num_vertices,
-          {"uchar x", "uchar y", "uchar z"},
-          [&](const auto& Write) {
-            for (size_t i = 0; i < num_vertices * 3; ++i) Write(uint8_t(0));
-            Write(uint8_t(3));
-            for (int i = 0; i < 3; ++i) {
-              if (type == "ushort" || type == "uint16")
-                Write(uint16_t(index));
-              else if (type == "uchar" || type == "uint8")
-                Write(uint8_t(index));
-              else
-                Write(uint32_t(index));
-            }
-          },
-          {},
-          "property list uchar " + type + " vertex_index\n",
-          1);
-      const auto mesh = ReadPlyMesh(path).mesh;
-      ASSERT_EQ(mesh.faces.size(), 1);
-      EXPECT_EQ(mesh.faces[0].vertex_idx1, index) << format << " " << type;
-    }
-    for (const std::string type :
-         {"char", "int8", "short", "int16", "int", "int32"}) {
-      const auto path = WriteBinaryPlyMesh(
-          "negative_index.ply",
-          format,
-          1,
-          {"uchar x", "uchar y", "uchar z"},
-          [&](const auto& Write) {
-            Write(uint8_t(0));
-            Write(uint8_t(0));
-            Write(uint8_t(0));
-            Write(uint8_t(3));
-            if (type == "char" || type == "int8")
-              Write(int8_t(-1));
-            else if (type == "short" || type == "int16")
-              Write(int16_t(-1));
-            else
-              Write(int32_t(-1));
-          },
-          {},
-          "property list uchar " + type + " vertex_index\n",
-          1);
-      ExpectPlyMeshError(path, "Negative face vertex index");
-    }
-    for (const uint32_t index : {uint32_t(1),
-                                 uint32_t(0x7fffffff),
-                                 uint32_t(0x80000000),
-                                 uint32_t(0xffffffff)}) {
-      const auto path = WriteBinaryPlyMesh(
-          "large_index.ply",
-          format,
-          1,
-          {"uchar x", "uchar y", "uchar z"},
-          [&](const auto& Write) {
-            Write(uint8_t(0));
-            Write(uint8_t(0));
-            Write(uint8_t(0));
-            Write(uint8_t(3));
-            Write(index);
-          },
-          {},
-          "property list uchar uint32 vertex_index\n",
-          1);
-      ExpectPlyMeshError(path, "Face vertex index out of bounds");
-    }
-    for (const std::string type : {"char",
-                                   "int8",
-                                   "uchar",
-                                   "uint8",
-                                   "short",
-                                   "int16",
-                                   "ushort",
-                                   "uint16",
-                                   "int",
-                                   "int32",
-                                   "uint",
-                                   "uint32"}) {
-      const auto path = WriteBinaryPlyMesh(
-          "count_type.ply",
-          format,
-          1,
-          {"uchar x", "uchar y", "uchar z"},
-          [&](const auto& Write) {
-            Write(uint8_t(0));
-            Write(uint8_t(0));
-            Write(uint8_t(0));
-            if (type == "char" || type == "int8")
-              Write(int8_t(3));
-            else if (type == "uchar" || type == "uint8")
-              Write(uint8_t(3));
-            else if (type == "short" || type == "int16")
-              Write(int16_t(3));
-            else if (type == "ushort" || type == "uint16")
-              Write(uint16_t(3));
-            else if (type == "int" || type == "int32")
-              Write(int32_t(3));
-            else
-              Write(uint32_t(3));
-            Write(uint8_t(0));
-            Write(uint8_t(0));
-            Write(uint8_t(0));
-          },
-          {},
-          "property list " + type + " uchar vertex_index\n",
-          1);
-      EXPECT_EQ(ReadPlyMesh(path).mesh.faces.size(), 1)
-          << format << " " << type;
-      if (type == "char" || type == "int8" || type == "short" ||
-          type == "int16" || type == "int" || type == "int32") {
-        const auto negative_path = WriteBinaryPlyMesh(
-            "negative_count.ply",
-            format,
-            1,
-            {"uchar x", "uchar y", "uchar z"},
-            [&](const auto& Write) {
-              for (int i = 0; i < 3; ++i) Write(uint8_t(0));
-              if (type == "char" || type == "int8")
-                Write(int8_t(-1));
-              else if (type == "short" || type == "int16")
-                Write(int16_t(-1));
-              else
-                Write(int32_t(-1));
-            },
-            {},
-            "property list " + type + " uchar vertex_index\n",
-            1);
-        ExpectPlyMeshError(negative_path,
-                           "Only triangular faces are supported");
-      }
-    }
-    for (const std::string declaration :
-         {"float uchar", "uchar float", "double uchar", "uchar float64"}) {
-      const auto path = WriteBinaryPlyMesh(
-          "float_face.ply",
-          format,
-          1,
-          {"uchar x", "uchar y", "uchar z"},
-          [](const auto& Write) {
-            Write(uint8_t(0));
-            Write(uint8_t(0));
-            Write(uint8_t(0));
-          },
-          {},
-          "property list " + declaration + " vertex_index\n",
-          1);
-      ExpectPlyMeshError(path, "Unsupported PLY face data type");
-    }
-  }
-}
+TEST(Ply, ReadBinaryPlyMeshUshortFaceIndices) {
+  // Index 32768 does not fit into a signed 16-bit integer.
+  constexpr size_t kNumVertices = 40001;
+  const std::vector<std::array<uint16_t, 3>> faces = {{0, 32768, 40000}};
+  const auto path = WriteBinaryPlyMesh(
+      "mesh_ushort_indices.ply",
+      "binary_little_endian",
+      kNumVertices,
+      {"float x", "float y", "float z"},
+      [](const auto& Write) {
+        for (size_t i = 0; i < kNumVertices; ++i) {
+          Write(0.0f);
+          Write(0.0f);
+          Write(0.0f);
+        }
+      },
+      faces,
+      "ushort");
 
-TEST(Ply, ReadBinaryMeshTexcoordTruncation) {
-  for (const std::string format :
-       {"binary_little_endian", "binary_big_endian"}) {
-    const auto path = WriteBinaryPlyMesh(
-        "mesh_uv.ply",
-        format,
-        3,
-        {"uchar x", "uchar y", "uchar z"},
-        [](const auto& Write) {
-          for (int i = 0; i < 9; ++i) Write(uint8_t(0));
-          for (int face = 0; face < 2; ++face) {
-            Write(uint8_t(3));
-            for (int i = 0; i < 3; ++i) Write(int32_t(i));
-            Write(uint8_t(6));
-            for (int i = 0; i < 6; ++i) Write(float(face * 6 + i) / 4.0f);
-          }
-        },
-        {},
-        "property list uchar int vertex_index\nproperty list uchar float "
-        "texcoord\n",
-        2);
-    const auto mesh = ReadPlyMesh(path);
-    ASSERT_EQ(mesh.face_uvs.size(), 12);
-    for (int i = 0; i < 12; ++i)
-      EXPECT_FLOAT_EQ(mesh.face_uvs[i], float(i) / 4.0f);
-    std::ifstream input(path, std::ios::binary);
-    const std::vector<char> bytes((std::istreambuf_iterator<char>(input)), {});
-    input.close();
-    // Cut at every byte of each face's UV count and payload, including the
-    // first face (which leaves the second face unread).
-    for (int face = 0; face < 2; ++face) {
-      const size_t uv_offset = bytes.size() - (2 - face) * 38 + 13;
-      for (size_t length = 0; length < 25; ++length) {
-        std::ofstream output(path, std::ios::binary | std::ios::trunc);
-        output.write(bytes.data(), uv_offset + length);
-        output.close();
-        ExpectPlyMeshError(path, "texcoord");
-      }
-      std::vector<char> wrong_count = bytes;
-      wrong_count[uv_offset] = 5;
-      std::ofstream output(path, std::ios::binary | std::ios::trunc);
-      output.write(wrong_count.data(), wrong_count.size());
-      output.close();
-      ExpectPlyMeshError(path, "Expected 6 texture coordinates");
-    }
-  }
+  const auto mesh = ReadPlyMesh(path).mesh;
+  ASSERT_EQ(mesh.vertices.size(), kNumVertices);
+  ASSERT_EQ(mesh.faces.size(), 1);
+  EXPECT_EQ(mesh.faces[0].vertex_idx1, 0);
+  EXPECT_EQ(mesh.faces[0].vertex_idx2, 32768);
+  EXPECT_EQ(mesh.faces[0].vertex_idx3, 40000);
 }
 
 TEST(Ply, ReadTextPlyMeshWithFloatColors) {

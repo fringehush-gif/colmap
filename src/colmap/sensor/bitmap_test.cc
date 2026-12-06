@@ -2,24 +2,12 @@
 
 #include "colmap/sensor/bitmap.h"
 
-#include "colmap/sensor/bitmap_reader.h"
-#include "colmap/sensor/bitmap_rgb8.h"
 #include "colmap/util/testing.h"
 
-#include <array>
-#include <cmath>
-#include <cstdint>
 #include <fstream>
-#include <future>
 #include <iterator>
-#include <limits>
-#include <optional>
-#include <random>
-#include <stdexcept>
 #include <string>
-#include <thread>
 #include <tuple>
-#include <utility>
 #include <vector>
 
 #include <OpenImageIO/imagebufalgo.h>
@@ -34,10 +22,8 @@ void WriteImageOIIO(const int width,
                     const int height,
                     const int channels,
                     const std::filesystem::path& path,
-                    const uint8_t* data,
-                    const char* colorspace = nullptr) {
+                    const uint8_t* data) {
   OIIO::ImageSpec spec(width, height, channels, OIIO::TypeDesc::UINT8);
-  if (colorspace != nullptr) spec.attribute("oiio:ColorSpace", colorspace);
   if (channels == 2 || channels == 4) {
     spec["oiio:UnassociatedAlpha"] = 1;
   }
@@ -195,55 +181,6 @@ TEST(Bitmap, AllocateGrey) {
   EXPECT_FALSE(bitmap.IsRGB());
   EXPECT_TRUE(bitmap.IsGrey());
   EXPECT_FALSE(bitmap.IsEmpty());
-}
-
-TEST(Bitmap, ValidSizeDomain) {
-  constexpr int kMax = std::numeric_limits<int>::max();
-  EXPECT_TRUE(Bitmap::IsValidSize(kMax, 1, 1));
-  EXPECT_TRUE(Bitmap::IsValidSize(1, kMax, 1));
-  EXPECT_TRUE(Bitmap::IsValidSize(kMax / 3, 1, 3));
-  EXPECT_TRUE(Bitmap::IsValidSize(1, kMax / 3, 3));
-  EXPECT_FALSE(Bitmap::IsValidSize(kMax / 3 + 1, 1, 3));
-  EXPECT_FALSE(Bitmap::IsValidSize(1, kMax / 3 + 1, 3));
-  EXPECT_FALSE(Bitmap::IsValidSize(46341, 46341, 1));
-  EXPECT_FALSE(Bitmap::IsValidSize(-1, -1, 1));
-  EXPECT_FALSE(Bitmap::IsValidSize(1, 1, 0));
-  EXPECT_FALSE(Bitmap::IsValidSize(1, 1, 4));
-  EXPECT_TRUE(Bitmap::IsValidSize(0, kMax, 3));
-  EXPECT_TRUE(Bitmap::IsValidSize(kMax / 3, 0, 3));
-}
-
-TEST(Bitmap, RejectUnrepresentableStorageDimensions) {
-  const std::array<std::pair<int, int>, 6> invalid = {
-      std::pair<int, int>{65537, 65537},
-      {46341, 46341},
-      {std::numeric_limits<int>::max(), 2},
-      {-2, -3},
-      {-1, 1},
-      {1, -1}};
-  for (const bool as_rgb : {false, true}) {
-    for (const auto& [width, height] : invalid) {
-      EXPECT_THROW(Bitmap(width, height, as_rgb), std::invalid_argument);
-    }
-  }
-  // Preserve empty allocation semantics without overflowing the pitch.
-  EXPECT_TRUE(Bitmap(0, 3, true).IsEmpty());
-  EXPECT_TRUE(Bitmap(3, 0, true).IsEmpty());
-  EXPECT_THROW(Bitmap(std::numeric_limits<int>::max(), 0, true),
-               std::invalid_argument);
-}
-
-TEST(Bitmap, InvalidRescaleDimensionsPreserveSource) {
-  for (const bool as_rgb : {false, true}) {
-    Bitmap bitmap(7, 9, as_rgb);
-    bitmap.Fill(BitmapColor<uint8_t>(17, 71, 131));
-    const auto expected = bitmap.RowMajorData();
-    EXPECT_THROW(bitmap.Rescale(65537, 65537), std::invalid_argument);
-    EXPECT_THROW(bitmap.Rescale(-2, -3), std::invalid_argument);
-    EXPECT_EQ(bitmap.Width(), 7);
-    EXPECT_EQ(bitmap.Height(), 9);
-    EXPECT_EQ(bitmap.RowMajorData(), expected);
-  }
 }
 
 TEST(Bitmap, MoveConstructEmpty) {
@@ -469,46 +406,48 @@ TEST(Bitmap, InterpolateBilinearGrey) {
   EXPECT_NEAR(color->r, 25.0f, 1e-5);
 }
 
-TEST(Bitmap, InterpolationRejectsNonfiniteAndHugeCoordinates) {
-  const std::vector<double> invalid_coordinates = {
-      std::numeric_limits<double>::quiet_NaN(),
-      std::numeric_limits<double>::infinity(),
-      -std::numeric_limits<double>::infinity(),
-      std::numeric_limits<double>::max(),
-      -std::numeric_limits<double>::max(),
-      static_cast<double>(std::numeric_limits<int>::max()),
-      static_cast<double>(std::numeric_limits<int>::min())};
-  for (const bool as_rgb : {false, true}) {
-    const Bitmap bitmap(10, 9, as_rgb);
-    for (const double value : invalid_coordinates) {
-      EXPECT_FALSE(bitmap.InterpolateNearestNeighbor(value, 0.0));
-      EXPECT_FALSE(bitmap.InterpolateNearestNeighbor(0.0, value));
-      EXPECT_FALSE(bitmap.InterpolateBilinear(value, 0.0));
-      EXPECT_FALSE(bitmap.InterpolateBilinear(0.0, value));
+TEST(Bitmap, InterpolateBilinearGreyWithGradients) {
+  Bitmap bitmap(11, 10, /*as_rgb=*/false);
+  for (int y = 0; y < bitmap.Height(); ++y) {
+    for (int x = 0; x < bitmap.Width(); ++x) {
+      bitmap.SetPixel(x, y, BitmapColor<uint8_t>(2 * x + 3 * y + 10));
     }
   }
-}
+  double dx = 0.0;
+  double dy = 0.0;
+  auto val = bitmap.InterpolateBilinearGrey(4.35, 3.65, &dx, &dy);
+  ASSERT_TRUE(val.has_value());
+  EXPECT_DOUBLE_EQ(*val, 2.0 * 4.35 + 3.0 * 3.65 + 10.0);
+  EXPECT_DOUBLE_EQ(dx, 2.0);
+  EXPECT_DOUBLE_EQ(dy, 3.0);
 
-TEST(Bitmap, InterpolationPreservesBorderConventions) {
-  const Bitmap bitmap(10, 9, false);
-  EXPECT_FALSE(bitmap.InterpolateNearestNeighbor(-0.5, 0.0));
-  EXPECT_TRUE(
-      bitmap.InterpolateNearestNeighbor(std::nextafter(-0.5, 0.0), 0.0));
-  EXPECT_FALSE(bitmap.InterpolateNearestNeighbor(9.5, 0.0));
-  EXPECT_TRUE(bitmap.InterpolateNearestNeighbor(std::nextafter(9.5, 0.0), 0.0));
-  EXPECT_FALSE(bitmap.InterpolateNearestNeighbor(0.0, 8.5));
-  EXPECT_TRUE(bitmap.InterpolateNearestNeighbor(0.0, std::nextafter(8.5, 0.0)));
-  EXPECT_TRUE(bitmap.InterpolateBilinear(0.0, 0.0));
-  EXPECT_FALSE(bitmap.InterpolateBilinear(9.0, 0.0));
-  EXPECT_TRUE(bitmap.InterpolateBilinear(std::nextafter(9.0, 0.0), 0.0));
-  EXPECT_FALSE(bitmap.InterpolateBilinear(0.0, 8.0));
-  EXPECT_TRUE(bitmap.InterpolateBilinear(0.0, std::nextafter(8.0, 0.0)));
-  const Bitmap empty;
-  EXPECT_FALSE(empty.InterpolateNearestNeighbor(0.0, 0.0));
-  EXPECT_FALSE(empty.InterpolateBilinear(0.0, 0.0));
-  const Bitmap single(1, 1, false);
-  EXPECT_TRUE(single.InterpolateNearestNeighbor(0.0, 0.0));
-  EXPECT_FALSE(single.InterpolateBilinear(0.0, 0.0));
+  // Finite-difference check on a non-linear pixel neighborhood.
+  bitmap.SetPixel(5, 4, BitmapColor<uint8_t>(200));
+  val = bitmap.InterpolateBilinearGrey(4.35, 3.65, &dx, &dy);
+  ASSERT_TRUE(val.has_value());
+  const double eps = 1e-5;
+  const auto vp_x = bitmap.InterpolateBilinearGrey(4.35 + eps, 3.65);
+  const auto vm_x = bitmap.InterpolateBilinearGrey(4.35 - eps, 3.65);
+  ASSERT_TRUE(vp_x.has_value() && vm_x.has_value());
+  EXPECT_NEAR(dx, (*vp_x - *vm_x) / (2.0 * eps), 1e-8);
+  const auto vp_y = bitmap.InterpolateBilinearGrey(4.35, 3.65 + eps);
+  const auto vm_y = bitmap.InterpolateBilinearGrey(4.35, 3.65 - eps);
+  ASSERT_TRUE(vp_y.has_value() && vm_y.has_value());
+  EXPECT_NEAR(dy, (*vp_y - *vm_y) / (2.0 * eps), 1e-8);
+
+  // Out-of-bounds and NaN return std::nullopt; RGB and empty bitmaps throw.
+  EXPECT_FALSE(bitmap.InterpolateBilinearGrey(-0.1, 3.0).has_value());
+  EXPECT_FALSE(bitmap.InterpolateBilinearGrey(10.0, 3.0).has_value());
+  EXPECT_FALSE(bitmap.InterpolateBilinearGrey(3.0, 9.0).has_value());
+  EXPECT_FALSE(bitmap
+                   .InterpolateBilinearGrey(
+                       std::numeric_limits<double>::quiet_NaN(), 3.0)
+                   .has_value());
+  Bitmap rgb(11, 10, /*as_rgb=*/true);
+  EXPECT_THROW(rgb.InterpolateBilinearGrey(3.0, 3.0, &dx, &dy),
+               std::invalid_argument);
+  Bitmap empty;
+  EXPECT_THROW(empty.InterpolateBilinearGrey(0.0, 0.0), std::invalid_argument);
 }
 
 TEST(Bitmap, InterpolateBilinearOutOfBounds) {
@@ -522,6 +461,8 @@ TEST(Bitmap, InterpolateBilinearOutOfBounds) {
   EXPECT_FALSE(bitmap.InterpolateBilinear(-0.5, 5.0).has_value());
   // Negative y: y0=-1 < 0
   EXPECT_FALSE(bitmap.InterpolateBilinear(5.0, -0.5).has_value());
+  // Empty bitmap
+  EXPECT_FALSE(Bitmap().InterpolateBilinear(0.0, 0.0).has_value());
 }
 
 TEST(Bitmap, RescaleRGB) {
@@ -552,49 +493,6 @@ TEST(Bitmap, RescaleGrey) {
   EXPECT_EQ(bitmap2.Channels(), 1);
 }
 
-TEST(Bitmap, RescaleGrayTriangleMatchesOIIO) {
-  for (const auto shape : {std::array{61, 43, 31, 22},
-                           std::array{8, 5, 4, 3},
-                           std::array{7, 5, 1, 1},
-                           std::array{65, 33, 65, 17},
-                           std::array{65, 33, 33, 33},
-                           std::array{257, 255, 13, 11}}) {
-    for (const int pattern : {0, 127, 255, -1, -2}) {
-      SCOPED_TRACE(pattern);
-      SCOPED_TRACE(shape[0]);
-      Bitmap bitmap(shape[0], shape[1], false);
-      auto& pixels = bitmap.RowMajorData();
-      for (size_t i = 0; i < pixels.size(); ++i) {
-        pixels[i] =
-            pattern >= 0 ? static_cast<uint8_t>(pattern)
-            : pattern == -1
-                ? static_cast<uint8_t>(i * 37 + 11)
-                : static_cast<uint8_t>(i == pixels.size() / 2 ? 255 : 0);
-      }
-      const auto input = pixels;
-      std::vector<uint8_t> expected(static_cast<size_t>(shape[2]) * shape[3]);
-      OIIO::ImageBuf source(
-          OIIO::ImageSpec(shape[0], shape[1], 1, OIIO::TypeDesc::UINT8),
-          pixels.data());
-      OIIO::ImageBuf target(
-          OIIO::ImageSpec(shape[2], shape[3], 1, OIIO::TypeDesc::UINT8),
-          expected.data());
-#if OIIO_VERSION >= OIIO_MAKE_VERSION(3, 0, 0)
-      ASSERT_TRUE(OIIO::ImageBufAlgo::resize(
-          target, source, {{"filtername", "triangle"}}));
-#else
-      ASSERT_TRUE(OIIO::ImageBufAlgo::resize(target, source, "triangle", 0.0f));
-#endif
-      ASSERT_EQ(bitmap.RowMajorData(), input);
-      bitmap.Rescale(shape[2], shape[3], Bitmap::RescaleFilter::kBilinear);
-      EXPECT_EQ(bitmap.RowMajorData(), expected);
-      EXPECT_EQ(bitmap.Width(), shape[2]);
-      EXPECT_EQ(bitmap.Height(), shape[3]);
-      EXPECT_EQ(bitmap.Channels(), 1);
-    }
-  }
-}
-
 TEST(Bitmap, RescaleFilters) {
   Bitmap bitmap(4, 4, /*as_rgb=*/false);
   bitmap.Fill(BitmapColor<uint8_t>(0));
@@ -606,53 +504,6 @@ TEST(Bitmap, RescaleFilters) {
   box.Rescale(1, 1, Bitmap::RescaleFilter::kBox);
 
   EXPECT_NE(bilinear.GetPixel(0, 0)->r, box.GetPixel(0, 0)->r);
-}
-
-TEST(Bitmap, RescaleSameGridPreservesPixelsAndStorage) {
-  for (const bool as_rgb : {false, true}) {
-    for (const auto filter :
-         {Bitmap::RescaleFilter::kBilinear, Bitmap::RescaleFilter::kBox}) {
-      Bitmap bitmap(7, 5, as_rgb);
-      auto& pixels = bitmap.RowMajorData();
-      for (size_t idx = 0; idx < pixels.size(); ++idx) {
-        pixels[idx] = static_cast<uint8_t>((idx * 37 + 11) % 256);
-      }
-      const auto expected = pixels;
-      const auto* original_storage = pixels.data();
-
-      bitmap.Rescale(7, 5, filter);
-
-      EXPECT_EQ(bitmap.Width(), 7);
-      EXPECT_EQ(bitmap.Height(), 5);
-      EXPECT_EQ(bitmap.Channels(), as_rgb ? 3 : 1);
-      EXPECT_EQ(bitmap.RowMajorData().data(), original_storage);
-      EXPECT_EQ(bitmap.RowMajorData(), expected);
-    }
-  }
-}
-
-TEST(Bitmap, RescaleOnlyOneAxisChanges) {
-  for (const bool as_rgb : {false, true}) {
-    for (const auto filter :
-         {Bitmap::RescaleFilter::kBilinear, Bitmap::RescaleFilter::kBox}) {
-      for (const auto dimensions : {std::pair{9, 5}, std::pair{7, 3}}) {
-        Bitmap bitmap(7, 5, as_rgb);
-        auto& pixels = bitmap.RowMajorData();
-        for (size_t idx = 0; idx < pixels.size(); ++idx) {
-          pixels[idx] = static_cast<uint8_t>((idx * 37 + 11) % 256);
-        }
-
-        bitmap.Rescale(dimensions.first, dimensions.second, filter);
-
-        EXPECT_EQ(bitmap.Width(), dimensions.first);
-        EXPECT_EQ(bitmap.Height(), dimensions.second);
-        EXPECT_EQ(bitmap.Channels(), as_rgb ? 3 : 1);
-        EXPECT_EQ(bitmap.NumBytes(),
-                  static_cast<size_t>(dimensions.first * dimensions.second) *
-                      bitmap.Channels());
-      }
-    }
-  }
 }
 
 TEST(Bitmap, Thumbnail) {
@@ -843,32 +694,6 @@ TEST(Bitmap, CropOutOfBounds) {
   EXPECT_EQ(bitmap.Height(), 6);
 }
 
-TEST(Bitmap, CropOverflowRejectedAtBounds) {
-  Bitmap bitmap(10, 6, /*as_rgb=*/true);
-  bitmap.Fill(BitmapColor<uint8_t>(17, 71, 131));
-  const auto original_data = bitmap.RowMajorData();
-  const auto expect_rejected = [&](int left,
-                                   int top,
-                                   int width,
-                                   int height,
-                                   const char* expected_check) {
-    try {
-      bitmap.Crop(left, top, width, height);
-      FAIL() << "Crop unexpectedly accepted an out-of-range rectangle";
-    } catch (const std::invalid_argument& error) {
-      EXPECT_THAT(error.what(), ::testing::HasSubstr(expected_check));
-    }
-    EXPECT_EQ(bitmap.Width(), 10);
-    EXPECT_EQ(bitmap.Height(), 6);
-    EXPECT_EQ(bitmap.RowMajorData(), original_data);
-  };
-  const int max = std::numeric_limits<int>::max();
-  expect_rejected(max, 0, 1, 1, "left <= width_");
-  expect_rejected(0, max, 1, 1, "top <= height_");
-  expect_rejected(1, 0, max, 1, "width <= width_ - left");
-  expect_rejected(0, 1, 1, max, "height <= height_ - top");
-}
-
 TEST(Bitmap, Clone) {
   Bitmap bitmap(100, 80, /*as_rgb=*/true);
   bitmap.Fill(BitmapColor<uint8_t>(0, 0, 0));
@@ -1029,6 +854,25 @@ TEST(Bitmap, CloneMetaData) {
   EXPECT_EQ(value, kValue);
 }
 
+TEST(Bitmap, CloneMetaDataPreservesTargetChannels) {
+  for (const bool as_rgb : {false, true}) {
+    SCOPED_TRACE(as_rgb);
+    const Bitmap source(3, 2, /*as_rgb=*/!as_rgb);
+    Bitmap target(5, 4, as_rgb);
+    target.Fill(BitmapColor<uint8_t>(12, 34, 56));
+    source.CloneMetadata(&target);
+    int metadata_channels = 0;
+    ASSERT_TRUE(target.GetMetaData("nchannels", "int", &metadata_channels));
+    ASSERT_EQ(metadata_channels, target.Channels());
+
+    const auto path = CreateTestDir() / "cloned_metadata.png";
+    ASSERT_TRUE(target.Write(path));
+    Bitmap read_bitmap;
+    ASSERT_TRUE(read_bitmap.Read(path, as_rgb));
+    EXPECT_EQ(read_bitmap.RowMajorData(), target.RowMajorData());
+  }
+}
+
 TEST(Bitmap, ExifOrientation) {
   Bitmap bitmap(100, 80, /*as_rgb=*/true);
 
@@ -1069,6 +913,21 @@ TEST(Bitmap, ExifCameraModelNoModel) {
   EXPECT_FALSE(bitmap.ExifCameraModel().has_value());
 }
 
+TEST(Bitmap, ExifCameraModelUnknownFocalLength) {
+  Bitmap bitmap(100, 80, /*as_rgb=*/true);
+  bitmap.SetMetaData("Make", "make");
+  bitmap.SetMetaData("Model", "model");
+  const float unknown_focal_length = 0.f;
+  bitmap.SetMetaData(
+      "Exif:FocalLengthIn35mmFilm", "float", &unknown_focal_length);
+  bitmap.SetMetaData("Exif:FocalLength", "float", &unknown_focal_length);
+  EXPECT_FALSE(bitmap.ExifCameraModel().has_value());
+
+  const float focal_length = 35.f;
+  bitmap.SetMetaData("Exif:FocalLength", "float", &focal_length);
+  EXPECT_EQ(bitmap.ExifCameraModel(), "make-model-35.000000-100x80");
+}
+
 TEST(Bitmap, ExifCameraModelNoFocalLength) {
   Bitmap bitmap(100, 80, /*as_rgb=*/true);
   bitmap.SetMetaData("Make", "make");
@@ -1090,28 +949,11 @@ TEST(Bitmap, ExifFocalLengthIn35mm) {
   const auto focal_length = bitmap.ExifFocalLength();
   EXPECT_TRUE(focal_length.has_value());
   EXPECT_NEAR(focal_length.value(), 207.17, 0.1);
-}
 
-TEST(Bitmap, ExifFocalLengthIn35mmLargeDimensions) {
-  // Thin images cover both dimension squares without allocating huge rasters.
-  for (const auto& [width, height] : {std::pair{50000, 1},
-                                      std::pair{1, 50000},
-                                      std::pair{65536, 1},
-                                      std::pair{1, 65536}}) {
-    Bitmap bitmap(width, height, /*as_rgb=*/false);
-    const float focal_length_in_35mm_film = 50.f;
-    bitmap.SetMetaData(
-        "Exif:FocalLengthIn35mmFilm", "float", &focal_length_in_35mm_film);
-
-    const auto focal_length = bitmap.ExifFocalLength();
-    ASSERT_TRUE(focal_length.has_value());
-    EXPECT_TRUE(std::isfinite(*focal_length));
-    const double width_double = width;
-    const double height_double = height;
-    const double expected =
-        50.0 / 43.27 * std::hypot(width_double, height_double);
-    EXPECT_NEAR(*focal_length, expected, expected * 1e-12);
-  }
+  Bitmap large_bitmap(50000, 2, /*as_rgb=*/false);
+  large_bitmap.SetMetaData(
+      "Exif:FocalLengthIn35mmFilm", "float", &focal_length_in_35mm_film);
+  EXPECT_NEAR(large_bitmap.ExifFocalLength().value(), 80887.45, 0.1);
 }
 
 TEST(Bitmap, ExifFocalLengthWithPlane) {
@@ -1277,8 +1119,7 @@ TEST(Bitmap, ReadWriteUnicodePath) {
   // as UTF-8. On Windows, path.string() would mangle these characters using
   // the system locale and the read/write would fail.
   const std::filesystem::path filename =
-      CreateTestDir() /
-      std::filesystem::u8path(u8"\u00e9\u00fc\u4e2d\u6587-bitmap.png");
+      CreateTestDir() / std::filesystem::u8path(u8"éü中文-bitmap.png");
 
   EXPECT_TRUE(bitmap.Write(filename));
 
@@ -1362,201 +1203,54 @@ TEST(Bitmap, ReadWriteLinearColorspace) {
   EXPECT_EQ(read_bitmap.Channels(), 3);
 
   // The colorspace metadata is "linear", so the write converts linear->linear
-  // and the read converts linear->linear (both no-ops). Combined with lossless
+  // (a no-op) and the read skips conversion. Combined with lossless
   // PNG, pixel data should round-trip exactly.
   EXPECT_EQ(read_bitmap.RowMajorData(), bitmap.RowMajorData());
 }
 
-std::vector<uint8_t> ConvertPixelsWithOIIO(const Bitmap& bitmap,
-                                           const std::string& from,
-                                           const std::string& to) {
-  const OIIO::ImageSpec spec(bitmap.Width(),
-                             bitmap.Height(),
-                             bitmap.Channels(),
-                             OIIO::TypeDesc::UINT8);
-  OIIO::ImageBuf input(spec,
-                       const_cast<uint8_t*>(bitmap.RowMajorData().data()));
-  std::vector<uint8_t> data(bitmap.NumBytes());
-  OIIO::ImageBuf output(spec, data.data());
-  EXPECT_TRUE(OIIO::ImageBufAlgo::colorconvert(
-      output, input, from.c_str(), to.c_str()));
-  return data;
-}
-
-// Let the codec canonicalize the reference name independently of Bitmap::Write.
-std::optional<std::string> LinearColorSpaceWrittenByOIIO(
-    const std::filesystem::path& path, const bool as_rgb) {
-  const std::array<uint8_t, 3> pixel = {64, 128, 192};
-  WriteImageOIIO(1, 1, as_rgb ? 3 : 1, path, pixel.data(), "linear");
-  Bitmap reference;
-  EXPECT_TRUE(reference.Read(path, as_rgb, /*linearize_colorspace=*/false));
-  return reference.GetMetaData("oiio:ColorSpace");
+// Reference conversion of a single row of RGB pixels.
+std::vector<uint8_t> ConvertColorSpaceOIIO(std::vector<uint8_t> pixels,
+                                           const char* from,
+                                           const char* to) {
+  const OIIO::ImageSpec spec(
+      static_cast<int>(pixels.size() / 3), 1, 3, OIIO::TypeDesc::UINT8);
+  OIIO::ImageBuf buf(spec, pixels.data());
+  EXPECT_TRUE(OIIO::ImageBufAlgo::colorconvert(buf, buf, from, to));
+  return pixels;
 }
 
 TEST(Bitmap, ReadLinearizationAndInverseWriteMatchOIIO) {
   const auto dir = CreateTestDir();
+  const auto source = dir / "source.png";
+  const auto output = dir / "output.png";
+  const std::vector<uint8_t> pixels = {48, 96, 144, 80, 128, 192};
+  WriteImageOIIO(2, 1, 3, source, pixels.data());
+  const auto linear = ConvertColorSpaceOIIO(pixels, "sRGB", "linear");
+  ASSERT_NE(linear, pixels);
 
-  const auto linear_gray =
-      LinearColorSpaceWrittenByOIIO(dir / "linear-gray.png", false);
-  const auto linear_rgb =
-      LinearColorSpaceWrittenByOIIO(dir / "linear-rgb.png", true);
-  ASSERT_TRUE(linear_gray.has_value());
-  ASSERT_TRUE(linear_rgb.has_value());
-  for (const bool source_rgb : {false, true}) {
-    for (const std::string colorspace : {"sRGB", "linear"}) {
-      SCOPED_TRACE(source_rgb);
-      SCOPED_TRACE(colorspace);
-      Bitmap source(4, 3, source_rgb, colorspace == "linear");
-      for (size_t i = 0; i < source.NumBytes(); ++i)
-        source.RowMajorData()[i] = static_cast<uint8_t>(48 + (37 * i) % 160);
-      const auto path = dir / "tagged.png";
-      ASSERT_TRUE(source.Write(path, /*delinearize_colorspace=*/false));
-      Bitmap decoded;
-      ASSERT_TRUE(decoded.Read(path, source_rgb, false));
-      ASSERT_EQ(decoded.RowMajorData(), source.RowMajorData());
-      const auto original_colorspace = decoded.GetMetaData("oiio:ColorSpace");
-      ASSERT_TRUE(original_colorspace.has_value());
-      const auto linear_pixels =
-          ConvertPixelsWithOIIO(decoded, *original_colorspace, "linear");
-      if (colorspace == "sRGB")
-        ASSERT_NE(linear_pixels, decoded.RowMajorData());
-      else
-        ASSERT_EQ(linear_pixels, decoded.RowMajorData());
+  Bitmap bitmap;
+  ASSERT_TRUE(
+      bitmap.Read(source, /*as_rgb=*/true, /*linearize_colorspace=*/true));
+  EXPECT_EQ(bitmap.RowMajorData(), linear);
 
-      for (const bool as_rgb : {false, true}) {
-        for (const bool reused : {false, true}) {
-          SCOPED_TRACE(as_rgb);
-          SCOPED_TRACE(reused);
-          Bitmap target;
-          if (reused) target = Bitmap(1, 2, true, true);
-          // Alternate requests on the same object to exercise state resets.
-          for (const bool linearize : {true, false, true, false}) {
-            SCOPED_TRACE(linearize);
-            Bitmap expected(4, 3, source_rgb);
-            expected.RowMajorData() =
-                linearize ? linear_pixels : decoded.RowMajorData();
-            expected = as_rgb ? expected.CloneAsRGB() : expected.CloneAsGrey();
-            ASSERT_TRUE(target.Read(path, as_rgb, linearize));
-            EXPECT_EQ(target.RowMajorData(), expected.RowMajorData());
-            EXPECT_EQ(target.GetMetaData("oiio:ColorSpace"),
-                      original_colorspace);
-            for (const bool inverse : {false, true}) {
-              SCOPED_TRACE(inverse);
-              const auto written = dir / "rewritten.png";
-              ASSERT_TRUE(target.Write(written, inverse));
-              Bitmap reread;
-              ASSERT_TRUE(reread.Read(written, as_rgb, false));
-              if (linearize && !inverse) {
-                EXPECT_EQ(reread.GetMetaData("oiio:ColorSpace"),
-                          as_rgb ? linear_rgb : linear_gray);
-              }
-              EXPECT_EQ(target.GetMetaData("oiio:ColorSpace"),
-                        original_colorspace);
-              const auto expected_output =
-                  inverse && linearize
-                      ? ConvertPixelsWithOIIO(
-                            expected, "linear", *original_colorspace)
-                      : expected.RowMajorData();
-              EXPECT_EQ(reread.RowMajorData(), expected_output);
-            }
-          }
-        }
-      }
-    }
-  }
-}
+  Bitmap decoded;
+  ASSERT_TRUE(bitmap.Write(output, /*delinearize_colorspace=*/true));
+  ASSERT_TRUE(decoded.Read(output));
+  EXPECT_EQ(decoded.RowMajorData(),
+            ConvertColorSpaceOIIO(linear, "linear", "sRGB"));
 
-TEST(Bitmap, LinearizationRejectsUnspecifiedAndUnknownColorSpaces) {
-  const auto linear_colorspace = LinearColorSpaceWrittenByOIIO(
-      CreateTestDir() / "linear-reference.png", true);
-  ASSERT_TRUE(linear_colorspace.has_value());
-  // Provide valid pixels with controlled metadata, including an absent tag.
-  class ColorSpaceInput : public OIIO::ImageInput {
-   public:
-    const char* format_name() const override { return "colmap_color_space"; }
-    bool open(const std::string& name, OIIO::ImageSpec& spec) override {
-      const std::filesystem::path path(name);
-      if (path.extension() != ".colmap_color_space") return false;
-      m_spec = OIIO::ImageSpec(1, 1, 3, OIIO::TypeDesc::UINT8);
-      if (path.stem() == "empty") m_spec.attribute("oiio:ColorSpace", "");
-      if (path.stem() == "unknown")
-        m_spec.attribute("oiio:ColorSpace", "colmap-unknown-test-space");
-      spec = m_spec;
-      return true;
-    }
-    bool close() override { return true; }
-    bool read_native_scanline(int, int, int, int, void* data) override {
-      const std::array<uint8_t, 3> pixel = {64, 128, 192};
-      std::copy(pixel.begin(), pixel.end(), static_cast<uint8_t*>(data));
-      return true;
-    }
-  };
-  static const char* extensions[] = {"colmap_color_space", nullptr};
-  OIIO::declare_imageio_format(
-      "colmap_color_space",
-      []() -> OIIO::ImageInput* { return new ColorSpaceInput; },
-      extensions,
-      nullptr,
-      nullptr,
-      "test");
-  for (const std::string name : {"absent", "empty", "unknown"}) {
-    SCOPED_TRACE(name);
-    const auto path = CreateTestDir() / (name + ".colmap_color_space");
-    std::ofstream(path).close();
-    Bitmap bitmap;
-    ASSERT_TRUE(
-        bitmap.Read(path, /*as_rgb=*/true, /*linearize_colorspace=*/false));
-    EXPECT_EQ(bitmap.RowMajorData(), (std::vector<uint8_t>{64, 128, 192}));
-    if (name == "absent") {
-      EXPECT_FALSE(bitmap.GetMetaData("oiio:ColorSpace").has_value());
-    } else {
-      EXPECT_EQ(bitmap.GetMetaData("oiio:ColorSpace"),
-                name == "empty" ? "" : "colmap-unknown-test-space");
-    }
-    // A failed conversion must not retain the previous pixels' linear state.
-    bitmap = Bitmap(2, 1, /*as_rgb=*/true, /*linear_colorspace=*/true);
-    EXPECT_THROW(
-        bitmap.Read(path, /*as_rgb=*/true, /*linearize_colorspace=*/true),
-        std::invalid_argument);
-    EXPECT_EQ(bitmap.RowMajorData(), (std::vector<uint8_t>{64, 128, 192}));
-    for (const bool inverse : {false, true}) {
-      SCOPED_TRACE(inverse);
-      const auto rewritten = path.parent_path() / "rewritten.png";
-      ASSERT_TRUE(bitmap.Write(rewritten, inverse));
-      Bitmap reread;
-      ASSERT_TRUE(reread.Read(rewritten,
-                              /*as_rgb=*/true,
-                              /*linearize_colorspace=*/false));
-      EXPECT_EQ(reread.RowMajorData(), (std::vector<uint8_t>{64, 128, 192}));
-      EXPECT_NE(reread.GetMetaData("oiio:ColorSpace"), linear_colorspace);
-    }
-  }
-}
+  // Without delinearization, the linear pixels are written with a linear tag.
+  ASSERT_TRUE(bitmap.Write(output, /*delinearize_colorspace=*/false));
+  ASSERT_TRUE(
+      decoded.Read(output, /*as_rgb=*/true, /*linearize_colorspace=*/true));
+  EXPECT_EQ(decoded.RowMajorData(), linear);
 
-TEST(Bitmap, GrayJpegReadResetsLinearizationBeforeWrite) {
-  const auto dir = CreateTestDir();
-  const auto path = dir / "source.jpg";
-  Bitmap source(17, 65, true);
-  for (size_t i = 0; i < source.NumBytes(); ++i)
-    source.RowMajorData()[i] = static_cast<uint8_t>(48 + (37 * i) % 160);
-  ASSERT_TRUE(source.Write(path));
-  Bitmap rgb;
-  ASSERT_TRUE(rgb.Read(path, true, false));
-  const Bitmap expected = rgb.CloneAsGrey();
-  for (const bool reused : {false, true}) {
-    SCOPED_TRACE(reused);
-    Bitmap gray;
-    if (reused) gray = Bitmap(2, 3, true, true);
-    for (int repeat = 0; repeat < 2; ++repeat) {
-      ASSERT_TRUE(gray.Read(path, false, false));
-      ASSERT_EQ(gray.RowMajorData(), expected.RowMajorData());
-      const auto rewritten = dir / "gray.png";
-      ASSERT_TRUE(gray.Write(rewritten, /*delinearize_colorspace=*/true));
-      Bitmap reread;
-      ASSERT_TRUE(reread.Read(rewritten, false, false));
-      EXPECT_EQ(reread.RowMajorData(), expected.RowMajorData());
-    }
-  }
+  // Rereading without linearization resets the linear state.
+  ASSERT_TRUE(
+      bitmap.Read(source, /*as_rgb=*/true, /*linearize_colorspace=*/false));
+  ASSERT_TRUE(bitmap.Write(output));
+  ASSERT_TRUE(decoded.Read(output));
+  EXPECT_EQ(decoded.RowMajorData(), pixels);
 }
 
 TEST(Bitmap, WriteJpegWithQuality) {
@@ -1788,34 +1482,6 @@ TEST_P(ParameterizedBitmapFormatTests, ReadGreyAlpha) {
   EXPECT_EQ(rgb_bitmap.Channels(), 3);
 }
 
-TEST(Bitmap, ReadTruncatedPixelData) {
-  const auto filename = CreateTestDir() / "truncated.png";
-  const std::array<uint8_t, 12> pixels = {};
-  WriteImageOIIO(2, 2, 3, filename, pixels.data());
-
-  std::ifstream file(filename, std::ios::binary);
-  const std::string bytes((std::istreambuf_iterator<char>(file)),
-                          std::istreambuf_iterator<char>());
-  file.close();
-  const auto idat = bytes.find("IDAT");
-  ASSERT_NE(idat, std::string::npos);
-  // Retain the PNG header and first byte of the compressed pixel data.
-  std::filesystem::resize_file(filename, idat + 5);
-
-  auto input = OIIO::ImageInput::open(filename.string());
-  ASSERT_NE(input, nullptr);
-  EXPECT_EQ(input->spec().width, 2);
-  EXPECT_EQ(input->spec().height, 2);
-  std::array<uint8_t, 12> decoded = {};
-  EXPECT_FALSE(
-      input->read_image(0, 0, 0, 3, OIIO::TypeDesc::UINT8, decoded.data()));
-  input->geterror();
-  input->close();
-
-  Bitmap bitmap;
-  EXPECT_FALSE(bitmap.Read(filename));
-}
-
 TEST(Bitmap, ReadNonImageFile) {
   const auto filename = CreateTestDir() / "not_an_image.txt";
 
@@ -1843,17 +1509,21 @@ TEST(Bitmap, ReadNonExistentFile) {
       << "OIIO error was not cleared: " << pending_error;
 }
 
-TEST(Bitmap, ReadUnsupportedChannels) {
-  const auto filename = CreateTestDir() / "5channel.tif";
+TEST(Bitmap, ReadFailureKeepsBitmap) {
+  const auto dir = CreateTestDir();
+  const auto truncated = dir / "truncated.ppm";
+  std::ofstream(truncated, std::ios::binary) << "P6\n2 2\n255\n\n";
+  const auto unsupported = dir / "5channel.tif";
+  const std::vector<uint8_t> data(2 * 2 * 5, 128);
+  WriteImageOIIO(2, 2, 5, unsupported, data.data());
 
-  constexpr int kWidth = 2;
-  constexpr int kHeight = 2;
-  constexpr int kChannels = 5;
-  const std::vector<uint8_t> data(kWidth * kHeight * kChannels, 128);
-  WriteImageOIIO(kWidth, kHeight, kChannels, filename, data.data());
-
-  Bitmap bitmap;
-  EXPECT_FALSE(bitmap.Read(filename));
+  Bitmap bitmap(3, 4, /*as_rgb=*/true);
+  for (const auto& path : {truncated, unsupported}) {
+    EXPECT_FALSE(bitmap.Read(path)) << path;
+    EXPECT_EQ(bitmap.Width(), 3);
+    EXPECT_EQ(bitmap.Height(), 4);
+    EXPECT_EQ(bitmap.Channels(), 3);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1879,931 +1549,6 @@ INSTANTIATE_TEST_SUITE_P(
                                       /*supports_native_grey=*/true,
                                       /*supports_rgba=*/false,
                                       /*supports_grey_alpha=*/false)));
-
-TEST(BitmapReader, ExactRosterAndAdmittedLease) {
-  const auto path = std::filesystem::absolute(CreateTestDir() / "resident.png");
-  int calls = 0;
-  auto callback = [&](const std::filesystem::path& selected,
-                      bool as_rgb,
-                      bool linearize,
-                      Bitmap* target) {
-    EXPECT_EQ(selected, path.lexically_normal());
-    EXPECT_TRUE(as_rgb);
-    EXPECT_FALSE(linearize);
-    ++calls;
-    *target = Bitmap(2, 1, true);
-    target->RowMajorData() = {1, 2, 3, 4, 5, 6};
-    return true;
-  };
-  auto reader = ScopedBitmapReader::Create({path}, callback, {{2, 1}});
-  EXPECT_THROW(ScopedBitmapReader::Create({path}, callback),
-               std::invalid_argument);
-  const auto size = reader->ImageSize(path);
-  ASSERT_TRUE(size.has_value());
-  EXPECT_EQ(*size, std::make_pair(2, 1));
-  Bitmap bitmap;
-  EXPECT_TRUE(bitmap.Read(path));
-  EXPECT_EQ(bitmap.RowMajorData(), (std::vector<uint8_t>{1, 2, 3, 4, 5, 6}));
-  auto admitted = ScopedBitmapReader::Find(path);
-  ASSERT_EQ(admitted, reader);
-  reader->Close();
-  reader.reset();
-  EXPECT_EQ(ScopedBitmapReader::Find(path), nullptr);
-  Bitmap in_flight;
-  EXPECT_TRUE(admitted->Read(path, true, false, &in_flight));
-  EXPECT_EQ(in_flight.RowMajorData(), bitmap.RowMajorData());
-  EXPECT_EQ(calls, 2);
-  admitted.reset();
-  Bitmap missing;
-  EXPECT_FALSE(missing.Read(path));
-}
-
-TEST(BitmapReader, NativeUnicodeRosterAndAdmittedRead) {
-  const auto path = std::filesystem::absolute(
-      CreateTestDir() /
-      std::filesystem::u8path(u8"\u00e9\u00fc\u4e2d\u6587-managed.png"));
-  const auto alias = path.parent_path() / "subdir" / ".." / path.filename();
-  Bitmap disk(2, 1, true);
-  disk.RowMajorData() = {9, 8, 7, 6, 5, 4};
-  ASSERT_TRUE(disk.Write(path));
-
-  int calls = 0;
-  auto callback = [&](const std::filesystem::path& selected,
-                      const bool as_rgb,
-                      const bool linearize,
-                      Bitmap* target) {
-    EXPECT_EQ(selected, path.lexically_normal());
-    EXPECT_TRUE(as_rgb);
-    EXPECT_FALSE(linearize);
-    ++calls;
-    *target = Bitmap(2, 1, true);
-    target->RowMajorData() = {1, 2, 3, 4, 5, 6};
-    return true;
-  };
-  auto reader = ScopedBitmapReader::Create({path}, callback, {{2, 1}});
-  EXPECT_THROW(ScopedBitmapReader::Create({alias}, callback, {{2, 1}}),
-               std::invalid_argument);
-  auto admitted = ScopedBitmapReader::Find(alias);
-  ASSERT_EQ(admitted, reader);
-  const auto size = reader->ImageSize(alias);
-  ASSERT_TRUE(size.has_value());
-  EXPECT_EQ(*size, std::make_pair(2, 1));
-  Bitmap managed;
-  ASSERT_TRUE(managed.Read(alias));
-  EXPECT_EQ(managed.RowMajorData(), (std::vector<uint8_t>{1, 2, 3, 4, 5, 6}));
-
-  reader->Close();
-  reader.reset();
-  EXPECT_EQ(ScopedBitmapReader::Find(path), nullptr);
-  Bitmap in_flight;
-  ASSERT_TRUE(admitted->Read(alias, true, false, &in_flight));
-  EXPECT_EQ(in_flight.RowMajorData(), managed.RowMajorData());
-  EXPECT_EQ(calls, 2);
-  admitted.reset();
-  Bitmap ordinary;
-  ASSERT_TRUE(ordinary.Read(path));
-  EXPECT_EQ(ordinary.RowMajorData(), disk.RowMajorData());
-}
-
-TEST(BitmapReader, UnrelatedActiveScopePreservesUnicodeDiskReads) {
-  const auto dir = CreateTestDir();
-  const auto managed_path = std::filesystem::absolute(dir / "resident.png");
-  const auto disk_path = std::filesystem::absolute(
-      dir / std::filesystem::u8path(u8"\u00e9\u00fc\u4e2d\u6587-disk.png"));
-  Bitmap source(2, 2, true);
-  source.Fill(BitmapColor<uint8_t>(17, 31, 63));
-  ASSERT_TRUE(source.Write(disk_path));
-
-  int callback_calls = 0;
-  auto reader = ScopedBitmapReader::Create(
-      {managed_path}, [&](const std::filesystem::path&, bool, bool, Bitmap*) {
-        ++callback_calls;
-        return false;
-      });
-  Bitmap ordinary;
-  ASSERT_TRUE(ordinary.Read(disk_path));
-  EXPECT_EQ(ordinary.RowMajorData(), source.RowMajorData());
-  Bitmap unmanaged;
-  const auto read = unmanaged.ReadIfUnmanaged(disk_path);
-  ASSERT_TRUE(read.has_value());
-  ASSERT_TRUE(*read);
-  EXPECT_EQ(unmanaged.RowMajorData(), source.RowMajorData());
-  std::vector<std::optional<BitmapColor<uint8_t>>> samples;
-  const auto sampled = Bitmap::ReadBilinearSamplesIfUnmanaged(
-      disk_path, {{0.25, 0.75}}, &samples);
-  ASSERT_TRUE(sampled.has_value());
-  ASSERT_TRUE(*sampled);
-  ASSERT_EQ(samples.size(), 1);
-  ASSERT_TRUE(samples[0].has_value());
-  EXPECT_EQ(*samples[0], BitmapColor<uint8_t>(17, 31, 63));
-  EXPECT_EQ(callback_calls, 0);
-  reader->Close();
-}
-
-TEST(BitmapReader, UnmanagedReadMatchesNormalFileRead) {
-  const auto path =
-      std::filesystem::absolute(CreateTestDir() / "unmanaged.png");
-  Bitmap disk(2, 2, true);
-  disk.Fill(BitmapColor<uint8_t>(17, 31, 63));
-  ASSERT_TRUE(disk.Write(path));
-  Bitmap normal;
-  ASSERT_TRUE(normal.Read(path));
-  Bitmap unmanaged;
-  const auto outcome = unmanaged.ReadIfUnmanaged(path);
-  ASSERT_TRUE(outcome.has_value());
-  ASSERT_TRUE(*outcome);
-  EXPECT_EQ(unmanaged.Width(), normal.Width());
-  EXPECT_EQ(unmanaged.Height(), normal.Height());
-  EXPECT_EQ(unmanaged.RowMajorData(), normal.RowMajorData());
-}
-
-TEST(BitmapReader, MissingUnmanagedReadReportsFailure) {
-  const auto path = std::filesystem::absolute(CreateTestDir() / "missing.png");
-  Bitmap target;
-  const auto outcome = target.ReadIfUnmanaged(path);
-  ASSERT_TRUE(outcome.has_value());
-  EXPECT_FALSE(*outcome);
-}
-
-TEST(BitmapReader, RegistrationAfterPrecheckDefersToCallerThread) {
-  const auto path = std::filesystem::absolute(CreateTestDir() / "managed.png");
-  Bitmap disk(1, 1, true);
-  disk.Fill(BitmapColor<uint8_t>(7, 8, 9));
-  ASSERT_TRUE(disk.Write(path));
-  ASSERT_EQ(ScopedBitmapReader::Find(path), nullptr);
-
-  // A registration can appear after a caller's precheck but before worker
-  // admission. It must not redirect that worker into a managed callback.
-  int calls = 0;
-  std::thread::id callback_thread;
-  const auto caller_thread = std::this_thread::get_id();
-  auto reader = ScopedBitmapReader::Create(
-      {path}, [&](const std::filesystem::path&, bool, bool, Bitmap*) {
-        ++calls;
-        callback_thread = std::this_thread::get_id();
-        return false;
-      });
-  Bitmap target;
-  auto read = std::async(std::launch::async,
-                         [&]() { return target.ReadIfUnmanaged(path); });
-  EXPECT_FALSE(read.get().has_value());
-  EXPECT_EQ(calls, 0);
-  EXPECT_FALSE(target.Read(path));
-  EXPECT_EQ(calls, 1);
-  EXPECT_EQ(callback_thread, caller_thread);
-  reader->Close();
-  const auto outcome = target.ReadIfUnmanaged(path);
-  ASSERT_TRUE(outcome.has_value());
-  ASSERT_TRUE(*outcome);
-  EXPECT_EQ(target.GetPixel(0, 0), BitmapColor<uint8_t>(7, 8, 9));
-}
-
-TEST(BitmapReader, BilinearFileSamplesMatchNativeFormatsAcrossBatchBoundaries) {
-  for (const std::string extension : {"jpg", "png"}) {
-    for (const int width : {1, 17}) {
-      for (const int height : {1, 2, 64, 65, 66, 129, 130, 193}) {
-        const auto path = CreateTestDir() / ("samples." + extension);
-        Bitmap source(width, height, true);
-        std::mt19937 random(17);
-        for (auto& value : source.RowMajorData()) {
-          value = static_cast<uint8_t>(random());
-        }
-        ASSERT_TRUE(source.Write(path));
-        auto input = OIIO::ImageInput::open(path.string());
-        ASSERT_TRUE(input);
-        ASSERT_STREQ(input->format_name(), extension == "jpg" ? "jpeg" : "png");
-        const auto& spec = input->spec();
-        ASSERT_EQ(spec.format, OIIO::TypeDesc::UINT8);
-        ASSERT_TRUE(spec.channelformats.empty());
-        ASSERT_EQ(spec.nchannels, 3);
-        ASSERT_EQ(spec.depth, 1);
-        ASSERT_EQ(spec.x, 0);
-        ASSERT_EQ(spec.y, 0);
-        ASSERT_EQ(spec.z, 0);
-        ASSERT_EQ(spec.tile_width, 0);
-        ASSERT_EQ(spec.tile_height, 0);
-        ASSERT_FALSE(spec.deep);
-        input->close();
-        Bitmap reference;
-        ASSERT_TRUE(reference.Read(path));
-        std::vector<std::array<double, 2>> coordinates;
-        for (int y = 0; y + 1 < height; ++y) {
-          for (int x = 0; x + 1 < width; ++x) {
-            for (const double fraction : {0.0, 0.125, 0.75, 0.999999}) {
-              coordinates.push_back({x + fraction, y + fraction});
-            }
-          }
-        }
-        coordinates.push_back({-0.1, 0});
-        coordinates.push_back({0, -0.1});
-        coordinates.push_back({static_cast<double>(width - 1), 0});
-        coordinates.push_back({0, static_cast<double>(height - 1)});
-        std::reverse(coordinates.begin(), coordinates.end());
-        std::vector<std::optional<BitmapColor<uint8_t>>> samples;
-        const auto read =
-            Bitmap::ReadBilinearSamplesIfUnmanaged(path, coordinates, &samples);
-        ASSERT_TRUE(read.has_value());
-        ASSERT_TRUE(*read);
-        ASSERT_EQ(samples.size(), coordinates.size());
-        for (size_t index = 0; index < coordinates.size(); ++index) {
-          const auto& xy = coordinates[index];
-          const auto color = reference.InterpolateBilinear(xy[0], xy[1]);
-          ASSERT_EQ(samples[index].has_value(), color.has_value());
-          if (color) {
-            EXPECT_EQ(*samples[index], color->Cast<uint8_t>());
-          }
-        }
-        const auto empty =
-            Bitmap::ReadBilinearSamplesIfUnmanaged(path, {}, &samples);
-        ASSERT_TRUE(empty.has_value());
-        ASSERT_TRUE(*empty);
-        EXPECT_TRUE(samples.empty());
-      }
-    }
-  }
-}
-
-TEST(BitmapReader, BilinearFileSamplesMatchPngAndFallbackGreyJpeg) {
-  for (const std::string extension : {"png", "jpg"}) {
-    const auto path = CreateTestDir() / ("fallback." + extension);
-    Bitmap source(17, 66, /*as_rgb=*/extension == "png");
-    std::mt19937 random(31);
-    for (auto& value : source.RowMajorData()) {
-      value = static_cast<uint8_t>(random());
-    }
-    ASSERT_TRUE(source.Write(path));
-    Bitmap reference;
-    ASSERT_TRUE(reference.Read(path));
-    const std::vector<std::array<double, 2>> coordinates = {
-        {0.25, 0.75}, {15.999, 64.75}, {0, 65}, {-0.5, 0}};
-    std::vector<std::optional<BitmapColor<uint8_t>>> samples;
-    const auto read =
-        Bitmap::ReadBilinearSamplesIfUnmanaged(path, coordinates, &samples);
-    ASSERT_TRUE(read.has_value());
-    ASSERT_TRUE(*read);
-    ASSERT_EQ(samples.size(), coordinates.size());
-    for (size_t index = 0; index < coordinates.size(); ++index) {
-      const auto color = reference.InterpolateBilinear(coordinates[index][0],
-                                                       coordinates[index][1]);
-      ASSERT_EQ(samples[index].has_value(), color.has_value());
-      if (color) {
-        EXPECT_EQ(*samples[index], color->Cast<uint8_t>());
-      }
-    }
-  }
-}
-
-TEST(BitmapReader, BilinearFileSamplesDeferManagedAndUnsafeInputs) {
-  const auto path = std::filesystem::absolute(CreateTestDir() / "managed.jpg");
-  Bitmap source(2, 2, true);
-  source.Fill(BitmapColor<uint8_t>(7, 8, 9));
-  ASSERT_TRUE(source.Write(path));
-  const std::vector<std::optional<BitmapColor<uint8_t>>> sentinel = {
-      BitmapColor<uint8_t>(1, 2, 3)};
-  auto samples = sentinel;
-  int calls = 0;
-  auto reader = ScopedBitmapReader::Create(
-      {path}, [&](const std::filesystem::path&, bool, bool, Bitmap*) {
-        ++calls;
-        return false;
-      });
-  auto future = std::async(std::launch::async, [&]() {
-    return Bitmap::ReadBilinearSamplesIfUnmanaged(path, {{0, 0}}, &samples);
-  });
-  EXPECT_FALSE(future.get().has_value());
-  EXPECT_EQ(calls, 0);
-  EXPECT_EQ(samples, sentinel);
-  reader->Close();
-  for (const double bad :
-       {std::numeric_limits<double>::quiet_NaN(),
-        std::numeric_limits<double>::infinity(),
-        static_cast<double>(std::numeric_limits<int>::max())}) {
-    EXPECT_FALSE(
-        Bitmap::ReadBilinearSamplesIfUnmanaged(path, {{0, bad}}, &samples)
-            .has_value());
-    EXPECT_EQ(samples, sentinel);
-  }
-  const auto missing = Bitmap::ReadBilinearSamplesIfUnmanaged(
-      path.parent_path() / "missing.jpg", {{0, 0}}, &samples);
-  ASSERT_TRUE(missing.has_value());
-  EXPECT_FALSE(*missing);
-  EXPECT_EQ(samples, sentinel);
-}
-
-TEST(BitmapReader, BilinearFileSamplesMatchCorruptJpegTailBehavior) {
-  const auto path = CreateTestDir() / "corrupt-tail.jpg";
-  Bitmap source(128, 512, true);
-  std::mt19937 random(41);
-  for (auto& value : source.RowMajorData()) {
-    value = static_cast<uint8_t>(random());
-  }
-  ASSERT_TRUE(source.Write(path));
-  const auto bytes = std::filesystem::file_size(path);
-  ASSERT_GT(bytes, 1024);
-  {
-    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
-    ASSERT_TRUE(file.is_open());
-    file.seekp(static_cast<std::streamoff>(bytes - 64));
-    const std::array<char, 2> marker = {static_cast<char>(0xff),
-                                        static_cast<char>(0xd8)};
-    file.write(marker.data(), marker.size());
-  }
-  Bitmap reference;
-  const bool ordinary = reference.Read(path);
-  const std::vector<std::optional<BitmapColor<uint8_t>>> sentinel = {
-      BitmapColor<uint8_t>(1, 2, 3)};
-  const std::vector<std::vector<std::array<double, 2>>> patterns = {
-      {}, {{0.25, 0.75}}, {{0.25, 510.75}}};
-  for (const auto& coordinates : patterns) {
-    auto samples = sentinel;
-    const auto read =
-        Bitmap::ReadBilinearSamplesIfUnmanaged(path, coordinates, &samples);
-    ASSERT_TRUE(read.has_value());
-    EXPECT_EQ(*read, ordinary);
-    if (!ordinary) {
-      EXPECT_EQ(samples, sentinel);
-    } else {
-      ASSERT_EQ(samples.size(), coordinates.size());
-      for (size_t index = 0; index < coordinates.size(); ++index) {
-        const auto color = reference.InterpolateBilinear(coordinates[index][0],
-                                                         coordinates[index][1]);
-        ASSERT_TRUE(color.has_value());
-        EXPECT_EQ(samples[index], color->Cast<uint8_t>());
-      }
-    }
-  }
-}
-
-TEST(BitmapReader, BilinearFileSamplesRejectTruncatedPngWithoutPublishing) {
-  const auto path = CreateTestDir() / "truncated.png";
-  Bitmap source(128, 512, true);
-  std::mt19937 random(43);
-  for (auto& value : source.RowMajorData()) {
-    value = static_cast<uint8_t>(random());
-  }
-  ASSERT_TRUE(source.Write(path));
-  const auto bytes = std::filesystem::file_size(path);
-  ASSERT_GT(bytes, 1024);
-  std::filesystem::resize_file(path, bytes / 2);
-  Bitmap reference;
-  ASSERT_FALSE(reference.Read(path));
-  const std::vector<std::optional<BitmapColor<uint8_t>>> sentinel = {
-      BitmapColor<uint8_t>(1, 2, 3)};
-  for (const bool empty : {false, true}) {
-    auto samples = sentinel;
-    const std::vector<std::array<double, 2>> coordinates =
-        empty ? std::vector<std::array<double, 2>>{}
-              : std::vector<std::array<double, 2>>{{0.25, 0.75}};
-    const auto read =
-        Bitmap::ReadBilinearSamplesIfUnmanaged(path, coordinates, &samples);
-    ASSERT_TRUE(read.has_value());
-    EXPECT_FALSE(*read);
-    EXPECT_EQ(samples, sentinel);
-  }
-}
-
-void ExpectBilinearFileSamplesMatchOrdinaryRead(
-    const std::filesystem::path& path,
-    const std::vector<std::array<double, 2>>& coordinates) {
-  Bitmap reference;
-  const bool ordinary = reference.Read(path);
-  const std::vector<std::optional<BitmapColor<uint8_t>>> sentinel = {
-      BitmapColor<uint8_t>(1, 2, 3)};
-  auto samples = sentinel;
-  const auto read =
-      Bitmap::ReadBilinearSamplesIfUnmanaged(path, coordinates, &samples);
-  ASSERT_TRUE(read.has_value());
-  ASSERT_EQ(*read, ordinary);
-  if (!ordinary) {
-    EXPECT_EQ(samples, sentinel);
-    return;
-  }
-  ASSERT_EQ(samples.size(), coordinates.size());
-  for (size_t index = 0; index < coordinates.size(); ++index) {
-    const auto color = reference.InterpolateBilinear(coordinates[index][0],
-                                                     coordinates[index][1]);
-    ASSERT_EQ(samples[index].has_value(), color.has_value());
-    if (color) {
-      EXPECT_EQ(*samples[index], color->Cast<uint8_t>());
-    }
-  }
-}
-
-TEST(BitmapReader, BilinearFileSamplesPreservePngCorruptionOutcomes) {
-  const auto path = CreateTestDir() / "damaged.png";
-  Bitmap source(128, 192, true);
-  std::mt19937 random(47);
-  for (auto& value : source.RowMajorData()) {
-    value = static_cast<uint8_t>(random());
-  }
-  ASSERT_TRUE(source.Write(path));
-  std::ifstream input(path, std::ios::binary);
-  const std::vector<uint8_t> original((std::istreambuf_iterator<char>(input)),
-                                      std::istreambuf_iterator<char>());
-  input.close();
-  const auto read_u32 = [&](const size_t offset) {
-    return (static_cast<uint32_t>(original[offset]) << 24) |
-           (static_cast<uint32_t>(original[offset + 1]) << 16) |
-           (static_cast<uint32_t>(original[offset + 2]) << 8) |
-           original[offset + 3];
-  };
-  size_t idat = 0, idat_size = 0, iend = 0;
-  for (size_t offset = 8; offset + 12 <= original.size();) {
-    const size_t length = read_u32(offset);
-    ASSERT_LE(length, original.size() - offset - 12);
-    const std::string type(
-        reinterpret_cast<const char*>(original.data() + offset + 4), 4);
-    if (type == "IDAT" && length > 0) {
-      idat = offset;
-      idat_size = length;
-    } else if (type == "IEND") {
-      iend = offset;
-    }
-    offset += length + 12;
-  }
-  ASSERT_GT(idat_size, 0);
-  ASSERT_GT(iend, idat);
-  std::vector<std::vector<uint8_t>> cases;
-  auto damaged = original;
-  damaged[idat + 8 + idat_size - 1] ^= 0x40;
-  cases.push_back(damaged);
-  damaged = original;
-  damaged[idat + 8 + idat_size] ^= 1;
-  cases.push_back(damaged);
-  cases.emplace_back(original.begin(), original.begin() + iend);
-  damaged = original;
-  damaged[iend + 8] ^= 1;
-  cases.push_back(damaged);
-  for (const auto& bytes : cases) {
-    {
-      std::ofstream output(path, std::ios::binary | std::ios::trunc);
-      output.write(reinterpret_cast<const char*>(bytes.data()),
-                   static_cast<std::streamsize>(bytes.size()));
-      ASSERT_TRUE(output.good());
-    }
-    // Preserve the baseline decision, including tolerated missing IEND data.
-    ExpectBilinearFileSamplesMatchOrdinaryRead(path, {});
-    ExpectBilinearFileSamplesMatchOrdinaryRead(path, {{0.25, 0.75}});
-    ExpectBilinearFileSamplesMatchOrdinaryRead(path, {{126.5, 190.75}});
-  }
-}
-
-TEST(BitmapReader, BilinearFileSamplesPreserveAlphaAndHighBitFallback) {
-  for (const int channels : {3, 4}) {
-    for (const bool high_bit : {false, true}) {
-      if (channels == 3 && !high_bit) {
-        continue;
-      }
-      const auto path = CreateTestDir() / "fallback.png";
-      const auto type =
-          high_bit ? OIIO::TypeDesc::UINT16 : OIIO::TypeDesc::UINT8;
-      OIIO::ImageSpec spec(17, 66, channels, type);
-      spec["oiio:UnassociatedAlpha"] = 1;
-      std::mt19937 random(53);
-      std::vector<uint8_t> bytes(17 * 66 * channels);
-      std::vector<uint16_t> words(bytes.size());
-      for (size_t index = 0; index < bytes.size(); ++index) {
-        bytes[index] = static_cast<uint8_t>(random());
-        words[index] = static_cast<uint16_t>(random());
-      }
-      auto output = OIIO::ImageOutput::create(path.string());
-      ASSERT_TRUE(output);
-      ASSERT_TRUE(output->open(path.string(), spec));
-      const void* data = high_bit ? static_cast<const void*>(words.data())
-                                  : static_cast<const void*>(bytes.data());
-      ASSERT_TRUE(output->write_image(type, data));
-      ASSERT_TRUE(output->close());
-      ExpectBilinearFileSamplesMatchOrdinaryRead(
-          path, {{0.25, 0.75}, {15.75, 63.25}, {15.25, 64.75}, {0, 65}});
-    }
-  }
-}
-
-TEST(BitmapReader, BilinearFileSamplesMatchInterlacedPng) {
-  // Own synthetic RGB8 Adam7 fixture, encoded from PNG specification
-  // section 8.1. Pattern: R=27*x, G=63*(y%4), B=63*((x+y)%4). No runtime codec
-  // dependency.
-  const std::array<uint8_t, 175> encoded = {
-      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x82,
-      0x08, 0x02, 0x00, 0x00, 0x01, 0x6c, 0x83, 0x45, 0xca, 0x00, 0x00, 0x00,
-      0x76, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0xed, 0x8b, 0xc1, 0x09, 0x03,
-      0x31, 0x10, 0x03, 0xa7, 0x0f, 0xf7, 0xe1, 0xaf, 0x6a, 0x70, 0x1f, 0xae,
-      0x41, 0x5f, 0xf7, 0xe1, 0x3e, 0xd4, 0x87, 0xcb, 0x49, 0x48, 0x2a, 0x38,
-      0x08, 0x21, 0x5c, 0x76, 0x61, 0x91, 0xc4, 0x30, 0x00, 0x87, 0xd7, 0x7d,
-      0x35, 0xe6, 0x07, 0xfe, 0x1d, 0xe7, 0x67, 0x5b, 0xc7, 0x1b, 0xdf, 0x3e,
-      0xb0, 0xbb, 0x99, 0xf6, 0x36, 0xc7, 0xb5, 0xff, 0x6d, 0x37, 0x34, 0xc8,
-      0x42, 0x21, 0x34, 0x67, 0x58, 0xcb, 0x89, 0x55, 0xa4, 0x48, 0x91, 0x6b,
-      0x04, 0xa9, 0xc9, 0x5d, 0x19, 0x62, 0x4a, 0x4b, 0xde, 0x4a, 0xc4, 0x91,
-      0x20, 0x69, 0xa1, 0x47, 0x23, 0x9e, 0xc9, 0x0a, 0x3b, 0x4f, 0xe8, 0x93,
-      0xf2, 0xca, 0x2b, 0xaf, 0xbc, 0xf2, 0xca, 0xbb, 0xad, 0xf7, 0x00, 0x03,
-      0xc3, 0x48, 0xc2, 0x94, 0xef, 0x83, 0x7a, 0x00, 0x00, 0x00, 0x00, 0x49,
-      0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
-  ASSERT_EQ(encoded[28], 1);
-  const auto path = CreateTestDir() / "interlaced.png";
-  {
-    std::ofstream output(path, std::ios::binary);
-    output.write(reinterpret_cast<const char*>(encoded.data()),
-                 static_cast<std::streamsize>(encoded.size()));
-    ASSERT_TRUE(output.good());
-  }
-  Bitmap reference;
-  ASSERT_TRUE(reference.Read(path));
-  ASSERT_EQ(reference.Width(), 9);
-  ASSERT_EQ(reference.Height(), 130);
-  Bitmap gray;
-  ASSERT_TRUE(gray.Read(path, /*as_rgb=*/false));
-  EXPECT_EQ(gray.RowMajorData(), reference.CloneAsGrey().RowMajorData());
-  std::vector<std::array<double, 2>> coordinates;
-  for (int y = 0; y < 130; ++y) {
-    for (int x = 0; x < 9; ++x) {
-      EXPECT_EQ(reference.GetPixel(x, y),
-                BitmapColor<uint8_t>(static_cast<uint8_t>(27 * x),
-                                     static_cast<uint8_t>(63 * (y % 4)),
-                                     static_cast<uint8_t>(63 * ((x + y) % 4))));
-      if (x < 8 && y < 129) {
-        coordinates.push_back({x + 0.25, y + 0.75});
-      }
-    }
-  }
-  ExpectBilinearFileSamplesMatchOrdinaryRead(path, coordinates);
-  ExpectBilinearFileSamplesMatchOrdinaryRead(path, {});
-  auto damaged = encoded;
-  damaged.back() ^= 1;
-  {
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    output.write(reinterpret_cast<const char*>(damaged.data()),
-                 static_cast<std::streamsize>(damaged.size()));
-  }
-  ExpectBilinearFileSamplesMatchOrdinaryRead(path, {});
-  ExpectBilinearFileSamplesMatchOrdinaryRead(path, {{0.25, 0.75}});
-}
-
-TEST(Bitmap, GrayFileRowsMatchDecodedRgbOracleAndReusedBitmap) {
-  for (const std::string extension : {"jpg", "png"}) {
-    for (const int width : {1, 17}) {
-      for (const int height : {1, 63, 64, 65, 129}) {
-        const auto path = CreateTestDir() / ("gray-rows." + extension);
-        Bitmap source(width, height, true);
-        std::mt19937 random(61);
-        for (auto& value : source.RowMajorData()) {
-          value = static_cast<uint8_t>(random());
-        }
-        ASSERT_TRUE(source.Write(path));
-        // as_rgb=true retains the original full-image decoder path.
-        Bitmap rgb;
-        ASSERT_TRUE(rgb.Read(path, /*as_rgb=*/true));
-        const Bitmap expected = rgb.CloneAsGrey();
-        Bitmap fresh;
-        Bitmap reused(71, 131, /*as_rgb=*/true, /*linear_colorspace=*/true);
-        reused.Fill(BitmapColor<uint8_t>(255, 17, 31));
-        for (Bitmap* gray : {&fresh, &reused}) {
-          for (int repeat = 0; repeat < 2; ++repeat) {
-            ASSERT_TRUE(gray->Read(path, /*as_rgb=*/false));
-            EXPECT_EQ(gray->Width(), width);
-            EXPECT_EQ(gray->Height(), height);
-            EXPECT_EQ(gray->Channels(), 1);
-            EXPECT_EQ(gray->RowMajorData(), expected.RowMajorData());
-          }
-        }
-      }
-    }
-  }
-}
-
-TEST(Bitmap, GrayFileRowsPreserveExifMetadata) {
-  const auto path = CreateTestDir() / "gray-exif.jpg";
-  Bitmap source(17, 65, true);
-  source.Fill(BitmapColor<uint8_t>(17, 131, 241));
-  source.SetMetaData("Make", "gray-maker");
-  source.SetMetaData("Model", "gray-model");
-  const int focal = 50;
-  const float focal_mm = 50.f;
-  const float pixels_per_mm = 100.f;
-  const int resolution_unit = 4;
-  const int orientation = 6;
-  source.SetMetaData("Exif:FocalLengthIn35mmFilm", "int", &focal);
-  source.SetMetaData("Exif:FocalLength", "float", &focal_mm);
-  source.SetMetaData("Exif:FocalPlaneXResolution", "float", &pixels_per_mm);
-  source.SetMetaData("Exif:FocalPlaneResolutionUnit", "int", &resolution_unit);
-  source.SetMetaData("Orientation", "int", &orientation);
-  ASSERT_TRUE(source.Write(path));
-  Bitmap rgb;
-  ASSERT_TRUE(rgb.Read(path, true));
-  ASSERT_TRUE(rgb.ExifCameraModel().has_value());
-  ASSERT_TRUE(rgb.ExifFocalLength().has_value());
-  ASSERT_TRUE(rgb.ExifOrientation().has_value());
-  Bitmap gray;
-  ASSERT_TRUE(gray.Read(path, false));
-  EXPECT_EQ(gray.ExifCameraModel(), rgb.ExifCameraModel());
-  EXPECT_EQ(gray.ExifFocalLength(), rgb.ExifFocalLength());
-  EXPECT_EQ(gray.ExifOrientation(), rgb.ExifOrientation());
-  EXPECT_EQ(gray.ExifLatitude(), rgb.ExifLatitude());
-  EXPECT_EQ(gray.ExifLongitude(), rgb.ExifLongitude());
-  EXPECT_EQ(gray.ExifAltitude(), rgb.ExifAltitude());
-  EXPECT_EQ(gray.RowMajorData(), rgb.CloneAsGrey().RowMajorData());
-  // A metadata round-trip also exercises the stored ImageSpec channel count.
-  const auto rewritten = path.parent_path() / "gray-exif-rewritten.png";
-  ASSERT_TRUE(gray.Write(rewritten, /*delinearize_colorspace=*/false));
-  Bitmap reread;
-  ASSERT_TRUE(reread.Read(rewritten, false));
-  EXPECT_EQ(reread.RowMajorData(), gray.RowMajorData());
-}
-
-TEST(Bitmap, GrayFileRowsKeepUnsupportedAndLinearizedFallback) {
-  for (const int channels : {1, 3, 4}) {
-    for (const bool high_bit : {false, true}) {
-      const auto path = CreateTestDir() / "gray-fallback.png";
-      const auto type =
-          high_bit ? OIIO::TypeDesc::UINT16 : OIIO::TypeDesc::UINT8;
-      OIIO::ImageSpec spec(17, 65, channels, type);
-      spec["oiio:UnassociatedAlpha"] = 1;
-      std::vector<uint8_t> bytes(17 * 65 * channels);
-      std::vector<uint16_t> words(bytes.size());
-      std::mt19937 random(67);
-      for (size_t index = 0; index < bytes.size(); ++index) {
-        bytes[index] = static_cast<uint8_t>(random());
-        words[index] = static_cast<uint16_t>(random());
-      }
-      auto output = OIIO::ImageOutput::create(path.string());
-      ASSERT_TRUE(output);
-      ASSERT_TRUE(output->open(path.string(), spec));
-      const void* data = high_bit ? static_cast<const void*>(words.data())
-                                  : static_cast<const void*>(bytes.data());
-      ASSERT_TRUE(output->write_image(type, data));
-      ASSERT_TRUE(output->close());
-      for (const bool linearize : {false, true}) {
-        Bitmap rgb;
-        ASSERT_TRUE(rgb.Read(path, /*as_rgb=*/true, linearize));
-        Bitmap gray;
-        ASSERT_TRUE(gray.Read(path, /*as_rgb=*/false, linearize));
-        EXPECT_EQ(gray.RowMajorData(), rgb.CloneAsGrey().RowMajorData());
-        EXPECT_EQ(gray.Channels(), 1);
-      }
-    }
-  }
-}
-
-TEST(BitmapReader, GrayFileRowsManagedFailureDoesNotReadDisk) {
-  const auto path =
-      std::filesystem::absolute(CreateTestDir() / "gray-managed.png");
-  Bitmap disk(17, 65, true);
-  disk.Fill(BitmapColor<uint8_t>(7, 8, 9));
-  ASSERT_TRUE(disk.Write(path));
-  int calls = 0;
-  auto reader = ScopedBitmapReader::Create(
-      {path},
-      [&](const std::filesystem::path&, bool as_rgb, bool linearize, Bitmap*) {
-        ++calls;
-        EXPECT_FALSE(as_rgb);
-        EXPECT_FALSE(linearize);
-        return false;
-      });
-  Bitmap target;
-  EXPECT_FALSE(target.Read(path, /*as_rgb=*/false));
-  EXPECT_EQ(calls, 1);
-  reader->Close();
-  EXPECT_TRUE(target.Read(path, /*as_rgb=*/false));
-  EXPECT_EQ(calls, 1);
-}
-
-TEST(Bitmap, GrayFileRowsFailurePreservesBitmap) {
-  // A unique test format selects the JPEG fast path without depending on how
-  // a particular JPEG decoder recovers from corrupt entropy data.
-  class FailingJpegInput : public OIIO::ImageInput {
-   public:
-    const char* format_name() const override { return "jpeg"; }
-    bool open(const std::string& name, OIIO::ImageSpec& spec) override {
-      if (std::filesystem::path(name).extension() != ".colmap_jpeg_failure") {
-        return false;
-      }
-      m_spec = OIIO::ImageSpec(128, 128, 3, OIIO::TypeDesc::UINT8);
-      spec = m_spec;
-      return true;
-    }
-    bool close() override { return true; }
-    bool read_native_scanline(int, int, int y, int, void* data) override {
-      if (y >= 64) {
-        errorfmt("Injected scanline failure");
-        return false;
-      }
-      auto* row = static_cast<uint8_t*>(data);
-      for (int i = 0; i < m_spec.width * m_spec.nchannels; ++i) {
-        row[i] = 17;
-      }
-      return true;
-    }
-  };
-  static const char* extensions[] = {"colmap_jpeg_failure", nullptr};
-  OIIO::declare_imageio_format(
-      "colmap_jpeg_failure",
-      []() -> OIIO::ImageInput* { return new FailingJpegInput; },
-      extensions,
-      nullptr,
-      nullptr,
-      "test");
-
-  const auto path = CreateTestDir() / "image.colmap_jpeg_failure";
-  std::ofstream(path).close();
-  auto input = OIIO::ImageInput::open(path.string());
-  ASSERT_NE(input, nullptr);
-  std::vector<uint8_t> rows(128 * 3 * 64);
-  ASSERT_TRUE(input->read_scanlines(
-      0, 0, 0, 64, 0, 0, 3, OIIO::TypeDesc::UINT8, rows.data()));
-  ASSERT_FALSE(input->read_scanlines(
-      0, 0, 64, 128, 0, 0, 3, OIIO::TypeDesc::UINT8, rows.data()));
-  input->geterror();
-  input->close();
-
-  const auto good = path.parent_path() / "gray-row-recovery.png";
-  Bitmap recovery(2, 3, false);
-  recovery.Fill(BitmapColor<uint8_t>(19));
-  ASSERT_TRUE(recovery.Write(good));
-  for (const bool populated : {false, true}) {
-    SCOPED_TRACE(populated);
-    Bitmap target;
-    if (populated) {
-      target = Bitmap(2, 3, true, /*linear_colorspace=*/true);
-      target.SetMetaData("oiio:ColorSpace", "sRGB");
-      target.Fill(BitmapColor<uint8_t>(19, 23, 27));
-    }
-    const Bitmap before = target.Clone();
-    EXPECT_FALSE(target.Read(path, /*as_rgb=*/false));
-    EXPECT_EQ(target.Width(), before.Width());
-    EXPECT_EQ(target.Height(), before.Height());
-    EXPECT_EQ(target.Channels(), before.Channels());
-    EXPECT_EQ(target.RowMajorData(), before.RowMajorData());
-    if (populated) {
-      EXPECT_EQ(target.GetMetaData("oiio:ColorSpace"),
-                before.GetMetaData("oiio:ColorSpace"));
-      const auto before_path = path.parent_path() / "before-failure.png";
-      const auto after_path = path.parent_path() / "after-failure.png";
-      ASSERT_TRUE(before.Write(before_path, /*delinearize_colorspace=*/true));
-      ASSERT_TRUE(target.Write(after_path, /*delinearize_colorspace=*/true));
-      Bitmap expected;
-      Bitmap actual;
-      ASSERT_TRUE(expected.Read(before_path));
-      ASSERT_TRUE(actual.Read(after_path));
-      EXPECT_NE(expected.RowMajorData(), before.RowMajorData());
-      EXPECT_EQ(actual.RowMajorData(), expected.RowMajorData());
-    }
-    ASSERT_TRUE(target.Read(good, /*as_rgb=*/false));
-    EXPECT_EQ(target.RowMajorData(), recovery.RowMajorData());
-  }
-}
-
-TEST(Bitmap, GrayFileRowsPreserveCorruptAndMissingReadFailure) {
-  for (const std::string extension : {"jpg", "png"}) {
-    const auto path = CreateTestDir() / ("gray-corrupt." + extension);
-    Bitmap source(128, 512, true);
-    std::mt19937 random(41);
-    for (auto& value : source.RowMajorData()) {
-      value = static_cast<uint8_t>(random());
-    }
-    ASSERT_TRUE(source.Write(path));
-    if (extension == "jpg") {
-      std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
-      ASSERT_TRUE(file.is_open());
-      const auto size = std::filesystem::file_size(path);
-      ASSERT_GT(size, 128);
-      file.seekp(static_cast<std::streamoff>(size - 64));
-      const std::array<char, 2> marker = {static_cast<char>(0xff),
-                                          static_cast<char>(0xd8)};
-      file.write(marker.data(), marker.size());
-      ASSERT_TRUE(file.good());
-    } else {
-      const auto size = std::filesystem::file_size(path);
-      std::filesystem::resize_file(path, size / 2);
-    }
-    Bitmap rgb;
-    const bool ordinary = rgb.Read(path, /*as_rgb=*/true);
-    if (extension == "png") {
-      ASSERT_FALSE(ordinary);
-    }
-    Bitmap gray;
-    const bool sampled = gray.Read(path, /*as_rgb=*/false);
-    ASSERT_EQ(sampled, ordinary);
-    if (sampled) {
-      EXPECT_EQ(gray.RowMajorData(), rgb.CloneAsGrey().RowMajorData());
-    }
-    // Failed bitmap pixel/metadata contents have no claimed equivalence.
-    EXPECT_FALSE(gray.Read(path.parent_path() / "missing.png", false));
-    Bitmap recovery;
-    recovery = Bitmap(2, 2, false);
-    recovery.Fill(BitmapColor<uint8_t>(19));
-    const auto good = path.parent_path() / "recovery.png";
-    ASSERT_TRUE(recovery.Write(good));
-    ASSERT_TRUE(gray.Read(good, false));
-    EXPECT_EQ(gray.RowMajorData(), recovery.RowMajorData());
-  }
-}
-
-TEST(BitmapReader, ManagedFailureNeverFallsBackToDisk) {
-  const auto path = std::filesystem::absolute(CreateTestDir() / "managed.png");
-  Bitmap disk(1, 1, true);
-  disk.Fill(BitmapColor<uint8_t>(7, 8, 9));
-  ASSERT_TRUE(disk.Write(path));
-  auto reader = ScopedBitmapReader::Create(
-      {path},
-      [](const std::filesystem::path&, bool, bool, Bitmap*) { return false; });
-  Bitmap target;
-  EXPECT_FALSE(target.Read(path));
-  reader->Close();
-  EXPECT_TRUE(target.Read(path));
-  EXPECT_EQ(target.GetPixel(0, 0), BitmapColor<uint8_t>(7, 8, 9));
-}
-
-TEST(BitmapReader, DeclaredDimensionsRejectWrongPayload) {
-  const auto path = std::filesystem::absolute(CreateTestDir() / "wrong.png");
-  auto reader = ScopedBitmapReader::Create(
-      {path},
-      [](const std::filesystem::path&, bool, bool, Bitmap* target) {
-        *target = Bitmap(1, 1, true);
-        return true;
-      },
-      {{2, 1}});
-  Bitmap bitmap;
-  EXPECT_THROW(bitmap.Read(path), std::invalid_argument);
-  reader->Close();
-}
-
-TEST(Bitmap, PackedRGB8DirectGreyUsesExistingCoefficients) {
-  const std::array<uint8_t, 15> rgb = {
-      0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255};
-  const std::array<uint8_t, 5> expected = {0, 54, 182, 18, 255};
-  std::array<uint8_t, 5> gray = {};
-  ConvertPackedRGB8ToGrey(rgb.data(), gray.size(), gray.data());
-  EXPECT_EQ(gray, expected);
-  Bitmap bitmap(5, 1, true);
-  bitmap.RowMajorData().assign(rgb.begin(), rgb.end());
-  EXPECT_EQ(bitmap.CloneAsGrey().RowMajorData(),
-            (std::vector<uint8_t>(expected.begin(), expected.end())));
-}
-
-TEST(Bitmap, RejectVolumePreservesSource) {
-  if (!OIIO::ImageInput::create("dds")) {
-    GTEST_SKIP() << "OpenImageIO DDS input plugin unavailable";
-  }
-  const auto directory = CreateTestDir();
-  for (const uint32_t depth : {1u, 2u}) {
-    const auto path = directory / ("depth" + std::to_string(depth) + ".dds");
-    // Tiny uncompressed RGB DDS; include a valid 2D control so general decoder
-    // refusal cannot satisfy this test. Fields follow Microsoft's DDS_HEADER.
-    std::array<uint32_t, 31> header{};
-    header[0] = 124;
-    header[1] = 0x100f | (depth > 1 ? 0x800000 : 0);
-    header[2] = 2;
-    header[3] = 2;
-    header[4] = 6;
-    header[5] = depth > 1 ? depth : 0;
-    header[18] = 32;
-    header[19] = 0x40;  // DDPF_RGB.
-    header[21] = 24;
-    header[22] = 0x0000ff;
-    header[23] = 0x00ff00;
-    header[24] = 0xff0000;
-    header[26] = 0x1000 | (depth > 1 ? 0x8 : 0);
-    header[27] = depth > 1 ? 0x200000 : 0;  // DDSCAPS2_VOLUME.
-    {
-      std::ofstream output(path, std::ios::binary);
-      ASSERT_TRUE(output);
-      output.write("DDS ", 4);
-      for (const uint32_t value : header) {
-        for (int shift = 0; shift < 32; shift += 8) {
-          output.put(static_cast<char>((value >> shift) & 0xff));
-        }
-      }
-      const std::string pixels(2 * 2 * depth * 3, 17);
-      output.write(pixels.data(), pixels.size());
-      ASSERT_TRUE(output);
-    }
-    const auto input = OIIO::ImageInput::open(path.string());
-    ASSERT_NE(input, nullptr);
-    ASSERT_EQ(input->spec().width, 2);
-    ASSERT_EQ(input->spec().height, 2);
-    ASSERT_EQ(input->spec().depth, depth);
-    ASSERT_EQ(input->spec().nchannels, 3);
-    ASSERT_TRUE(input->close());
-    for (const bool as_rgb : {false, true}) {
-      Bitmap bitmap(3, 2, as_rgb);
-      bitmap.Fill(BitmapColor<uint8_t>(71));
-      const auto sentinel = bitmap.RowMajorData();
-      if (depth == 1) {
-        ASSERT_TRUE(bitmap.Read(path, as_rgb));
-        EXPECT_EQ(bitmap.Width(), 2);
-        EXPECT_EQ(bitmap.Height(), 2);
-        EXPECT_EQ(bitmap.RowMajorData(),
-                  std::vector<uint8_t>(4 * (as_rgb ? 3 : 1), 17));
-      } else {
-        EXPECT_FALSE(bitmap.Read(path, as_rgb));
-        EXPECT_EQ(bitmap.Width(), 3);
-        EXPECT_EQ(bitmap.Height(), 2);
-        EXPECT_EQ(bitmap.Channels(), as_rgb ? 3 : 1);
-        EXPECT_EQ(bitmap.RowMajorData(), sentinel);
-      }
-    }
-  }
-}
 
 }  // namespace
 }  // namespace colmap

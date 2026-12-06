@@ -494,8 +494,6 @@ void OptionManager::AddTwoViewGeometryOptions() {
                    &two_view_geometry->use_degensac);
   AddDefaultOption("TwoViewGeometry.use_sampson_refinement",
                    &two_view_geometry->use_sampson_refinement);
-  AddDefaultOption("TwoViewGeometry.use_optimistic_essential_scoring",
-                   &two_view_geometry->use_optimistic_essential_scoring);
   AddDefaultOption("TwoViewGeometry.max_error",
                    &two_view_geometry->ransac_options.max_error);
   AddDefaultOption("TwoViewGeometry.confidence",
@@ -669,6 +667,9 @@ void OptionManager::AddBundleAdjustmentOptions() {
   AddDefaultOption(
       "BundleAdjustmentCeres.parameter_tolerance",
       &bundle_adjustment->ceres->solver_options.parameter_tolerance);
+  AddDefaultOption(
+      "BundleAdjustmentCeres.max_trust_region_radius",
+      &bundle_adjustment->ceres->solver_options.max_trust_region_radius);
   AddDefaultOption("BundleAdjustmentCeres.use_gpu",
                    &bundle_adjustment->ceres->use_gpu);
   AddDefaultOption("BundleAdjustmentCeres.gpu_index",
@@ -741,8 +742,6 @@ void OptionManager::AddMapperOptions() {
   AddDefaultOption("Mapper.structure_less_registration_only",
                    &mapper->structure_less_registration_only);
   AddDefaultOption("Mapper.extract_colors", &mapper->extract_colors);
-  AddDefaultOption("Mapper.overlap_color_decode",
-                   &mapper->overlap_color_decode);
   AddDefaultOption("Mapper.num_threads", &mapper->num_threads);
   AddDefaultOption("Mapper.random_seed", &mapper->random_seed);
   AddDefaultOption("Mapper.min_focal_length_ratio",
@@ -1150,30 +1149,10 @@ void OptionManager::AddPatchMatchStereoOptions() {
                    &patch_match_stereo->filter_geom_consistency_max_cost);
   AddDefaultOption("PatchMatchStereo.cache_size",
                    &patch_match_stereo->cache_size);
-  AddDefaultOption(
-      "PatchMatchStereo.direct_source_upload",
-      &patch_match_stereo->direct_source_upload,
-      "Upload source layers without a padded host raster volume. Disable to "
-      "use the legacy padded upload path.");
-  AddDefaultOption("PatchMatchStereo.sparse_source_sharing",
-                   &patch_match_stereo->sparse_source_sharing);
-  AddDefaultOption("PatchMatchStereo.reference_only_normal_materialization",
-                   &patch_match_stereo->reference_only_normal_materialization);
   AddDefaultOption("PatchMatchStereo.allow_missing_files",
                    &patch_match_stereo->allow_missing_files);
   AddDefaultOption("PatchMatchStereo.write_consistency_graph",
                    &patch_match_stereo->write_consistency_graph);
-  AddDefaultOption(
-      "PatchMatchStereo.rotation_buffer_reuse",
-      &patch_match_stereo->rotation_buffer_reuse,
-      "Retain rotated CUDA buffers between sweeps. Increases GPU memory "
-      "with image size and source count; disable for memory-limited jobs.");
-  AddDefaultOption(
-      "PatchMatchStereo.checkpoint_hmm",
-      &patch_match_stereo->checkpoint_hmm,
-      "Reduce GPU memory by checkpointing backward HMM messages. Replays "
-      "each stripe and copies rotated planes; runtime depends on the "
-      "workload.");
   AddDefaultOption("PatchMatchStereo.num_threads",
                    &patch_match_stereo->num_threads);
 }
@@ -1203,44 +1182,6 @@ void OptionManager::AddStereoFusionOptions() {
                    &stereo_fusion->check_num_images);
   AddDefaultOption("StereoFusion.cache_size", &stereo_fusion->cache_size);
   AddDefaultOption("StereoFusion.use_cache", &stereo_fusion->use_cache);
-  AddDefaultOption("StereoFusion.full_ram_load_threads",
-                   &stereo_fusion->full_ram_load_threads);
-  AddDefaultOption("StereoFusion.bounded_cache",
-                   &stereo_fusion->bounded_cache,
-                   "Experimental byte-bounded Fusion cache; disabled by "
-                   "default.");
-  AddDefaultOption("StereoFusion.bounded_cache_components",
-                   &stereo_fusion->bounded_cache_components);
-  AddDefaultOption("StereoFusion.bounded_cache_diagnostics",
-                   &stereo_fusion->bounded_cache_diagnostics);
-  AddDefaultOption("StereoFusion.bounded_cache_normal_tile_size",
-                   &stereo_fusion->bounded_cache_normal_tile_size);
-  AddDefaultOption("StereoFusion.bounded_cache_normal_tile_slots",
-                   &stereo_fusion->bounded_cache_normal_tile_slots);
-  AddDefaultOption("StereoFusion.bounded_cache_normal_tile_hints",
-                   &stereo_fusion->bounded_cache_normal_tile_hints);
-  AddDefaultOption(
-      "StereoFusion.bounded_cache_exact_depth",
-      &stereo_fusion->bounded_cache_exact_depth,
-      "Optional serial exact-depth diagnostic: finite-positive mask, "
-      "original FP32 for every native decision and XYZ output. Requires "
-      "bounded components, unchanged grids, FP32 backing/normals, tiles "
-      "off, and explicit mapped-owner byte/file limits.");
-  AddDefaultOption("StereoFusion.bounded_cache_normal_mapped_bytes",
-                   &stereo_fusion->bounded_cache_normal_mapped_bytes);
-  AddDefaultOption("StereoFusion.bounded_cache_normal_mapped_files",
-                   &stereo_fusion->bounded_cache_normal_mapped_files);
-  AddDefaultOption("StereoFusion.bounded_cache_neighborhood",
-                   &stereo_fusion->bounded_cache_neighborhood);
-  AddDefaultOption("StereoFusion.bounded_cache_prefill_threads",
-                   &stereo_fusion->bounded_cache_prefill_threads);
-  AddDefaultOption("StereoFusion.bounded_cache_compact_rgb",
-                   &stereo_fusion->bounded_cache_compact_rgb);
-  AddDefaultOption("StereoFusion.bounded_cache_compact_depth",
-                   &stereo_fusion->bounded_cache_compact_depth,
-                   "Experimental in-memory lossless depth compaction. Requires "
-                   "bounded components, neighborhood pinning and normal "
-                   "tiles; stored depth maps remain FP32.");
 }
 
 void OptionManager::AddPoissonMeshingOptions() {

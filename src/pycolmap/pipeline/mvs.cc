@@ -160,33 +160,6 @@ void BindMVS(py::module& m) {
                          &PMOpts::cache_size,
                          "Cache size in gigabytes for patch match.")
           .def_readwrite(
-              "direct_source_upload",
-              &PMOpts::direct_source_upload,
-              "Upload source image/depth slices directly; false selects "
-              "the legacy padded host upload.")
-          .def_readwrite(
-              "sparse_source_sharing",
-              &PMOpts::sparse_source_sharing,
-              "Share immutable CUDA source storage within admitted batches; "
-              "false preserves ordinary batch scheduling.")
-          .def_readwrite(
-              "reference_only_normal_materialization",
-              &PMOpts::reference_only_normal_materialization,
-              "Validate source normals without decoding them; reference "
-              "normals are always materialized.")
-          .def_readwrite(
-              "rotation_buffer_reuse",
-              &PMOpts::rotation_buffer_reuse,
-              "Retain rotated GPU buffers between sweeps. CUDA only; "
-              "uses additional GPU memory.")
-          .def_readwrite(
-              "checkpoint_hmm",
-              &PMOpts::checkpoint_hmm,
-              "Reduce GPU memory by replaying backward HMM messages from "
-              "checkpoints. CUDA only; adds recurrence work and rotation "
-              "copies. "
-              "Disable to retain full probability volumes.")
-          .def_readwrite(
               "allow_missing_files",
               &PMOpts::allow_missing_files,
               "Whether to tolerate missing images/maps in the problem setup")
@@ -222,12 +195,6 @@ void BindMVS(py::module& m) {
           .def_readwrite("num_threads",
                          &SFOpts::num_threads,
                          "The number of threads to use during fusion.")
-          .def_readwrite(
-              "full_ram_load_threads",
-              &SFOpts::full_ram_load_threads,
-              "Full-RAM workspace preload workers; -1 follows num_threads. "
-              "Positive values require use_cache and bounded_cache to be "
-              "false.")
           .def_readwrite("max_image_size",
                          &SFOpts::max_image_size,
                          "Maximum image size in either dimension.")
@@ -264,43 +231,6 @@ void BindMVS(py::module& m) {
           .def_readwrite("cache_size",
                          &SFOpts::cache_size,
                          "Cache size in gigabytes for fusion.")
-          .def_readwrite(
-              "bounded_cache",
-              &SFOpts::bounded_cache,
-              "Experimental byte-bounded Fusion cache; disabled by default.")
-          .def_readwrite("bounded_cache_components",
-                         &SFOpts::bounded_cache_components)
-          .def_readwrite("bounded_cache_neighborhood",
-                         &SFOpts::bounded_cache_neighborhood)
-          .def_readwrite(
-              "bounded_cache_compact_rgb",
-              &SFOpts::bounded_cache_compact_rgb,
-              "Keep RGB8 colors at the depth-map grid in bounded mode.")
-          .def_readwrite(
-              "bounded_cache_compact_depth",
-              &SFOpts::bounded_cache_compact_depth,
-              "Experimental in-memory lossless depth compaction for bounded "
-              "component neighborhoods with normal tiles; disabled by default.")
-          .def_readwrite("bounded_cache_diagnostics",
-                         &SFOpts::bounded_cache_diagnostics)
-          .def_readwrite(
-              "bounded_cache_prefill_threads",
-              &SFOpts::bounded_cache_prefill_threads,
-              "Neighborhood prefill workers: -1 follows fusion "
-              "workers, 1 is serial, positive values cap concurrency. "
-              "Non-default values require neighborhood pinning.")
-          .def_readwrite("bounded_cache_normal_tile_size",
-                         &SFOpts::bounded_cache_normal_tile_size)
-          .def_readwrite("bounded_cache_normal_tile_slots",
-                         &SFOpts::bounded_cache_normal_tile_slots)
-          .def_readwrite("bounded_cache_normal_tile_hints",
-                         &SFOpts::bounded_cache_normal_tile_hints)
-          .def_readwrite("bounded_cache_exact_depth",
-                         &SFOpts::bounded_cache_exact_depth)
-          .def_readwrite("bounded_cache_normal_mapped_bytes",
-                         &SFOpts::bounded_cache_normal_mapped_bytes)
-          .def_readwrite("bounded_cache_normal_mapped_files",
-                         &SFOpts::bounded_cache_normal_mapped_files)
           .def_readwrite("bounding_box",
                          &SFOpts::bounding_box,
                          "Bounding box Tuple[min, max]")

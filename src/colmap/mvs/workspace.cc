@@ -2,78 +2,14 @@
 
 #include "colmap/mvs/workspace.h"
 
-#include "colmap/sensor/bitmap_reader.h"
 #include "colmap/util/file.h"
 #include "colmap/util/threading.h"
 
-#include <algorithm>
-#include <array>
-#include <charconv>
-#include <cstdint>
-#include <exception>
 #include <fstream>
-#include <limits>
 #include <numeric>
-#include <string>
-#include <system_error>
 
 namespace colmap {
 namespace mvs {
-namespace {
-
-// A conservative FP32 map admission check. The ordinary reader remains the
-// fallback for every uncertain header, missing payload, or non-normal map.
-// Trailing bytes are accepted, as by Mat<float>::Read.
-bool IsCompleteThreeChannelFloatMap(const std::filesystem::path& path) {
-  std::ifstream file(path, std::ios::binary);
-  if (!file) return false;
-  // The native writer emits decimal dimensions separated by '&'. Cap header
-  // work; unusual or locale-dependent headers retain the ordinary read path.
-  std::string header;
-  size_t delimiters = 0;
-  while (header.size() < 128 && delimiters < 3) {
-    char byte = 0;
-    if (!file.get(byte)) return false;
-    header.push_back(byte);
-    delimiters += byte == '&';
-  }
-  if (delimiters != 3) return false;
-  const size_t first = header.find('&');
-  const size_t second = header.find('&', first + 1);
-  const size_t third = header.size() - 1;
-  std::array<size_t, 3> dimensions{};
-  const auto parse_dimension =
-      [&](const size_t begin, const size_t end, size_t* value) {
-        if (begin == end) return false;
-        const auto result =
-            std::from_chars(header.data() + begin, header.data() + end, *value);
-        return result.ec == std::errc() && result.ptr == header.data() + end &&
-               *value > 0;
-      };
-  if (!parse_dimension(0, first, &dimensions[0]) ||
-      !parse_dimension(first + 1, second, &dimensions[1]) ||
-      !parse_dimension(second + 1, third, &dimensions[2]) ||
-      dimensions[2] != 3) {
-    return false;
-  }
-  const size_t width = dimensions[0];
-  const size_t height = dimensions[1];
-  const size_t depth = dimensions[2];
-  const size_t max_size = std::numeric_limits<size_t>::max();
-  if (width > max_size / height || width * height > max_size / depth ||
-      width * height * depth > max_size / sizeof(float)) {
-    return false;
-  }
-  std::error_code error;
-  const auto file_bytes = std::filesystem::file_size(path, error);
-  const auto payload_bytes = static_cast<std::uintmax_t>(header.size());
-  const auto required_bytes =
-      static_cast<std::uintmax_t>(width * height * depth * sizeof(float));
-  return !error && file_bytes >= payload_bytes &&
-         file_bytes - payload_bytes >= required_bytes;
-}
-
-}  // namespace
 
 Workspace::Workspace(const Options& options) : options_(options) {
   StringToLower(&options_.input_type);
@@ -101,6 +37,7 @@ void Workspace::Load(const std::vector<std::string>& image_names) {
   bitmaps_.resize(num_images);
   depth_maps_.resize(num_images);
   normal_maps_.resize(num_images);
+
   auto LoadWorkspaceData = [&, this](const int image_idx) {
     const size_t width = model_.images.at(image_idx).GetWidth();
     const size_t height = model_.images.at(image_idx).GetHeight();
@@ -113,6 +50,7 @@ void Workspace::Load(const std::vector<std::string>& image_names) {
         bitmap->Height() != static_cast<int>(height)) {
       bitmap->Rescale(static_cast<int>(width), static_cast<int>(height));
     }
+    bitmaps_[image_idx] = std::move(bitmap);
 
     // Read and rescale depth map
     auto depth_map = std::make_unique<DepthMap>();
@@ -120,75 +58,36 @@ void Workspace::Load(const std::vector<std::string>& image_names) {
     if (depth_map->GetWidth() != width || depth_map->GetHeight() != height) {
       depth_map->Downsize(width, height);
     }
-
-    auto normal = std::make_unique<NormalMap>();
-    normal->Read(GetNormalMapPath(image_idx));
-    if (normal->GetWidth() != width || normal->GetHeight() != height) {
-      normal->Downsize(width, height);
-    }
-    // Publish only a complete replacement after every read succeeds.
-    bitmaps_[image_idx] = std::move(bitmap);
     depth_maps_[image_idx] = std::move(depth_map);
-    normal_maps_[image_idx] = std::move(normal);
+
+    // Read and rescale normal map
+    auto normal_map = std::make_unique<NormalMap>();
+    normal_map->Read(GetNormalMapPath(image_idx));
+    if (normal_map->GetWidth() != width || normal_map->GetHeight() != height) {
+      normal_map->Downsize(width, height);
+    }
+    normal_maps_[image_idx] = std::move(normal_map);
   };
 
-  // Resolve the complete roster before starting workers. Keep first-occurrence
-  // order, including missing inputs, so each model slot is considered once.
-  std::vector<uint8_t> seen(num_images, 0);
-  std::vector<int> image_indices;
-  image_indices.reserve(std::min(image_names.size(), num_images));
-  for (const auto& image_name : image_names) {
-    const int image_idx = model_.GetImageIdx(image_name);
-    if (!seen[image_idx]) {
-      image_indices.push_back(image_idx);
-      seen[image_idx] = 1;
-    }
-  }
-  const int num_threads = static_cast<int>(std::min(
-      static_cast<size_t>(GetEffectiveNumThreads(options_.num_threads)),
-      std::max<size_t>(image_indices.size(), 1)));
+  const int num_threads = GetEffectiveNumThreads(options_.num_threads);
   ThreadPool thread_pool(num_threads);
   Timer timer;
   timer.Start();
 
   LOG(INFO) << StringPrintf("Loading workspace data with %d threads...",
                             num_threads);
-  try {
-    // Admission and submission can fail after earlier reads have started.
-    for (const int image_idx : image_indices) {
-      ReleaseFullRamImageInputs(image_idx);
-      if (HasBitmap(image_idx) && HasDepthMap(image_idx) &&
-          HasNormalMap(image_idx)) {
-        thread_pool.AddTask(LoadWorkspaceData, image_idx);
-      } else {
-        LOG(WARNING) << StringPrintf(
-            "Ignoring image %s, because input does not exist.",
-            model_.GetImageName(image_idx).c_str());
-      }
+  for (size_t i = 0; i < image_names.size(); ++i) {
+    const int image_idx = model_.GetImageIdx(image_names[i]);
+    if (HasBitmap(image_idx) && HasDepthMap(image_idx)) {
+      thread_pool.AddTask(LoadWorkspaceData, image_idx);
+    } else {
+      LOG(WARNING) << StringPrintf(
+          "Ignoring image %s, because input does not exist.",
+          image_names[i].c_str());
     }
-    thread_pool.Wait();
-  } catch (...) {
-    const auto failure = std::current_exception();
-    try {
-      thread_pool.Wait();
-    } catch (...) {
-    }
-    std::rethrow_exception(failure);
   }
+  thread_pool.Wait();
   timer.PrintMinutes();
-}
-
-void Workspace::ReleaseFullRamImageInputs(const int image_idx) {
-  // Cached workspaces do not initialize the eager owners with Load.
-  THROW_CHECK_EQ(bitmaps_.size(), model_.images.size());
-  THROW_CHECK_EQ(depth_maps_.size(), model_.images.size());
-  THROW_CHECK_EQ(normal_maps_.size(), model_.images.size());
-  auto& bitmap = bitmaps_.at(image_idx);
-  auto& depth = depth_maps_.at(image_idx);
-  auto& normal = normal_maps_.at(image_idx);
-  bitmap.reset();
-  depth.reset();
-  normal.reset();
 }
 
 const Bitmap& Workspace::GetBitmap(const int image_idx) {
@@ -201,20 +100,6 @@ const DepthMap& Workspace::GetDepthMap(const int image_idx) {
 
 const NormalMap& Workspace::GetNormalMap(const int image_idx) {
   return *THROW_CHECK_NOTNULL(normal_maps_.at(image_idx));
-}
-
-std::shared_ptr<const Bitmap> Workspace::GetBitmapLease(const int image_idx) {
-  return {std::shared_ptr<const Bitmap>{}, &GetBitmap(image_idx)};
-}
-
-std::shared_ptr<const DepthMap> Workspace::GetDepthMapLease(
-    const int image_idx) {
-  return {std::shared_ptr<const DepthMap>{}, &GetDepthMap(image_idx)};
-}
-
-std::shared_ptr<const NormalMap> Workspace::GetNormalMapLease(
-    const int image_idx) {
-  return {std::shared_ptr<const NormalMap>{}, &GetNormalMap(image_idx)};
 }
 
 std::filesystem::path Workspace::GetBitmapPath(const int image_idx) const {
@@ -230,8 +115,7 @@ std::filesystem::path Workspace::GetNormalMapPath(const int image_idx) const {
 }
 
 bool Workspace::HasBitmap(const int image_idx) const {
-  const auto path = GetBitmapPath(image_idx);
-  return ScopedBitmapReader::Find(path) || ExistsFile(path);
+  return ExistsFile(GetBitmapPath(image_idx));
 }
 
 bool Workspace::HasDepthMap(const int image_idx) const {
@@ -266,11 +150,6 @@ CachedWorkspace::CachedWorkspace(const Options& options)
              [](const int) { return std::make_shared<CachedImage>(); }) {}
 
 const Bitmap& CachedWorkspace::GetBitmap(const int image_idx) {
-  return *GetBitmapLease(image_idx);
-}
-
-std::shared_ptr<const Bitmap> CachedWorkspace::GetBitmapLease(
-    const int image_idx) {
   std::shared_ptr<CachedImage> cached_image;
   {
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
@@ -288,18 +167,15 @@ std::shared_ptr<const Bitmap> CachedWorkspace::GetBitmapLease(
     cached_image->bitmap = std::move(bitmap);
     cached_image->num_bytes += cached_image->bitmap->NumBytes();
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
-    // The image may have been evicted and replaced while it was loading.
-    cache_.UpdateNumBytes(image_idx, cached_image);
+    // Handle the case where another thread has already evicted the image.
+    if (cache_.Exists(image_idx)) {
+      cache_.UpdateNumBytes(image_idx);
+    }
   }
-  return {cached_image, cached_image->bitmap.get()};
+  return *cached_image->bitmap;
 }
 
 const DepthMap& CachedWorkspace::GetDepthMap(const int image_idx) {
-  return *GetDepthMapLease(image_idx);
-}
-
-std::shared_ptr<const DepthMap> CachedWorkspace::GetDepthMapLease(
-    const int image_idx) {
   std::shared_ptr<CachedImage> cached_image;
   {
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
@@ -316,18 +192,15 @@ std::shared_ptr<const DepthMap> CachedWorkspace::GetDepthMapLease(
     cached_image->depth_map = std::move(depth_map);
     cached_image->num_bytes += cached_image->depth_map->GetNumBytes();
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
-    // The image may have been evicted and replaced while it was loading.
-    cache_.UpdateNumBytes(image_idx, cached_image);
+    // Handle the case where another thread has already evicted the image.
+    if (cache_.Exists(image_idx)) {
+      cache_.UpdateNumBytes(image_idx);
+    }
   }
-  return {cached_image, cached_image->depth_map.get()};
+  return *cached_image->depth_map;
 }
 
 const NormalMap& CachedWorkspace::GetNormalMap(const int image_idx) {
-  return *GetNormalMapLease(image_idx);
-}
-
-std::shared_ptr<const NormalMap> CachedWorkspace::GetNormalMapLease(
-    const int image_idx) {
   std::shared_ptr<CachedImage> cached_image;
   {
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
@@ -344,24 +217,12 @@ std::shared_ptr<const NormalMap> CachedWorkspace::GetNormalMapLease(
     cached_image->normal_map = std::move(normal_map);
     cached_image->num_bytes += cached_image->normal_map->GetNumBytes();
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
-    // The image may have been evicted and replaced while it was loading.
-    cache_.UpdateNumBytes(image_idx, cached_image);
+    // Handle the case where another thread has already evicted the image.
+    if (cache_.Exists(image_idx)) {
+      cache_.UpdateNumBytes(image_idx);
+    }
   }
-  return {cached_image, cached_image->normal_map.get()};
-}
-
-bool CachedWorkspace::ValidateSourceNormalWithoutMaterialization(
-    const int image_idx) {
-  std::shared_ptr<CachedImage> cached_image;
-  {
-    std::lock_guard<std::mutex> cache_lock(cache_mutex_);
-    cached_image = cache_.Get(image_idx);
-  }
-  std::lock_guard<std::mutex> lock(cached_image->mutex);
-  if (cached_image->normal_map) {
-    return cached_image->normal_map->GetDepth() == 3;
-  }
-  return IsCompleteThreeChannelFloatMap(GetNormalMapPath(image_idx));
+  return *cached_image->normal_map;
 }
 
 void ImportPMVSWorkspace(const Workspace& workspace,
@@ -425,7 +286,7 @@ void ImportPMVSWorkspace(const Workspace& workspace,
       if (overlapping_images.empty()) {
         patch_match_file << "__auto__, 20\n";
       } else {
-        for (const int image_idx : overlapping_images[i]) {
+        for (const int image_idx : overlapping_images[image_idxs[i]]) {
           patch_match_file << workspace.GetModel().GetImageName(image_idx)
                            << ", ";
         }

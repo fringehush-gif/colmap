@@ -251,7 +251,7 @@ public:
 		{
 			for( unsigned int t=0 ; t<scratch.size() ; t++ )
 			{
-				for( int i=0 ; i<scratch[t].size() ; i++ ) edgeVertexMap[ scratch[t][i].first ] = std::move( scratch[t][i].second );
+				for( int i=0 ; i<scratch[t].size() ; i++ ) edgeVertexMap[ scratch[t][i].first ] = scratch[t][i].second;
 				scratch[t].clear();
 			}
 		}
@@ -262,8 +262,8 @@ public:
 			{
 				for( int i=0 ; i<scratch[t].size() ; i++ )
 				{
-					auto result = faceEdgeMap.try_emplace( scratch[t][i].first , std::move( scratch[t][i].second ) );
-					if( !result.second ) result.first->second.insert( result.first->second.end() , scratch[t][i].second.begin() , scratch[t][i].second.end() );
+					std::vector< IsoEdge > &faceEdges = faceEdgeMap[ scratch[t][i].first ];
+					faceEdges.insert( faceEdges.end() , scratch[t][i].second.begin() , scratch[t][i].second.end() );
 				}
 				scratch[t].clear();
 			}
@@ -496,7 +496,7 @@ public:
 		{
 			for( unsigned int t=0 ; t<scratch.size() ; t++ )
 			{
-				for( int i=0 ; i<scratch[t].size() ; i++ ) edgeVertexMap[ scratch[t][i].first ] = std::move( scratch[t][i].second );
+				for( int i=0 ; i<scratch[t].size() ; i++ ) edgeVertexMap[ scratch[t][i].first ] = scratch[t][i].second;
 				scratch[t].clear();
 			}
 		}
@@ -507,8 +507,9 @@ public:
 			{
 				for( int i=0 ; i<scratch[t].size() ; i++ )
 				{
-					auto result = faceEdgeMap.try_emplace( scratch[t][i].first , std::move( scratch[t][i].second ) );
-					if( !result.second ) for( int j=0 ; j<scratch[t][i].second.size() ; j++ ) result.first->second.push_back( scratch[t][i].second[j] );
+					auto iter = faceEdgeMap.find( scratch[t][i].first );
+					if( iter==faceEdgeMap.end() ) faceEdgeMap[ scratch[t][i].first ] = scratch[t][i].second;
+					else for( int j=0 ; j<scratch[t][i].second.size() ; j++ ) iter->second.push_back( scratch[t][i].second[j] );
 				}
 				scratch[t].clear();
 			}
@@ -1923,41 +1924,6 @@ public:
 					}
 			if( isCoplanar )
 			{
-				if constexpr( HasData && std::is_same_v< Real , float > && std::is_same_v< Data , DirectSum< float , Point< float , 3 > > > )
-				{
-					using DynamicData = DirectSum< Real , Point< Real > >;
-					using DynamicExtractor = _LevelSetExtractor< true , Real , 3 , DynamicData >;
-					using DynamicVertex = typename DynamicExtractor::Vertex;
-					using StaticTuple = std::tuple< Point< Real , 3 > , Point< Real , 3 > , Real , Data >;
-					using DynamicTuple = std::tuple< Point< Real , 3 > , Point< Real , 3 > , Real , DynamicData >;
-
-					std::vector< std::pair< node_index_type , DynamicVertex > > dynamicPolygon;
-					dynamicPolygon.reserve( polygon.size() );
-					for( const auto &entry : polygon )
-					{
-						Point< Real > color( 3 );
-						for( unsigned int channel=0 ; channel<3 ; channel++ )
-							color[channel] = entry.second.template get<3>().template get<0>()[channel];
-						dynamicPolygon.emplace_back( entry.first , DynamicVertex(
-							entry.second.template get<0>() , entry.second.template get<1>() ,
-							entry.second.template get<2>() , DynamicData( color ) ) );
-					}
-
-					OutputDataStream< Point< Real , 3 > , Point< Real , 3 > , Real , Data > &staticStream = vertexStream;
-					OutputDataStreamConverter< StaticTuple , DynamicTuple > convertedStream(
-						staticStream , []( const DynamicTuple &dynamic ) -> StaticTuple
-						{
-							const Point< Real > &dynamicColor = std::get<3>( dynamic ).template get<0>();
-							if( dynamicColor.dim()!=3 ) MK_THROW( "Barycenter RGB dimension is not three: " , dynamicColor.dim() );
-							Point< Real , 3 > color;
-							for( unsigned int channel=0 ; channel<3 ; channel++ ) color[channel] = dynamicColor[channel];
-							return StaticTuple( std::get<0>( dynamic ) , std::get<1>( dynamic ) ,
-								std::get<2>( dynamic ) , Data( color ) );
-						} );
-					OutputDataStream< Point< Real , 3 > , Point< Real , 3 > , Real , DynamicData > &dynamicStream = convertedStream;
-					return DynamicExtractor::AddIsoPolygons( thread , dynamicStream , polygonStream ,
-						dynamicPolygon , polygonMesh , addBarycenter );
-				}
 				Vertex c;
 				c *= 0;
 				for( unsigned int i=0 ; i<polygon.size() ; i++ ) c += polygon[i].second;
@@ -2170,55 +2136,6 @@ public:
 			}
 		};
 
-		// The three key maps and their scratch vectors are independent. Keep
-		// the same join and vertex > edge > face exception priority as
-		// ThreadPool::ParallelSections, while allowing OpenMP to reuse its team.
-		auto FinalizeKeySections = [&]( auto& scratch , auto&& vertices , auto&& edges , auto&& faces )
-		{
-#ifdef _OPENMP
-#ifdef _MSC_VER
-			// MSVC's async helper already uses a pool. Keep that path for a
-			// single configured worker, where the OpenMP team adds overhead.
-			if( ThreadPool::NumThreads()<=1 )
-			{
-				ThreadPool::ParallelSections( vertices , edges , faces );
-				return;
-			}
-#endif // _MSC_VER
-			auto HasEntries = []( const auto& group )
-			{
-				for( const auto& entries : group ) if( !entries.empty() ) return true;
-				return false;
-			};
-			const bool hasVertices = HasEntries( scratch.vKeyValues );
-			const bool hasEdges = HasEntries( scratch.eKeyValues );
-			const bool hasFaces = HasEntries( scratch.fKeyValues );
-			// Empty inner vectors have nothing to transfer or clear. Avoid a
-			// parallel region unless at least two key maps have actual work.
-			if( int(hasVertices) + int(hasEdges) + int(hasFaces)<=1 )
-			{
-				if( hasVertices ) vertices();
-				else if( hasEdges ) edges();
-				else if( hasFaces ) faces();
-				return;
-			}
-			std::exception_ptr errors[3];
-			// Keep the configured team warm between extraction loops and key joins.
-#pragma omp parallel sections num_threads(std::max(3u, ThreadPool::NumThreads()))
-			{
-#pragma omp section
-				{ try { vertices(); } catch( ... ) { errors[0] = std::current_exception(); } }
-#pragma omp section
-				{ try { edges(); } catch( ... ) { errors[1] = std::current_exception(); } }
-#pragma omp section
-				{ try { faces(); } catch( ... ) { errors[2] = std::current_exception(); } }
-			}
-			for( unsigned int i=0 ; i<3 ; i++ ) if( errors[i] ) std::rethrow_exception( errors[i] );
-#else
-			ThreadPool::ParallelSections( vertices , edges , faces );
-#endif // _OPENMP
-		};
-
 		auto FinalizeSlice = [&]( unsigned int sliceAtMaxDepth )
 		{
 
@@ -2230,9 +2147,8 @@ public:
 				{
 					if( d<=tree._maxDepth )
 					{
-						FinalizeKeySections
+						ThreadPool::ParallelSections
 						(
-							slabValues[d].sliceScratch(o) ,
 							[ &slabValues , d , o ]( void ){ slabValues[d].sliceValues(o).setFromScratch( slabValues[d].sliceScratch(o).vKeyValues ); } ,
 							[ &slabValues , d , o ]( void ){ slabValues[d].sliceValues(o).setFromScratch( slabValues[d].sliceScratch(o).eKeyValues ); } ,
 							[ &slabValues , d , o ]( void ){ slabValues[d].sliceValues(o).setFromScratch( slabValues[d].sliceScratch(o).fKeyValues ); }
@@ -2251,9 +2167,8 @@ public:
 			{
 				if( d<=tree._maxDepth )
 				{
-					FinalizeKeySections
+					ThreadPool::ParallelSections
 					(
-						slabValues[d].xSliceScratch(o) ,
 						[ &slabValues , d , o ]( void ){ slabValues[d].xSliceValues(o).setFromScratch( slabValues[d].xSliceScratch(o).vKeyValues ); } ,
 						[ &slabValues , d , o ]( void ){ slabValues[d].xSliceValues(o).setFromScratch( slabValues[d].xSliceScratch(o).eKeyValues ); } ,
 						[ &slabValues , d , o ]( void ){ slabValues[d].xSliceValues(o).setFromScratch( slabValues[d].xSliceScratch(o).fKeyValues ); }
