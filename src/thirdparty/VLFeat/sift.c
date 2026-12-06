@@ -1745,8 +1745,11 @@ _vl_sift_raw_descriptor_sample(VlSiftFilt const *f,
   sample->win = fast_expn((nx*nx + ny*ny)/(2.0 * wsigma * wsigma)) ;
   sample->binx = (int)vl_floor_f(nx - 0.5) ;
   sample->biny = (int)vl_floor_f(ny - 0.5) ;
-  sample->rbinx = nx - (sample->binx + 0.5) ;
-  sample->rbiny = ny - (sample->biny + 0.5) ;
+  /* The contributing bin centers are exact in vl_sift_pix. Keeping the
+     subtraction in that precision preserves the rounding of nx and ny
+     when GCC vectorizes the prepared samples. */
+  sample->rbinx = nx - ((vl_sift_pix)sample->binx + 0.5f) ;
+  sample->rbiny = ny - ((vl_sift_pix)sample->biny + 0.5f) ;
 }
 
 static void
