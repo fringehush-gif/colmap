@@ -562,6 +562,8 @@ void FeatureMatcherController::Match(
 
   FlatHashSet<image_pair_t> image_pair_ids;
   image_pair_ids.reserve(image_pairs.size());
+  enum class PartialResult { kMatches, kGeometry };
+  FlatHashMap<image_pair_t, PartialResult> partial_results;
 
   size_t num_outputs = 0;
   for (const auto& [image_id1, image_id2] : image_pairs) {
@@ -607,13 +609,15 @@ void FeatureMatcherController::Match(
     FeatureMatcherData data;
     data.image_id1 = image_id1;
     data.image_id2 = image_id2;
-    data.replace_matches = exists_matches;
-    data.replace_two_view_geometry = exists_two_view_geometry;
 
     if (exists_matches) {
+      partial_results.emplace(pair_id, PartialResult::kMatches);
       data.matches = cache_->GetMatches(image_id1, image_id2);
       THROW_CHECK(verifier_queue_.Push(std::move(data)));
     } else {
+      if (exists_two_view_geometry) {
+        partial_results.emplace(pair_id, PartialResult::kGeometry);
+      }
       THROW_CHECK(matcher_queue_.Push(std::move(data)));
     }
   }
@@ -645,11 +649,17 @@ void FeatureMatcherController::Match(
     }
 
     // Replace partial results only after the workers finish successfully.
-    if (output.replace_matches) {
-      cache_->DeleteMatches(output.image_id1, output.image_id2);
-    }
-    if (output.replace_two_view_geometry) {
-      cache_->DeleteTwoViewGeometry(output.image_id1, output.image_id2);
+    if (!partial_results.empty()) {
+      const auto partial = partial_results.find(
+          ImagePairToPairId(output.image_id1, output.image_id2));
+      if (partial != partial_results.end()) {
+        if (partial->second == PartialResult::kMatches) {
+          cache_->DeleteMatches(output.image_id1, output.image_id2);
+        } else {
+          cache_->DeleteTwoViewGeometry(output.image_id1, output.image_id2);
+        }
+        partial_results.erase(partial);
+      }
     }
     cache_->WriteMatches(output.image_id1, output.image_id2, output.matches);
 
