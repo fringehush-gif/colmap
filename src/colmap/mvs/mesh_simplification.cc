@@ -251,7 +251,6 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
 
   // Build topology.
   LOG(INFO) << "Building mesh topology...";
-  size_t current_faces = num_faces;
   for (size_t fi = 0; fi < num_faces; ++fi) {
     face_indices[fi] = {mesh.faces[fi].vertex_idx1,
                         mesh.faces[fi].vertex_idx2,
@@ -261,17 +260,21 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
     // Skip degenerate faces.
     if (f[0] == f[1] || f[0] == f[2] || f[1] == f[2]) {
       face_removed[fi] = true;
-      --current_faces;
       continue;
     }
 
     for (int j = 0; j < 3; ++j) {
       const size_t va = f[j];
       const size_t vb = f[(j + 1) % 3];
-      vertex_data[va].adjacent_faces.push_back(fi);
+      SortedInsert(vertex_data[va].adjacent_faces, fi);
       SortedInsert(vertex_data[va].adjacent_vertices, vb);
       SortedInsert(vertex_data[vb].adjacent_vertices, va);
     }
+  }
+
+  size_t current_faces = 0;
+  for (size_t fi = 0; fi < num_faces; ++fi) {
+    if (!face_removed[fi]) ++current_faces;
   }
 
   // Step 1: Compute initial quadrics.
@@ -466,14 +469,23 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
         }
         SortedErase(vertex_data[v1].adjacent_faces, fi);
       } else {
-        // Remap v2 -> v1. Since v1 is absent, indices remain distinct.
+        // Remap v2 -> v1 in this face.
         for (int j = 0; j < 3; ++j) {
           if (f[j] == v2) {
             f[j] = v1;
             break;
           }
         }
-        SortedInsert(vertex_data[v1].adjacent_faces, fi);
+        // Check for degenerate face after remapping.
+        if (f[0] == f[1] || f[0] == f[2] || f[1] == f[2]) {
+          face_removed[fi] = true;
+          --current_faces;
+          for (int j = 0; j < 3; ++j) {
+            SortedErase(vertex_data[f[j]].adjacent_faces, fi);
+          }
+        } else {
+          SortedInsert(vertex_data[v1].adjacent_faces, fi);
+        }
       }
     }
 
@@ -511,9 +523,6 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
                 << " faces remaining, error=" << candidate.cost << ")";
     }
   }
-
-  // Release queued candidates before allocating the compacted output.
-  pq = MinHeap();
 
   // Compaction — build output mesh with only surviving geometry.
   LOG(INFO) << "Compacting mesh...";
