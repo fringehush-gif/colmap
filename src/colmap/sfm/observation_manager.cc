@@ -85,9 +85,12 @@ void ObservationManager::AddImage(const image_t image_id) {
   if (correspondence_graph_ && image_stat.num_observations > 0) {
     for (const frame_t frame_id : reconstruction_.RegFrameIds()) {
       for (const data_t& data_id : reconstruction_.Frame(frame_id).ImageIds()) {
-        image_stat.num_visible_correspondences +=
-            correspondence_graph_->NumMatchesBetweenImages(image_id,
-                                                           data_id.id);
+        // A staged image outside the pair-ID range cannot have any matches.
+        if (data_id.id < kMaxNumImages) {
+          image_stat.num_visible_correspondences +=
+              correspondence_graph_->NumMatchesBetweenImages(image_id,
+                                                             data_id.id);
+        }
       }
     }
   }

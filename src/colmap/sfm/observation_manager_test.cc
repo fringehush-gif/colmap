@@ -723,20 +723,22 @@ TEST(ObservationManager, AddImage) {
         std::vector<Eigen::Vector2d>(10, Eigen::Vector2d::Zero()));
     reconstruction.AddImageWithTrivialFrame(image);
   }
-  // A posed frame can be registered before its image is inserted.
+  // A staged frame can reference an unmatched image outside the pair-ID range.
+  constexpr image_t kPendingImageId = kMaxNumImages;
   Frame pending_frame;
   pending_frame.SetFrameId(4);
   pending_frame.SetRigId(1);
-  pending_frame.AddDataId({reconstruction.Camera(1).SensorId(), 4});
+  pending_frame.AddDataId(
+      {reconstruction.Camera(1).SensorId(), kPendingImageId});
   pending_frame.SetRigFromWorld(Rigid3d());
   reconstruction.AddFrame(std::move(pending_frame));
+  graph->AddImage(kPendingImageId, 0);
 
   ASSERT_NO_THROW(obs_manager.AddImage(3));
   ASSERT_EQ(obs_manager.NumVisibleCorrespondences(3), 3);
 
-  graph->AddImage(4, 0);
   Image pending_image;
-  pending_image.SetImageId(4);
+  pending_image.SetImageId(kPendingImageId);
   pending_image.SetCameraId(1);
   pending_image.SetFrameId(4);
   pending_image.SetName("image4");
