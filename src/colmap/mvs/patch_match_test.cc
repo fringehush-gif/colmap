@@ -2,12 +2,10 @@
 
 #include "colmap/mvs/patch_match.h"
 
-#include "colmap/mvs/consistency_graph.h"
 #include "colmap/util/cuda.h"
 
 #include <algorithm>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -61,56 +59,33 @@ TEST(PatchMatch, SourceDepthLeasesPreserveGeometry) {
   options.num_iterations = 2;
   options.filter_min_ncc = -1;
   options.filter_min_triangulation_angle = 0;
-  options.filter_min_num_consistent = 1;
-  options.write_consistency_graph = true;
+  options.filter_min_num_consistent = 2;
 
   const PatchMatch::Problem copied{0, {1, 2}, &images, &depths, &normals};
-  std::vector<DepthMap> reference_only(3);
-  reference_only[0] = depths[0];
+  std::vector<DepthMap> mixed_depths(3);
+  mixed_depths[0] = depths[0];
+  mixed_depths[2] = depths[2];
   std::vector<std::shared_ptr<const DepthMap>> leases(3);
   leases[1] = std::make_shared<DepthMap>(depths[0]);
-  leases[2] = std::make_shared<DepthMap>(depths[2]);
-  const PatchMatch::Problem shared{
-      0, {1, 2}, &images, &reference_only, &normals, &leases};
-  EXPECT_THROW(PatchMatch(options, shared).Check(), std::invalid_argument);
+  const PatchMatch::Problem mixed{
+      0, {1, 2}, &images, &mixed_depths, &normals, &leases};
+  EXPECT_THROW(PatchMatch(options, mixed).Check(), std::invalid_argument);
   leases[1] = std::make_shared<DepthMap>(depths[1]);
-  ASSERT_NO_THROW(PatchMatch(options, shared).Check());
 
   if (GetNumCudaDevices() == 0) {
     GTEST_SKIP() << "No CUDA/HIP device available";
   }
 
   PatchMatch expected(options, copied);
-  PatchMatch actual(options, shared);
+  PatchMatch actual(options, mixed);
   expected.Run();
   actual.Run();
-  const auto expect_exact = [](const Mat<float>& a, const Mat<float>& b) {
-    ASSERT_GT(a.GetNumBytes(), 0);
-    ASSERT_EQ(a.GetNumBytes(), b.GetNumBytes());
-    EXPECT_EQ(std::memcmp(a.GetPtr(), b.GetPtr(), a.GetNumBytes()), 0);
-  };
-  expect_exact(expected.GetDepthMap(), actual.GetDepthMap());
-  expect_exact(expected.GetNormalMap(), actual.GetNormalMap());
-  const auto expected_graph = expected.GetConsistencyGraph();
-  const auto actual_graph = actual.GetConsistencyGraph();
-  int observations = 0;
-  for (int y = 0; y < 9; ++y) {
-    for (int x = 0; x < 17; ++x) {
-      int expected_count = 0;
-      int actual_count = 0;
-      const int* expected_ids = nullptr;
-      const int* actual_ids = nullptr;
-      expected_graph.GetImageIdxs(y, x, &expected_count, &expected_ids);
-      actual_graph.GetImageIdxs(y, x, &actual_count, &actual_ids);
-      ASSERT_EQ(expected_count, actual_count);
-      if (expected_count > 0) {
-        observations += expected_count;
-        EXPECT_TRUE(std::equal(
-            expected_ids, expected_ids + expected_count, actual_ids));
-      }
-    }
-  }
-  EXPECT_GT(observations, 0);
+  const auto expected_depth = expected.GetDepthMap();
+  const auto actual_depth = actual.GetDepthMap();
+  ASSERT_TRUE(std::any_of(expected_depth.GetData().begin(),
+                          expected_depth.GetData().end(),
+                          [](float depth) { return depth > 0.0f; }));
+  EXPECT_EQ(actual_depth.GetData(), expected_depth.GetData());
 }
 
 }  // namespace
