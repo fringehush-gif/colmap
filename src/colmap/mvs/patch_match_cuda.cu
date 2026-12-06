@@ -1377,11 +1377,84 @@ __device__ inline void EvaluateCooperativeSample(
   }
 }
 
+constexpr int kCheckpointStripeRows = 64;
+
+__host__ __device__ size_t CheckpointRowCount(const size_t height) {
+  return height / kCheckpointStripeRows + (height % kCheckpointStripeRows != 0);
+}
+
+bool CanUseCheckpointScratch(const PatchMatchOptions& options,
+                             const GpuMat<float>& cost_map,
+                             const GpuMat<float>& previous_probabilities) {
+#ifdef COLMAP_HIP_ENABLED
+  return false;
+#else
+  if (options.window_radius != 5 || options.window_step != 1 ||
+      cost_map.GetDepth() <= 1) {
+    return false;
+  }
+  const size_t dense_pitch = cost_map.GetWidth() * sizeof(float);
+  if (cost_map.GetPitch() != dense_pitch ||
+      previous_probabilities.GetPitch() != dense_pitch) {
+    return false;
+  }
+  // Each orientation must fit its checkpoints and one stripe per source
+  // in the single scratch plane shared with rotation.
+  for (const size_t height : {cost_map.GetWidth(), cost_map.GetHeight()}) {
+    if (height == 0 ||
+        cost_map.GetDepth() >
+            height / (CheckpointRowCount(height) + kCheckpointStripeRows)) {
+      return false;
+    }
+  }
+  return true;
+#endif
+}
+
+// Only the checkpoint path uses a single scratch plane for multiple sources.
+// The stored depth keeps the choice stable across rotations.
+bool UsesCheckpointScratch(const GpuMat<float>& scratch, const size_t sources) {
+  return sources > 1 && scratch.GetDepth() == 1;
+}
+
+// Both admitted orientations have the same dense FP32 bytes per source.
+GpuMatView<float> CheckpointVolumeView(GpuMat<float>& storage,
+                                       const size_t width,
+                                       const size_t height) {
+  return {storage.GetPtr(), width * sizeof(float), width, height, storage.GetDepth()};
+}
+
+void RotateCheckpointVolume(GpuMat<float>& storage,
+                            GpuMat<float>& scratch,
+                            const size_t width,
+                            const size_t height) {
+  const size_t src_pitch = width * sizeof(float);
+  const size_t dst_pitch = height * sizeof(float);
+  const size_t plane_elements = width * height;
+  THROW_CHECK_EQ(plane_elements, storage.GetWidth() * storage.GetHeight());
+  for (size_t source = 0; source < storage.GetDepth(); ++source) {
+    float* const plane = storage.GetPtr() + source * plane_elements;
+    CudaRotate(plane,
+               scratch.GetPtr(),
+               static_cast<int>(width),
+               static_cast<int>(height),
+               static_cast<int>(src_pitch),
+               static_cast<int>(dst_pitch));
+    CUDA_SAFE_CALL(cudaGetLastError());
+    CUDA_SAFE_CALL(cudaMemcpy(plane,
+                              scratch.GetPtr(),
+                              plane_elements * sizeof(float),
+                              cudaMemcpyDeviceToDevice));
+  }
+  CUDA_SYNC_AND_CHECK();
+}
+
 template <int kWindowSize,
           int kWindowStep,
           bool kGeomConsistencyTerm = false,
           bool kFilterPhotoConsistency = false,
-          bool kFilterGeomConsistency = false>
+          bool kFilterGeomConsistency = false,
+          bool kCheckpoint = false>
 __global__ void SweepFromTopToBottomCooperative(
     const RefCamera ref_camera,
     GpuMatView<float> global_workspace,
@@ -1404,6 +1477,24 @@ __global__ void SweepFromTopToBottomCooperative(
   const bool valid = col < cost_map.GetWidth();
   const bool owner = threadIdx.y == 0;
   constexpr float kUniformProb = 0.5f;
+  const size_t checkpoint_rows = CheckpointRowCount(cost_map.GetHeight());
+  GpuMatView<float> checkpoints = {sel_prob_map.GetPtr(),
+                                   cost_map.GetPitch(),
+                                   cost_map.GetWidth(),
+                                   checkpoint_rows,
+                                   cost_map.GetDepth()};
+  GpuMatView<float> stripe = {
+      kCheckpoint
+          ? sel_prob_map.GetPtr() +
+                checkpoint_rows * cost_map.GetWidth() * cost_map.GetDepth()
+          : sel_prob_map.GetPtr(),
+      cost_map.GetPitch(),
+      cost_map.GetWidth(),
+      kCheckpointStripeRows,
+      cost_map.GetDepth()};
+  const GpuMatView<float> betas = kCheckpoint ? stripe : sel_prob_map;
+  GpuMatView<float> probabilities =
+      kCheckpoint ? prev_sel_prob_map : sel_prob_map;
   LikelihoodComputer likelihood_computer(options.ncc_sigma,
                                          options.min_triangulation_angle,
                                          options.incident_angle_sigma);
@@ -1422,7 +1513,13 @@ __global__ void SweepFromTopToBottomCooperative(
       for (int row = cost_map.GetHeight() - 1; row >= 0; --row) {
         beta = likelihood_computer.ComputeBackwardMessage(
             cost_map.Get(row, col, source), beta);
-        sel_prob_map.Set(row, col, source, beta);
+        if constexpr (kCheckpoint) {
+          if (row % kCheckpointStripeRows == 0) {
+            checkpoints.Set(row / kCheckpointStripeRows, col, source, beta);
+          }
+        } else {
+          sel_prob_map.Set(row, col, source, beta);
+        }
       }
       forward_message[source] = kUniformProb;
     }
@@ -1450,6 +1547,26 @@ __global__ void SweepFromTopToBottomCooperative(
   }
 
   for (int row = 0; row < cost_map.GetHeight(); ++row) {
+    const int beta_row = kCheckpoint ? row % kCheckpointStripeRows : row;
+    if constexpr (kCheckpoint) {
+      if (valid && row % kCheckpointStripeRows == 0) {
+        const int end = row + min(kCheckpointStripeRows,
+                                  static_cast<int>(cost_map.GetHeight()) - row);
+        for (int source = threadIdx.y; source < cost_map.GetDepth();
+             source += blockDim.y) {
+          // Recreate inclusive beta before any costs in this stripe change.
+          float beta =
+              end < cost_map.GetHeight()
+                  ? checkpoints.Get(end / kCheckpointStripeRows, col, source)
+                  : kUniformProb;
+          for (int y = end - 1; y >= row; --y) {
+            beta = likelihood_computer.ComputeBackwardMessage(
+                cost_map.Get(y, col, source), beta);
+            stripe.Set(y - row, col, source, beta);
+          }
+        }
+      }
+    }
     // Tail columns still load their part of the tile and reach every barrier.
     __syncthreads();
     if (owner) pcc_computer.local_ref_image.Read(row);
@@ -1494,7 +1611,7 @@ __global__ void SweepFromTopToBottomCooperative(
         const float cost = cost_map.Get(row, col, source);
         const float alpha = likelihood_computer.ComputeForwardMessage(
             cost, forward_message[source]);
-        const float beta = sel_prob_map.Get(row, col, source);
+        const float beta = betas.Get(beta_row, col, source);
         const float prev_prob = prev_sel_prob_map.Get(row, col, source);
         const float sel_prob = likelihood_computer.ComputeSelProb(
             alpha, beta, prev_prob, options.prev_sel_prob_weight);
@@ -1588,12 +1705,12 @@ __global__ void SweepFromTopToBottomCooperative(
         }
         const float alpha = likelihood_computer.ComputeForwardMessage(
             cost, forward_message[source]);
-        const float beta = sel_prob_map.Get(row, col, source);
+        const float beta = betas.Get(beta_row, col, source);
         const float prev_prob = prev_sel_prob_map.Get(row, col, source);
         const float prob = likelihood_computer.ComputeSelProb(
             alpha, beta, prev_prob, options.prev_sel_prob_weight);
         forward_message[source] = alpha;
-        sel_prob_map.Set(row, col, source, prob);
+        probabilities.Set(row, col, source, prob);
       }
     }
     __syncthreads();
@@ -1622,7 +1739,7 @@ __global__ void SweepFromTopToBottomCooperative(
             continue;
           }
           if ((!kFilterPhotoConsistency ||
-               sel_prob_map.Get(row, col, source) >= min_ncc_prob) &&
+               probabilities.Get(row, col, source) >= min_ncc_prob) &&
               (!kFilterGeomConsistency ||
                ComputeGeomConsistencyCost(ref_camera,
                                           poses_texture,
@@ -1668,6 +1785,20 @@ PatchMatchCuda::PatchMatchCuda(const PatchMatchOptions& options,
 }
 
 void PatchMatchCuda::Run() {
+  THROW_CHECK(sel_prob_map_ != nullptr && prev_sel_prob_map_ != nullptr);
+  if (UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size())) {
+    THROW_CHECK_EQ(rotation_in_half_pi_, 0);
+    try {
+      RunWithWindowSizeAndStep<11, 1>();
+    } catch (...) {
+      // Reject retries and probability export after a partial checkpoint sweep.
+      prev_sel_prob_map_.reset();
+      sel_prob_map_.reset();
+      throw;
+    }
+    return;
+  }
+
 #define CASE_WINDOW_RADIUS(window_radius, window_step)              \
   case window_radius:                                               \
     RunWithWindowSizeAndStep<2 * window_radius + 1, window_step>(); \
@@ -1727,6 +1858,7 @@ NormalMap PatchMatchCuda::GetNormalMap() const {
 }
 
 Mat<float> PatchMatchCuda::GetSelProbMap() const {
+  THROW_CHECK(prev_sel_prob_map_ != nullptr);
   return prev_sel_prob_map_->CopyToMat();
 }
 
@@ -1810,6 +1942,10 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
   constexpr bool kCooperative = kWindowSize == 11 && kWindowStep == 1;
 #endif
 
+  const bool checkpoint =
+      kCooperative &&
+      UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size());
+
   for (int iter = 0; iter < options_.num_iterations; ++iter) {
     CudaTimer iter_timer;
 
@@ -1825,22 +1961,31 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
 
       const bool last_sweep = iter == options_.num_iterations - 1 && sweep == 3;
 
-#define CALL_SWEEP_FUNC_IMPL(kernel, grid, block)                             \
+      const size_t width = depth_map_->GetWidth();
+      const size_t height = depth_map_->GetHeight();
+      const auto cost_view =
+          checkpoint ? CheckpointVolumeView(*cost_map_, width, height)
+                     : cost_map_->View();
+      const auto previous_view =
+          checkpoint ? CheckpointVolumeView(*prev_sel_prob_map_, width, height)
+                     : prev_sel_prob_map_->View();
+
+#define CALL_SWEEP_FUNC_IMPL(kernel, grid, block, ...)                        \
   kernel<kWindowSize,                                                         \
          kWindowStep,                                                         \
          kGeomConsistencyTerm,                                                \
          kFilterPhotoConsistency,                                             \
-         kFilterGeomConsistency><<<(grid), (block)>>>(                        \
+         __VA_ARGS__><<<(grid), (block)>>>(                                   \
       RefCamera(ref_K_host_[rotation_in_half_pi_],                            \
                 ref_inv_K_host_[rotation_in_half_pi_]),                       \
       global_workspace_->View(),                                              \
       rand_state_map_->View(),                                                \
-      cost_map_->View(),                                                      \
+      cost_view,                                                              \
       depth_map_->View(),                                                     \
       normal_map_->View(),                                                    \
       consistency_mask_->View(),                                              \
       sel_prob_map_->View(),                                                  \
-      prev_sel_prob_map_->View(),                                             \
+      previous_view,                                                          \
       ref_image_texture_->GetObj(),                                           \
       ref_image_->sum_image->View(),                                          \
       ref_image_->squared_sum_image->View(),                                  \
@@ -1853,19 +1998,30 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
 #define CALL_SWEEP_FUNC                                                    \
   if constexpr (kCooperative) {                                            \
     const dim3 block(kCooperativeBlockWidth, kCooperativeSampleBatchSize); \
-    const dim3 grid((cost_map_->GetWidth() - 1) / block.x + 1);            \
-    CALL_SWEEP_FUNC_IMPL(SweepFromTopToBottomCooperative, grid, block)     \
+    const dim3 grid(static_cast<unsigned int>((width - 1) / block.x + 1)); \
+    if (checkpoint) {                                                      \
+      CALL_SWEEP_FUNC_IMPL(SweepFromTopToBottomCooperative,                \
+                           grid,                                           \
+                           block,                                          \
+                           kFilterGeomConsistency,                         \
+                           true)                                           \
+    } else {                                                               \
+      CALL_SWEEP_FUNC_IMPL(SweepFromTopToBottomCooperative,                \
+                           grid,                                           \
+                           block,                                          \
+                           kFilterGeomConsistency)                         \
+    }                                                                      \
   } else {                                                                 \
-    CALL_SWEEP_FUNC_IMPL(                                                  \
-        SweepFromTopToBottom, sweep_grid_size_, sweep_block_size_)         \
+    CALL_SWEEP_FUNC_IMPL(SweepFromTopToBottom,                             \
+                         sweep_grid_size_,                                 \
+                         sweep_block_size_,                                \
+                         kFilterGeomConsistency)                           \
   }
 
       if (last_sweep) {
         if (options_.filter) {
-          consistency_mask_ =
-              std::make_unique<GpuMat<uint8_t>>(cost_map_->GetWidth(),
-                                                cost_map_->GetHeight(),
-                                                cost_map_->GetDepth());
+          consistency_mask_ = std::make_unique<GpuMat<uint8_t>>(
+              width, height, cost_map_->GetDepth());
           consistency_mask_->FillWithScalar(0);
         }
         if (options_.geom_consistency) {
@@ -1913,9 +2069,9 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
       // Rotate selected image map.
       if (last_sweep && options_.filter) {
         std::unique_ptr<GpuMat<uint8_t>> rot_consistency_mask_(
-            new GpuMat<uint8_t>(cost_map_->GetWidth(),
-                                cost_map_->GetHeight(),
-                                cost_map_->GetDepth()));
+            new GpuMat<uint8_t>(depth_map_->GetWidth(),
+                                depth_map_->GetHeight(),
+                                consistency_mask_->GetDepth()));
         consistency_mask_->Rotate(rot_consistency_mask_.get());
         consistency_mask_.swap(rot_consistency_mask_);
       }
@@ -2213,19 +2369,18 @@ void PatchMatchCuda::InitWorkspaceMemory() {
 
   normal_map_ = std::make_unique<GpuMat<float>>(ref_width_, ref_height_, 3);
 
-  // Note that it is not necessary to keep the selection probability map in
-  // memory for all pixels. Theoretically, it is possible to incorporate
-  // the temporary selection probabilities in the global_workspace_.
-  // However, it is useful to keep the probabilities for the entire image
-  // in memory, so that it can be exported.
-  sel_prob_map_ = std::make_unique<GpuMat<float>>(
-      ref_width_, ref_height_, problem_.src_image_idxs.size());
-  prev_sel_prob_map_ = std::make_unique<GpuMat<float>>(
-      ref_width_, ref_height_, problem_.src_image_idxs.size());
+  const size_t sources = problem_.src_image_idxs.size();
+  prev_sel_prob_map_ =
+      std::make_unique<GpuMat<float>>(ref_width_, ref_height_, sources);
   prev_sel_prob_map_->FillWithScalar(0.5f);
+  cost_map_ = std::make_unique<GpuMat<float>>(ref_width_, ref_height_, sources);
 
-  cost_map_ = std::make_unique<GpuMat<float>>(
-      ref_width_, ref_height_, problem_.src_image_idxs.size());
+  // The checkpoint path uses the raw scratch allocation as a dense plane.
+  // Its allocated pitch can only increase the available byte capacity.
+  const bool checkpoint =
+      CanUseCheckpointScratch(options_, *cost_map_, *prev_sel_prob_map_);
+  sel_prob_map_ = std::make_unique<GpuMat<float>>(
+      ref_width_, ref_height_, checkpoint ? 1 : sources);
 
   const int ref_max_dim = std::max(ref_width_, ref_height_);
   global_workspace_ = std::make_unique<GpuMat<float>>(
@@ -2249,6 +2404,9 @@ void PatchMatchCuda::InitWorkspaceMemory() {
 }
 
 void PatchMatchCuda::Rotate() {
+  const bool checkpoint =
+      UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size());
+
   rotation_in_half_pi_ = (rotation_in_half_pi_ + 1) % 4;
 
   size_t width;
@@ -2297,6 +2455,14 @@ void PatchMatchCuda::Rotate() {
         rotated_ref_image->squared_sum_image.get());
     ref_image_.swap(rotated_ref_image);
     BindRefImageTexture();
+  }
+
+  if (checkpoint) {
+    // The checkpoint/stripe storage is dead after the completed sweep.
+    RotateCheckpointVolume(*prev_sel_prob_map_, *sel_prob_map_, height, width);
+    RotateCheckpointVolume(*cost_map_, *sel_prob_map_, height, width);
+    ComputeCudaConfig();
+    return;
   }
 
   // Rotate selection probability map.
