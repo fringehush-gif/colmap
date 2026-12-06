@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/mvs/texture_mapping.h"
-
 #include "colmap/util/hash_containers.h"
 #include "colmap/util/logging.h"
 #include "colmap/util/misc.h"
@@ -10,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <queue>
 #include <variant>
 
@@ -50,6 +50,12 @@ using FaceAdjacencyMap = std::vector<std::vector<size_t>>;
 struct FaceRegion {
   int view_id = -1;
   std::vector<size_t> face_ids;
+};
+
+// Per-region seam-vertex indices and their solved RGB offsets.
+struct ColorCorrection {
+  std::vector<FlatHashMap<size_t, size_t>> region_vertex_variables;
+  std::array<Eigen::VectorXd, 3> offsets;
 };
 
 // Axis-aligned bounding box in 2D (integer coordinates).
@@ -720,16 +726,12 @@ void BakeTexture(Bitmap* atlas,
   }
 }
 
-void ApplyGlobalColorCorrection(
-    Bitmap* atlas,
+std::optional<ColorCorrection> ComputeGlobalColorCorrection(
     const PlyMesh& mesh,
     const std::vector<FaceRegion>& regions,
-    const std::vector<RegionProjection>& projections,
-    const AtlasLayout& layout,
     const std::vector<Image>& images,
     const FaceAdjacencyMap& adjacency,
     const std::vector<int>& view_per_face,
-    const std::vector<bool>& baked_mask,
     const MeshTextureMappingOptions& options) {
   struct SeamEdge {
     size_t face_l;
@@ -770,119 +772,124 @@ void ApplyGlobalColorCorrection(
     }
   }
 
-  if (seam_edges.empty()) return;
-
-  // Build per-region vertex-to-variable mapping.
-  struct RegionVertexMap {
-    NodeHashMap<size_t, size_t> vert_to_var;
-  };
-  std::vector<RegionVertexMap> region_vert_maps(regions.size());
+  if (seam_edges.empty()) return std::nullopt;
 
   std::vector<int> face_to_region(num_faces, -1);
-  size_t total_vars = 0;
   for (size_t ri = 0; ri < regions.size(); ++ri) {
     for (const size_t fi : regions[ri].face_ids) {
       face_to_region[fi] = static_cast<int>(ri);
-      const std::array<size_t, 3> idx = GetFaceIndices(mesh.faces[fi]);
-      for (int vi = 0; vi < 3; ++vi) {
-        if (region_vert_maps[ri].vert_to_var.count(idx[vi]) == 0) {
-          region_vert_maps[ri].vert_to_var[idx[vi]] = total_vars++;
+    }
+  }
+
+  // Only seam vertices participate in color constraints. All other variables
+  // have independent zero-target regularizers and therefore zero offsets.
+  ColorCorrection correction;
+  auto& region_vert_maps = correction.region_vertex_variables;
+  region_vert_maps.resize(regions.size());
+  size_t total_vars = 0;
+  for (const SeamEdge& se : seam_edges) {
+    for (const size_t fi : {se.face_l, se.face_r}) {
+      const int ri = face_to_region[fi];
+      if (ri < 0) continue;
+      for (const size_t sv : {se.vert_a, se.vert_b}) {
+        if (region_vert_maps[ri].try_emplace(sv, total_vars).second) {
+          ++total_vars;
         }
       }
     }
   }
 
-  if (total_vars == 0) return;
+  if (total_vars == 0) return std::nullopt;
 
-  const int aw = layout.atlas_width;
-  const int ah = layout.atlas_height;
   const double beta = options.color_correction_regularization;
 
-  std::vector<std::array<double, 3>> offsets(total_vars, {0.0, 0.0, 0.0});
+  // The matrix is shared by RGB. Accumulate each right-hand side in its
+  // offset vector, then replace it with the solution after one factorization.
+  auto& offsets = correction.offsets;
+  for (auto& channel : offsets) {
+    channel = Eigen::VectorXd::Zero(total_vars);
+  }
 
   // Estimate triplet count: 4 per seam vertex pair + 1 per variable.
   const size_t estimated_triplets = seam_edges.size() * 8 + total_vars;
 
-  for (int ch = 0; ch < 3; ++ch) {
-    std::vector<Eigen::Triplet<double>> triplets;
-    triplets.reserve(estimated_triplets);
-    Eigen::VectorXd rhs = Eigen::VectorXd::Zero(total_vars);
+  std::vector<Eigen::Triplet<double>> triplets;
+  triplets.reserve(estimated_triplets);
 
-    for (const SeamEdge& se : seam_edges) {
-      const int ri_l = face_to_region[se.face_l];
-      const int ri_r = face_to_region[se.face_r];
-      if (ri_l < 0 || ri_r < 0) continue;
+  for (const SeamEdge& se : seam_edges) {
+    const int ri_l = face_to_region[se.face_l];
+    const int ri_r = face_to_region[se.face_r];
+    if (ri_l < 0 || ri_r < 0) continue;
 
-      for (const size_t sv : {se.vert_a, se.vert_b}) {
-        const auto it_l = region_vert_maps[ri_l].vert_to_var.find(sv);
-        const auto it_r = region_vert_maps[ri_r].vert_to_var.find(sv);
-        if (it_l == region_vert_maps[ri_l].vert_to_var.end() ||
-            it_r == region_vert_maps[ri_r].vert_to_var.end()) {
-          continue;
-        }
+    for (const size_t sv : {se.vert_a, se.vert_b}) {
+      const size_t var_l = region_vert_maps[ri_l].at(sv);
+      const size_t var_r = region_vert_maps[ri_r].at(sv);
 
-        const size_t var_l = it_l->second;
-        const size_t var_r = it_r->second;
+      const Eigen::Vector3f vert = GetVertex(mesh, sv);
+      const Image& img_l = images[regions[ri_l].view_id];
+      const Image& img_r = images[regions[ri_r].view_id];
 
-        const Eigen::Vector3f vert = GetVertex(mesh, sv);
-        const Image& img_l = images[regions[ri_l].view_id];
-        const Image& img_r = images[regions[ri_r].view_id];
+      const Eigen::Vector2f proj_l = ProjectPoint(img_l.GetP(), vert);
+      const Eigen::Vector2f proj_r = ProjectPoint(img_r.GetP(), vert);
 
-        const Eigen::Vector2f proj_l = ProjectPoint(img_l.GetP(), vert);
-        const Eigen::Vector2f proj_r = ProjectPoint(img_r.GetP(), vert);
-
-        // Projections are in continuous coordinates (pixel centers at
-        // integer + 0.5), while Bitmap sampling expects pixel centers
-        // at integers.
-        const auto color_l = img_l.GetBitmap().InterpolateBilinear(
-            proj_l.x() - 0.5, proj_l.y() - 0.5);
-        const auto color_r = img_r.GetBitmap().InterpolateBilinear(
-            proj_r.x() - 0.5, proj_r.y() - 0.5);
-        if (!color_l || !color_r) {
-          continue;
-        }
-
-        const double f_l = (ch == 0)   ? color_l->r
-                           : (ch == 1) ? color_l->g
-                                       : color_l->b;
-        const double f_r = (ch == 0)   ? color_r->r
-                           : (ch == 1) ? color_r->g
-                                       : color_r->b;
-
-        triplets.emplace_back(var_l, var_l, 1.0);
-        triplets.emplace_back(var_r, var_r, 1.0);
-        triplets.emplace_back(var_l, var_r, -1.0);
-        triplets.emplace_back(var_r, var_l, -1.0);
-        rhs(var_l) += (f_r - f_l);
-        rhs(var_r) += (f_l - f_r);
+      // Projections are in continuous coordinates (pixel centers at
+      // integer + 0.5), while Bitmap sampling expects pixel centers
+      // at integers.
+      const auto color_l = img_l.GetBitmap().InterpolateBilinear(
+          proj_l.x() - 0.5, proj_l.y() - 0.5);
+      const auto color_r = img_r.GetBitmap().InterpolateBilinear(
+          proj_r.x() - 0.5, proj_r.y() - 0.5);
+      if (!color_l || !color_r) {
+        continue;
       }
-    }
 
-    for (size_t i = 0; i < total_vars; ++i) {
-      triplets.emplace_back(i, i, beta);
-    }
-
-    Eigen::SparseMatrix<double> A(total_vars, total_vars);
-    A.setFromTriplets(triplets.begin(), triplets.end());
-
-    Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
-    solver.compute(A);
-    if (solver.info() != Eigen::Success) {
-      LOG(WARNING) << "Color correction: failed to factorize system";
-      return;
-    }
-
-    const Eigen::VectorXd x = solver.solve(rhs);
-    if (solver.info() != Eigen::Success) {
-      LOG(WARNING) << "Color correction: failed to solve system";
-      return;
-    }
-
-    for (size_t i = 0; i < total_vars; ++i) {
-      offsets[i][ch] = x(i);
+      triplets.emplace_back(var_l, var_l, 1.0);
+      triplets.emplace_back(var_r, var_r, 1.0);
+      triplets.emplace_back(var_l, var_r, -1.0);
+      triplets.emplace_back(var_r, var_l, -1.0);
+      const std::array<double, 3> rgb_l = {color_l->r, color_l->g, color_l->b};
+      const std::array<double, 3> rgb_r = {color_r->r, color_r->g, color_r->b};
+      for (size_t ch = 0; ch < offsets.size(); ++ch) {
+        offsets[ch](var_l) += rgb_r[ch] - rgb_l[ch];
+        offsets[ch](var_r) += rgb_l[ch] - rgb_r[ch];
+      }
     }
   }
 
+  for (size_t i = 0; i < total_vars; ++i) {
+    triplets.emplace_back(i, i, beta);
+  }
+
+  Eigen::SparseMatrix<double> A(total_vars, total_vars);
+  A.setFromTriplets(triplets.begin(), triplets.end());
+
+  Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
+  solver.compute(A);
+  if (solver.info() != Eigen::Success) {
+    LOG(WARNING) << "Color correction: failed to factorize system";
+    return std::nullopt;
+  }
+
+  for (auto& channel : offsets) {
+    channel = solver.solve(channel).eval();
+    if (solver.info() != Eigen::Success || !channel.allFinite()) {
+      LOG(WARNING) << "Color correction: failed to solve system";
+      return std::nullopt;
+    }
+  }
+
+  return correction;
+}
+
+void ApplyColorOffsets(Bitmap* atlas,
+                       const std::vector<bool>& baked_mask,
+                       const PlyMesh& mesh,
+                       const std::vector<FaceRegion>& regions,
+                       const std::vector<RegionProjection>& projections,
+                       const AtlasLayout& layout,
+                       const ColorCorrection& correction) {
+  const int aw = atlas->Width();
+  const int ah = atlas->Height();
   // Apply offsets to the atlas.
   for (size_t ri = 0; ri < regions.size(); ++ri) {
     const FaceRegion& region = regions[ri];
@@ -893,10 +900,14 @@ void ApplyGlobalColorCorrection(
       const size_t fi = region.face_ids[i];
       const std::array<size_t, 3> idx = GetFaceIndices(mesh.faces[fi]);
 
-      std::array<std::array<double, 3>, 3> vert_offsets;
+      std::array<std::array<double, 3>, 3> vert_offsets{};
+      const auto& variables = correction.region_vertex_variables[ri];
       for (int vi = 0; vi < 3; ++vi) {
-        const size_t var_id = region_vert_maps[ri].vert_to_var[idx[vi]];
-        vert_offsets[vi] = offsets[var_id];
+        const auto it = variables.find(idx[vi]);
+        if (it == variables.end()) continue;
+        for (size_t ch = 0; ch < vert_offsets[vi].size(); ++ch) {
+          vert_offsets[vi][ch] = correction.offsets[ch](it->second);
+        }
       }
 
       const std::array<Eigen::Vector2f, 3> atlas_verts =
@@ -1111,32 +1122,35 @@ MeshTextureMappingResult MeshTextureMapping(
   result.face_uvs =
       ComputeFaceUVs(regions, projections, layout, mesh.faces.size());
 
-  LOG(INFO) << "Baking texture...";
-  result.texture_atlas =
-      Bitmap(layout.atlas_width, layout.atlas_height, /*as_rgb=*/true);
-  result.texture_atlas.Fill(BitmapColor<uint8_t>(0));
   std::vector<bool> baked_mask;
-  BakeTexture(&result.texture_atlas,
-              &baked_mask,
-              mesh,
-              regions,
-              projections,
-              layout,
-              images,
-              options);
-
-  if (options.apply_color_correction) {
-    LOG(INFO) << "Applying global color correction...";
-    ApplyGlobalColorCorrection(&result.texture_atlas,
-                               mesh,
-                               regions,
-                               projections,
-                               layout,
-                               images,
-                               adjacency,
-                               view_per_face,
-                               baked_mask,
-                               options);
+  {
+    std::optional<ColorCorrection> color_correction;
+    if (options.apply_color_correction) {
+      LOG(INFO) << "Computing global color correction...";
+      color_correction = ComputeGlobalColorCorrection(
+          mesh, regions, images, adjacency, view_per_face, options);
+    }
+    LOG(INFO) << "Baking texture...";
+    result.texture_atlas =
+        Bitmap(layout.atlas_width, layout.atlas_height, /*as_rgb=*/true);
+    result.texture_atlas.Fill(BitmapColor<uint8_t>(0));
+    BakeTexture(&result.texture_atlas,
+                &baked_mask,
+                mesh,
+                regions,
+                projections,
+                layout,
+                images,
+                options);
+    if (color_correction) {
+      ApplyColorOffsets(&result.texture_atlas,
+                        baked_mask,
+                        mesh,
+                        regions,
+                        projections,
+                        layout,
+                        *color_correction);
+    }
   }
 
   if (options.inpaint_radius > 0) {
