@@ -2,10 +2,13 @@
 
 #include "colmap/mvs/texture_mapping.h"
 
+#include <array>
 #include <cmath>
+#include <limits>
 #include <utility>
 #include <vector>
 
+#include <Eigen/Core>
 #include <gtest/gtest.h>
 
 namespace colmap {
@@ -602,6 +605,224 @@ TEST(MeshTextureMapping, GlobalColorCorrectionNoSeams) {
       EXPECT_EQ(c1->r, c2->r);
       EXPECT_EQ(c1->g, c2->g);
       EXPECT_EQ(c1->b, c2->b);
+    }
+  }
+}
+
+std::array<Eigen::Vector2d, 3> AtlasTriangle(
+    const MeshTextureMappingResult& mapping, const size_t face) {
+  std::array<Eigen::Vector2d, 3> vertices;
+  for (size_t i = 0; i < vertices.size(); ++i) {
+    vertices[i] = {
+        mapping.face_uvs[6 * face + 2 * i] * mapping.atlas_width,
+        (1.0 - mapping.face_uvs[6 * face + 2 * i + 1]) * mapping.atlas_height};
+  }
+  return vertices;
+}
+
+Eigen::Vector3d PixelWeights(const std::array<Eigen::Vector2d, 3>& triangle,
+                             const Eigen::Vector2i& pixel) {
+  const Eigen::Vector2d ab = triangle[1] - triangle[0];
+  const Eigen::Vector2d ac = triangle[2] - triangle[0];
+  const Eigen::Vector2d q =
+      pixel.cast<double>() + Eigen::Vector2d::Constant(0.5) - triangle[0];
+  const double area = ab.x() * ac.y() - ab.y() * ac.x();
+  const double b = (q.x() * ac.y() - q.y() * ac.x()) / area;
+  const double c = (ab.x() * q.y() - ab.y() * q.x()) / area;
+  return {1 - b - c, b, c};
+}
+
+void ExpectCorrectedPixel(const MeshTextureMappingResult& base,
+                          const MeshTextureMappingResult& corrected,
+                          const Eigen::Vector2i& pixel,
+                          const BitmapColor<uint8_t>& color,
+                          const Eigen::Vector3d& offset) {
+  ASSERT_EQ(base.texture_atlas.GetPixel(pixel.x(), pixel.y()), color);
+  const auto actual = corrected.texture_atlas.GetPixel(pixel.x(), pixel.y());
+  ASSERT_TRUE(actual);
+  // UV normalization and interpolation can shift the final byte by one.
+  EXPECT_NEAR(actual->r, std::floor(color.r + offset.x()), 1);
+  EXPECT_NEAR(actual->g, std::floor(color.g + offset.y()), 1);
+  EXPECT_NEAR(actual->b, std::floor(color.b + offset.z()), 1);
+}
+
+TEST(MeshTextureMapping, GlobalColorCorrectionMatchesAnalyticSeam) {
+  PlyMesh mesh;
+  mesh.vertices = {PlyMeshVertex(0, 0, 0),
+                   PlyMeshVertex(1, 0, 0),
+                   PlyMeshVertex(0, 1, 0),
+                   PlyMeshVertex(0, 0, 1),
+                   PlyMeshVertex(0.5f, 0.5f, 0)};
+  const std::array<std::array<size_t, 3>, 3> face_vertices = {
+      {{0, 1, 4}, {0, 4, 2}, {1, 0, 3}}};
+  for (const auto& vertices : face_vertices) {
+    mesh.faces.emplace_back(vertices[0], vertices[1], vertices[2]);
+  }
+  const float K[9] = {64, 0, 32, 0, 64, 32, 0, 0, 1};
+  const float R_front[9] = {1, 0, 0, 0, -1, 0, 0, 0, -1};
+  const float R_side[9] = {1, 0, 0, 0, 0, 1, 0, -1, 0};
+  const float T_side[3] = {-0.5f, -0.5f, 5};
+  const std::array<BitmapColor<uint8_t>, 2> colors = {
+      BitmapColor<uint8_t>(30, 100, 200), BitmapColor<uint8_t>(210, 60, 80)};
+  constexpr double kRegularization = 2;
+  // The two-region system gives (other - own) / (2 + regularization).
+  const Eigen::Vector3d front_offset =
+      Eigen::Vector3d(180, -40, -120) / (2 + kRegularization);
+
+  // Move one or both front seam projections into the half-pixel margin,
+  // where the vertices remain visible but bilinear sampling fails.
+  for (const int missing_endpoints : {0, 1, 2}) {
+    SCOPED_TRACE(missing_endpoints);
+    const float T_front[3] = {missing_endpoints == 1 ? -2.48046875f : -0.5f,
+                              missing_endpoints == 2 ? 2.48046875f : 0.5f,
+                              5};
+    std::vector<Image> images;
+    images.emplace_back("front.png", 64, 64, K, R_front, T_front);
+    images.emplace_back("side.png", 64, 64, K, R_side, T_side);
+    for (size_t i = 0; i < images.size(); ++i) {
+      Bitmap bitmap(64, 64, /*as_rgb=*/true);
+      bitmap.Fill(colors[i]);
+      images[i].SetBitmap(std::move(bitmap));
+    }
+
+    MeshTextureMappingOptions options;
+    options.min_cos_normal_angle = 0.5;
+    options.view_selection_smoothing_iterations = 0;
+    options.inpaint_radius = 0;
+    options.num_threads = 1;
+    options.apply_color_correction = false;
+    const auto base = MeshTextureMapping(mesh, images, options);
+    ASSERT_EQ(base.face_view_ids, (std::vector<int>{0, 0, 1}));
+    const auto& base_pixels = base.texture_atlas.RowMajorData();
+    options.apply_color_correction = true;
+    options.color_correction_regularization = kRegularization;
+    const auto result = MeshTextureMapping(mesh, images, options);
+    ASSERT_EQ(result.face_view_ids, base.face_view_ids);
+    ASSERT_EQ(result.face_uvs, base.face_uvs);
+    ASSERT_EQ(result.atlas_width, base.atlas_width);
+    ASSERT_EQ(result.atlas_height, base.atlas_height);
+
+    if (missing_endpoints == 2) {
+      EXPECT_EQ(result.texture_atlas.RowMajorData(), base_pixels);
+      // A subnormal diagonal can overflow its inverse with a zero RHS.
+      options.color_correction_regularization =
+          std::numeric_limits<double>::denorm_min();
+      EXPECT_EQ(MeshTextureMapping(mesh, images, options)
+                    .texture_atlas.RowMajorData(),
+                base_pixels);
+      continue;
+    }
+
+    const auto triangle = AtlasTriangle(base, 0);
+    // Sample the shared edge when both endpoints have observations. For a
+    // missing endpoint, stay inside the face and check the remaining sample.
+    const Eigen::Vector2d point =
+        missing_endpoints == 0
+            ? Eigen::Vector2d((triangle[0] + triangle[2]) / 2)
+            : Eigen::Vector2d((triangle[0] + triangle[1] + triangle[2]) / 3);
+    const Eigen::Vector2i pixel = point.array().floor().cast<int>();
+    const auto weights = PixelWeights(triangle, pixel);
+    ASSERT_GE(weights.minCoeff(), -1e-4);
+    if (missing_endpoints == 0) {
+      ASSERT_GE(PixelWeights(AtlasTriangle(base, 1), pixel).minCoeff(), -1e-4);
+    }
+    const double observed_weight =
+        weights[1] + (missing_endpoints == 0 ? weights[0] : 0);
+    ExpectCorrectedPixel(
+        base, result, pixel, colors[0], observed_weight * front_offset);
+  }
+}
+
+TEST(MeshTextureMapping, GlobalColorCorrectionInteriorAndRepeatedSeams) {
+  // Two tessellated sheets meet along one edge. Internal seam vertices have
+  // two observations of the same region pair; the endpoints have only one.
+  static constexpr size_t kSide = 2;
+  PlyMesh mesh;
+  for (size_t region = 0; region < 2; ++region) {
+    const auto vertex = [region](const size_t x, const size_t y) {
+      if (region == 0 || y == 0) return y * (kSide + 1) + x;
+      return (kSide + 1) * (kSide + 1) + (y - 1) * (kSide + 1) + x;
+    };
+    for (size_t y = region; y <= kSide; ++y) {
+      for (size_t x = 0; x <= kSide; ++x) {
+        mesh.vertices.emplace_back(
+            static_cast<float>(x) / kSide,
+            region == 0 ? static_cast<float>(y) / kSide : 0,
+            region == 1 ? static_cast<float>(y) / kSide : 0);
+      }
+    }
+    for (size_t y = 0; y < kSide; ++y) {
+      for (size_t x = 0; x < kSide; ++x) {
+        const size_t a = vertex(x, y);
+        const size_t b = vertex(x + 1, y);
+        const size_t c = vertex(x, y + 1);
+        const size_t d = vertex(x + 1, y + 1);
+        mesh.faces.emplace_back(region == 0 ? a : b, region == 0 ? b : a, c);
+        mesh.faces.emplace_back(region == 0 ? b : d, region == 0 ? d : b, c);
+      }
+    }
+  }
+  const std::array<BitmapColor<uint8_t>, 2> colors = {
+      BitmapColor<uint8_t>(30, 100, 200), BitmapColor<uint8_t>(210, 60, 80)};
+  std::vector<Image> images;
+  images.push_back(MakeTestImage(128, 128, colors[0]));
+  const float K[9] = {128, 0, 64, 0, 128, 64, 0, 0, 1};
+  const float R[9] = {1, 0, 0, 0, 0, 1, 0, -1, 0};
+  const float T[3] = {-0.5f, -0.5f, 5};
+  images.emplace_back("side.png", 128, 128, K, R, T);
+  Bitmap side_image(128, 128, /*as_rgb=*/true);
+  side_image.Fill(colors[1]);
+  images.back().SetBitmap(std::move(side_image));
+
+  MeshTextureMappingOptions options;
+  options.min_cos_normal_angle = 0.5;
+  options.view_selection_smoothing_iterations = 0;
+  options.inpaint_radius = 0;
+  options.num_threads = 1;
+  options.apply_color_correction = false;
+  const auto base = MeshTextureMapping(mesh, images, options);
+  std::vector<int> expected_views(mesh.faces.size(), 0);
+  std::fill(
+      expected_views.begin() + 2 * kSide * kSide, expected_views.end(), 1);
+  ASSERT_EQ(base.face_view_ids, expected_views);
+  options.apply_color_correction = true;
+  options.color_correction_regularization = 2;
+  const auto result = MeshTextureMapping(mesh, images, options);
+  ASSERT_EQ(result.face_view_ids, base.face_view_ids);
+  ASSERT_EQ(result.face_uvs, base.face_uvs);
+  ASSERT_EQ(result.atlas_width, base.atlas_width);
+  ASSERT_EQ(result.atlas_height, base.atlas_height);
+
+  // Front faces 0 and 1 sample the seam endpoint and its twice-observed
+  // neighbor. The next row has no seam vertices. Sample both seam colors.
+  for (const size_t fi : {size_t{0}, size_t{1}, 2 * kSide, 2 * kSide * kSide}) {
+    SCOPED_TRACE(fi);
+    const auto triangle = AtlasTriangle(base, fi);
+    const Eigen::Vector2d center =
+        (triangle[0] + triangle[1] + triangle[2]) / 3;
+    const Eigen::Vector2i pixel = center.array().floor().cast<int>();
+    const auto weights = PixelWeights(triangle, pixel);
+    ASSERT_GT(weights.minCoeff(), 0);
+    const auto& face = mesh.faces[fi];
+    const std::array<size_t, 3> vertices = {
+        face.vertex_idx1, face.vertex_idx2, face.vertex_idx3};
+    double factor = 0;
+    for (size_t vi = 0; vi < vertices.size(); ++vi) {
+      if (vertices[vi] <= kSide) {
+        // m/(2*m+beta), with m=1 on the edge endpoints and 2 in between.
+        factor += weights[vi] * (vertices[vi] == 1 ? 1.0 / 3 : 1.0 / 4);
+      }
+    }
+    const int view = expected_views[fi];
+    ExpectCorrectedPixel(
+        base,
+        result,
+        pixel,
+        colors[view],
+        (view == 0 ? factor : -factor) * Eigen::Vector3d(180, -40, -120));
+    if (fi == 2 * kSide) {
+      EXPECT_EQ(result.texture_atlas.GetPixel(pixel.x(), pixel.y()),
+                colors[view]);
     }
   }
 }
