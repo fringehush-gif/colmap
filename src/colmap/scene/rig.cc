@@ -203,43 +203,34 @@ ComputeReconstructionRigsAndFrames(const std::vector<Rig>& database_rigs,
     }
   });
 
-  // Update non-reference sensors in reconstruction rigs.
-  visit_frame_data([&](const Frame& database_frame,
-                       const Image& database_image,
-                       const Image& reconstruction_image) {
-    const Rig& database_rig = *database_rig_ids.at(database_frame.RigId());
-    Rig& reconstruction_rig = reconstruction_rigs.at(database_frame.RigId());
-    const sensor_t& database_sensor_id = database_image.DataId().sensor_id;
-    const sensor_t& reconstruction_sensor_id =
-        reconstruction.Camera(reconstruction_image.CameraId()).SensorId();
-
-    if (database_rig.NonRefSensors().count(database_sensor_id) == 0) {
-      return;
-    }
-    const auto& transform = database_rig.MaybeSensorFromRig(database_sensor_id);
-    auto& sensors = reconstruction_rig.NonRefSensors();
-    const auto it = sensors.find(reconstruction_sensor_id);
-    if (it == sensors.end()) {
-      reconstruction_rig.AddSensor(reconstruction_sensor_id, transform);
-    } else if (!it->second && transform) {
-      // A shared reconstruction camera can match several database sensors.
-      // Keep the first available calibration in frame traversal order.
-      it->second = transform;
-    }
-  });
-
-  // Update reconstruction frames.
   NodeHashMap<frame_t, Frame> reconstruction_frames;
   reconstruction_frames.reserve(database_frames.size());
   FlatHashSet<image_t> reconstruction_image_ids;
   visit_frame_data([&](const Frame& database_frame,
                        const Image& database_image,
                        const Image& reconstruction_image) {
+    const Rig& database_rig = *database_rig_ids.at(database_frame.RigId());
+    const sensor_t& database_sensor_id = database_image.DataId().sensor_id;
+    const auto& database_sensors = database_rig.NonRefSensors();
+    if (const auto sensor = database_sensors.find(database_sensor_id);
+        sensor != database_sensors.end()) {
+      Rig& reconstruction_rig = reconstruction_rigs.at(database_frame.RigId());
+      const sensor_t reconstruction_sensor_id =
+          reconstruction.Camera(reconstruction_image.CameraId()).SensorId();
+      const auto& transform = sensor->second;
+      auto& sensors = reconstruction_rig.NonRefSensors();
+      const auto it = sensors.find(reconstruction_sensor_id);
+      if (it == sensors.end()) {
+        reconstruction_rig.AddSensor(reconstruction_sensor_id, transform);
+      } else if (!it->second && transform) {
+        // A shared camera keeps the first available calibration in frame order.
+        it->second = transform;
+      }
+    }
+
     THROW_CHECK(
         reconstruction_image_ids.insert(reconstruction_image.ImageId()).second)
         << "Reconstruction image belongs to multiple frames";
-    const Rig& database_rig = *database_rig_ids.at(database_frame.RigId());
-    const sensor_t& database_sensor_id = database_image.DataId().sensor_id;
     Frame& reconstruction_frame =
         reconstruction_frames[database_frame.FrameId()];
     reconstruction_frame.SetFrameId(database_frame.FrameId());
