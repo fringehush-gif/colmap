@@ -1421,7 +1421,11 @@ bool UsesCheckpointScratch(const GpuMat<float>& scratch, const size_t sources) {
 GpuMatView<float> CheckpointVolumeView(GpuMat<float>& storage,
                                        const size_t width,
                                        const size_t height) {
-  return {storage.GetPtr(), width * sizeof(float), width, height, storage.GetDepth()};
+  return {storage.GetPtr(),
+          width * sizeof(float),
+          width,
+          height,
+          storage.GetDepth()};
 }
 
 void RotateCheckpointVolume(GpuMat<float>& storage,
