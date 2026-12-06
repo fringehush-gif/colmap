@@ -652,7 +652,8 @@ void BakeTexture(Bitmap* atlas,
                  const std::vector<RegionProjection>& projections,
                  const AtlasLayout& layout,
                  const std::vector<Image>& images,
-                 const MeshTextureMappingOptions& options) {
+                 const MeshTextureMappingOptions& options,
+                 const ColorCorrection* color_correction) {
   const int aw = layout.atlas_width;
   const int ah = layout.atlas_height;
 
@@ -666,6 +667,23 @@ void BakeTexture(Bitmap* atlas,
     const Bitmap& src_bmp = img.GetBitmap();
 
     for (size_t i = 0; i < region.face_ids.size(); ++i) {
+      std::array<std::array<double, 3>, 3> vertex_offsets;
+      if (color_correction != nullptr) {
+        const auto indices = GetFaceIndices(mesh.faces[region.face_ids[i]]);
+        const auto& variables = color_correction->region_vertex_variables[ri];
+        for (size_t vi = 0; vi < indices.size(); ++vi) {
+          const auto variable = variables.find(indices[vi]);
+          // Vertices away from seams have only a zero-target regularizer.
+          if (variable == variables.end()) {
+            vertex_offsets[vi].fill(0.0);
+            continue;
+          }
+          for (size_t ch = 0; ch < vertex_offsets[vi].size(); ++ch) {
+            vertex_offsets[vi][ch] =
+                color_correction->offsets[ch](variable->second);
+          }
+        }
+      }
       const std::array<Eigen::Vector2f, 3> atlas_verts =
           ComputeAtlasVerts(rp, placement, i);
 
@@ -719,7 +737,25 @@ void BakeTexture(Bitmap* atlas,
             continue;
           }
 
-          atlas->SetPixel(px, py, color->Cast<uint8_t>());
+          // Preserve the bake's byte quantization before applying an offset.
+          // Applying it here also corrects shared-edge pixels exactly once,
+          // using the same last successful face sample as the uncorrected bake.
+          auto pixel_color = color->Cast<uint8_t>();
+          if (color_correction != nullptr) {
+            std::array<double, 3> offset;
+            for (size_t ch = 0; ch < offset.size(); ++ch) {
+              offset[ch] = bary.x() * vertex_offsets[0][ch] +
+                           bary.y() * vertex_offsets[1][ch] +
+                           bary.z() * vertex_offsets[2][ch];
+            }
+            pixel_color.r = static_cast<uint8_t>(
+                std::clamp(pixel_color.r + offset[0], 0.0, 255.0));
+            pixel_color.g = static_cast<uint8_t>(
+                std::clamp(pixel_color.g + offset[1], 0.0, 255.0));
+            pixel_color.b = static_cast<uint8_t>(
+                std::clamp(pixel_color.b + offset[2], 0.0, 255.0));
+          }
+          atlas->SetPixel(px, py, pixel_color);
           (*baked_mask)[static_cast<size_t>(py) * aw + px] = true;
         }
       }
@@ -880,88 +916,6 @@ std::optional<ColorCorrection> ComputeGlobalColorCorrection(
   }
 
   return correction;
-}
-
-void ApplyColorOffsets(Bitmap* atlas,
-                       const std::vector<bool>& baked_mask,
-                       const PlyMesh& mesh,
-                       const std::vector<FaceRegion>& regions,
-                       const std::vector<RegionProjection>& projections,
-                       const AtlasLayout& layout,
-                       const ColorCorrection& correction) {
-  const int aw = atlas->Width();
-  const int ah = atlas->Height();
-  // Apply offsets to the atlas.
-  for (size_t ri = 0; ri < regions.size(); ++ri) {
-    const FaceRegion& region = regions[ri];
-    const RegionProjection& rp = projections[ri];
-    const PackRect& placement = layout.placements[ri];
-
-    for (size_t i = 0; i < region.face_ids.size(); ++i) {
-      const size_t fi = region.face_ids[i];
-      const std::array<size_t, 3> idx = GetFaceIndices(mesh.faces[fi]);
-
-      std::array<std::array<double, 3>, 3> vert_offsets{};
-      const auto& variables = correction.region_vertex_variables[ri];
-      for (int vi = 0; vi < 3; ++vi) {
-        const auto it = variables.find(idx[vi]);
-        if (it == variables.end()) continue;
-        for (size_t ch = 0; ch < vert_offsets[vi].size(); ++ch) {
-          vert_offsets[vi][ch] = correction.offsets[ch](it->second);
-        }
-      }
-
-      const std::array<Eigen::Vector2f, 3> atlas_verts =
-          ComputeAtlasVerts(rp, placement, i);
-
-      const int min_px = std::max(
-          0,
-          static_cast<int>(std::floor(std::min(
-              {atlas_verts[0].x(), atlas_verts[1].x(), atlas_verts[2].x()}))));
-      const int min_py = std::max(
-          0,
-          static_cast<int>(std::floor(std::min(
-              {atlas_verts[0].y(), atlas_verts[1].y(), atlas_verts[2].y()}))));
-      const int max_px = std::min(
-          aw - 1,
-          static_cast<int>(std::ceil(std::max(
-              {atlas_verts[0].x(), atlas_verts[1].x(), atlas_verts[2].x()}))));
-      const int max_py = std::min(
-          ah - 1,
-          static_cast<int>(std::ceil(std::max(
-              {atlas_verts[0].y(), atlas_verts[1].y(), atlas_verts[2].y()}))));
-
-      for (int py = min_py; py <= max_py; ++py) {
-        for (int px = min_px; px <= max_px; ++px) {
-          if (!baked_mask[static_cast<size_t>(py) * aw + px]) continue;
-
-          const Eigen::Vector2f pixel_center(px + 0.5f, py + 0.5f);
-          const Eigen::Vector3f bary = Barycentric(
-              pixel_center, atlas_verts[0], atlas_verts[1], atlas_verts[2]);
-          if (bary.x() < -0.01f || bary.y() < -0.01f || bary.z() < -0.01f) {
-            continue;
-          }
-
-          std::array<double, 3> offset_interp = {0, 0, 0};
-          for (int c = 0; c < 3; ++c) {
-            offset_interp[c] = bary.x() * vert_offsets[0][c] +
-                               bary.y() * vert_offsets[1][c] +
-                               bary.z() * vert_offsets[2][c];
-          }
-
-          auto color =
-              atlas->GetPixel(px, py).value_or(BitmapColor<uint8_t>(0));
-          color.r = static_cast<uint8_t>(
-              std::clamp(color.r + offset_interp[0], 0.0, 255.0));
-          color.g = static_cast<uint8_t>(
-              std::clamp(color.g + offset_interp[1], 0.0, 255.0));
-          color.b = static_cast<uint8_t>(
-              std::clamp(color.b + offset_interp[2], 0.0, 255.0));
-          atlas->SetPixel(px, py, color);
-        }
-      }
-    }
-  }
 }
 
 void InpaintAtlas(Bitmap* atlas,
@@ -1142,16 +1096,8 @@ MeshTextureMappingResult MeshTextureMapping(
                 projections,
                 layout,
                 images,
-                options);
-    if (color_correction) {
-      ApplyColorOffsets(&result.texture_atlas,
-                        baked_mask,
-                        mesh,
-                        regions,
-                        projections,
-                        layout,
-                        *color_correction);
-    }
+                options,
+                color_correction ? &*color_correction : nullptr);
   }
 
   if (options.inpaint_radius > 0) {
