@@ -10,6 +10,7 @@
 
 #include <fstream>
 #include <locale>
+#include <tuple>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -323,17 +324,11 @@ TEST(ApplyRigConfig, WithDifferingDatabaseAndReconstructionIds) {
   EXPECT_EQ(database->ReadCamera(2), camera2.camera);
 }
 
-enum class SharedIntrinsicsCase {
-  kExplicitFirst,
-  kExplicitLast,
-  kInferredFirst,
-  kInferredLast,
-};
-
 class ApplyRigConfigSharedCamera
-    : public ::testing::TestWithParam<SharedIntrinsicsCase> {};
+    : public ::testing::TestWithParam<std::tuple<bool, bool>> {};
 
 TEST_P(ApplyRigConfigSharedCamera, PreservesIntrinsics) {
+  const auto [left_explicit, left_first] = GetParam();
   auto database = Database::Open(kInMemorySqliteDatabasePath);
   Reconstruction reconstruction;
   const auto make_camera = [](camera_t id, double focal) {
@@ -360,8 +355,6 @@ TEST_P(ApplyRigConfigSharedCamera, PreservesIntrinsics) {
   };
   add_image(1, "ref_1", 1, 10);
   add_image(2, "ref_2", 1, 10);
-  const bool left_first = GetParam() == SharedIntrinsicsCase::kExplicitFirst ||
-                          GetParam() == SharedIntrinsicsCase::kInferredFirst;
   add_image(3, left_first ? "left_1" : "left_2", 2, 20);
   add_image(4, left_first ? "right_2" : "right_1", 3, 20);
 
@@ -370,9 +363,6 @@ TEST_P(ApplyRigConfigSharedCamera, PreservesIntrinsics) {
   config.cameras[0].image_prefix = "ref_";
   config.cameras[0].ref_sensor = true;
   config.cameras[1].image_prefix = "left_";
-  const bool left_explicit =
-      GetParam() == SharedIntrinsicsCase::kExplicitFirst ||
-      GetParam() == SharedIntrinsicsCase::kExplicitLast;
   if (left_explicit) {
     config.cameras[1].camera = make_camera(2, 200);
   }
@@ -387,13 +377,10 @@ TEST_P(ApplyRigConfigSharedCamera, PreservesIntrinsics) {
                    left_explicit ? 100 : 300);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    ,
-    ApplyRigConfigSharedCamera,
-    ::testing::Values(SharedIntrinsicsCase::kExplicitFirst,
-                      SharedIntrinsicsCase::kExplicitLast,
-                      SharedIntrinsicsCase::kInferredFirst,
-                      SharedIntrinsicsCase::kInferredLast));
+INSTANTIATE_TEST_SUITE_P(,
+                         ApplyRigConfigSharedCamera,
+                         ::testing::Combine(::testing::Values(true, false),
+                                            ::testing::Values(true, false)));
 
 TEST(ApplyRigConfig, KeepsExplicitIntrinsicsForReusedDatabaseCamera) {
   auto database = Database::Open(kInMemorySqliteDatabasePath);
