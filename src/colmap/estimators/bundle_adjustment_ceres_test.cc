@@ -210,50 +210,17 @@ TEST(DefaultBundleAdjuster, PreservesWeightedAndRobustLosses) {
       options.ceres->loss_function_type = type;
       options.ceres->loss_function_weight = weight;
       options.ceres->loss_function_scale = 1.0;
+      const auto expected_loss = CreateCeresLossFunction(type, 1.0, weight);
       auto adjuster =
           CreateDefaultCeresBundleAdjuster(options, config, reconstruction);
       ceres::Problem& problem = GetCeresProblem(*adjuster);
-      std::vector<ceres::ResidualBlockId> blocks;
-      problem.GetResidualBlocks(&blocks);
-      ASSERT_FALSE(blocks.empty());
-      const auto expected_loss = CreateCeresLossFunction(type, 1.0, weight);
-      // Borrow the same residuals and manifolds so only loss selection differs.
-      ceres::Problem::Options reference_options;
-      reference_options.cost_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
-      reference_options.loss_function_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
-#if CERES_VERSION_MAJOR >= 3 || \
-    (CERES_VERSION_MAJOR == 2 && CERES_VERSION_MINOR >= 1)
-      reference_options.manifold_ownership = ceres::DO_NOT_TAKE_OWNERSHIP;
-#else
-      reference_options.local_parameterization_ownership =
-          ceres::DO_NOT_TAKE_OWNERSHIP;
-#endif
-      ceres::Problem reference(reference_options);
-      ceres::Problem::EvaluateOptions evaluate_options,
-          reference_evaluate_options;
-      problem.GetParameterBlocks(&evaluate_options.parameter_blocks);
-      reference_evaluate_options.parameter_blocks =
-          evaluate_options.parameter_blocks;
-      for (double* parameters : evaluate_options.parameter_blocks) {
-#if CERES_VERSION_MAJOR >= 3 || \
-    (CERES_VERSION_MAJOR == 2 && CERES_VERSION_MINOR >= 1)
-        auto* manifold =
-            const_cast<ceres::Manifold*>(problem.GetManifold(parameters));
-#else
-        auto* manifold = const_cast<ceres::LocalParameterization*>(
-            problem.GetParameterization(parameters));
-#endif
-        reference.AddParameterBlock(
-            parameters, problem.ParameterBlockSize(parameters), manifold);
-        if (problem.IsParameterBlockConstant(parameters)) {
-          reference.SetParameterBlockConstant(parameters);
-        }
-      }
-      evaluate_options.residual_blocks = blocks;
+      ceres::Problem::EvaluateOptions evaluate_options, reference_options;
+      problem.GetResidualBlocks(&evaluate_options.residual_blocks);
+      ASSERT_FALSE(evaluate_options.residual_blocks.empty());
       ceres::Problem::EvaluateOptions unweighted_options;
       unweighted_options.apply_loss_function = false;
       double expected_cost = 0.0;
-      for (const auto block : blocks) {
+      for (const auto block : evaluate_options.residual_blocks) {
         const auto* loss = problem.GetLossFunctionForResidualBlock(block);
         if (type == CeresLossFunctionType::TRIVIAL && weight == 1.0) {
           EXPECT_EQ(loss, nullptr);
@@ -262,8 +229,9 @@ TEST(DefaultBundleAdjuster, PreservesWeightedAndRobustLosses) {
         }
         std::vector<double*> parameters;
         problem.GetParameterBlocksForResidualBlock(block, &parameters);
-        reference_evaluate_options.residual_blocks.push_back(
-            reference.AddResidualBlock(
+        // Both sets use the same cost functions, parameters and manifolds.
+        reference_options.residual_blocks.push_back(
+            problem.AddResidualBlock(
                 const_cast<ceres::CostFunction*>(
                     problem.GetCostFunctionForResidualBlock(block)),
                 expected_loss.get(),
@@ -285,11 +253,11 @@ TEST(DefaultBundleAdjuster, PreservesWeightedAndRobustLosses) {
                                    &actual_residuals,
                                    &actual_gradient,
                                    &actual_jacobian));
-      ASSERT_TRUE(reference.Evaluate(reference_evaluate_options,
-                                     &reference_cost,
-                                     &reference_residuals,
-                                     &reference_gradient,
-                                     &reference_jacobian));
+      ASSERT_TRUE(problem.Evaluate(reference_options,
+                                   &reference_cost,
+                                   &reference_residuals,
+                                   &reference_gradient,
+                                   &reference_jacobian));
       for (const auto* values :
            {&actual_residuals, &actual_gradient, &actual_jacobian.values}) {
         EXPECT_TRUE(
