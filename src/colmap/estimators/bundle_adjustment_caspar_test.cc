@@ -458,8 +458,8 @@ TEST(DefaultBundleAdjuster, SharedCameraWithExternalObservations) {
               reconstruction.Image(2).CameraId());
     ASSERT_NE(reconstruction.Image(1).FrameId(),
               reconstruction.Image(2).FrameId());
-    const Reconstruction truth = reconstruction;
     Camera& camera = reconstruction.Camera(reconstruction.Image(1).CameraId());
+    const std::vector<double> true_params = camera.params;
     camera.params[1] += 5;
     camera.params[2] -= 7;
     if (test == Case::kMerged) {
@@ -493,10 +493,7 @@ TEST(DefaultBundleAdjuster, SharedCameraWithExternalObservations) {
     auto adjuster =
         CreateDefaultCasparBundleAdjuster(options, config, reconstruction);
     const auto summary = adjuster->Solve();
-    ASSERT_NE(summary->termination_type,
-              BundleAdjustmentTerminationType::FAILURE);
-    ASSERT_NE(summary->termination_type,
-              BundleAdjustmentTerminationType::USER_FAILURE);
+    ASSERT_TRUE(summary->IsSolutionUsable());
     EXPECT_EQ(summary->num_residuals, 4 * selected.size());
     for (const double parameter : camera.params) {
       ASSERT_TRUE(std::isfinite(parameter));
@@ -511,7 +508,6 @@ TEST(DefaultBundleAdjuster, SharedCameraWithExternalObservations) {
       // Demand a substantial published reprojection improvement and improvement
       // of every enabled calibration component toward the synthetic truth.
       EXPECT_LT(error_after, 0.5 * error_before);
-      const auto& true_params = truth.Camera(camera.camera_id).params;
       const auto& initial_params = before.Camera(camera.camera_id).params;
       for (const size_t idx : {size_t{1}, size_t{2}}) {
         EXPECT_LT(std::abs(camera.params[idx] - true_params[idx]),
@@ -571,8 +567,9 @@ TEST(DefaultBundleAdjuster, ExternalSensorDoesNotFreezeConfiguredFrame) {
             reconstruction.Image(2).FrameId());
   ASSERT_TRUE(reconstruction.Image(1).IsRefInFrame());
   ASSERT_FALSE(reconstruction.Image(2).IsRefInFrame());
-  const Reconstruction truth = reconstruction;
   const frame_t frame_id = reconstruction.Image(1).FrameId();
+  const Eigen::Vector3d true_translation =
+      reconstruction.Frame(frame_id).RigFromWorld().translation();
   reconstruction.Frame(frame_id).RigFromWorld().translation().x() += 0.1;
   BundleAdjustmentConfig config;
   config.AddImage(1);
@@ -592,10 +589,7 @@ TEST(DefaultBundleAdjuster, ExternalSensorDoesNotFreezeConfiguredFrame) {
   auto adjuster =
       CreateDefaultCasparBundleAdjuster(options, config, reconstruction);
   const auto summary = adjuster->Solve();
-  ASSERT_NE(summary->termination_type,
-            BundleAdjustmentTerminationType::FAILURE);
-  ASSERT_NE(summary->termination_type,
-            BundleAdjustmentTerminationType::USER_FAILURE);
+  ASSERT_TRUE(summary->IsSolutionUsable());
   EXPECT_EQ(summary->num_residuals, 4 * selected.size());
   const Rigid3d& pose = reconstruction.Frame(frame_id).RigFromWorld();
   ASSERT_TRUE(pose.rotation().coeffs().allFinite());
@@ -604,8 +598,6 @@ TEST(DefaultBundleAdjuster, ExternalSensorDoesNotFreezeConfiguredFrame) {
       SelectedMeanSquaredReprojectionError(reconstruction, selected, {1});
   ASSERT_TRUE(std::isfinite(error_after));
   EXPECT_LT(error_after, 0.5 * error_before);
-  const Eigen::Vector3d true_translation =
-      truth.Frame(frame_id).RigFromWorld().translation();
   const double translation_error =
       (pose.translation() - true_translation).norm();
   const double initial_translation_error =
