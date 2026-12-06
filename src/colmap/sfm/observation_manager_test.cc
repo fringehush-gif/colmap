@@ -724,6 +724,7 @@ TEST(ObservationManager, AddImage) {
     reconstruction.AddImageWithTrivialFrame(image);
   }
   obs_manager.AddImage(3);
+  ASSERT_EQ(obs_manager.NumVisibleCorrespondences(3), 3);
 
   // Image 3 sees the triangulated point via retroactive visibility.
   EXPECT_EQ(obs_manager.NumVisiblePoints3D(3), 1);
@@ -770,6 +771,9 @@ TEST(ObservationManager, AddImage) {
   obs_manager.DeletePoint3D(point3D_id2);
   EXPECT_EQ(obs_manager.NumVisiblePoints3D(3), 0);
   EXPECT_EQ(obs_manager.Point3DVisibilityScore(3), 0);
+
+  obs_manager.DeRegisterFrame(1);
+  EXPECT_EQ(obs_manager.NumVisibleCorrespondences(3), 1);
 }
 
 }  // namespace
