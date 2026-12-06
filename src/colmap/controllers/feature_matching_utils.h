@@ -25,6 +25,8 @@ struct FeatureMatcherData {
   // through the remaining workers untouched, and
   // FeatureMatcherController::Match rethrows it.
   std::exception_ptr error;
+  bool replace_matches = false;
+  bool replace_two_view_geometry = false;
 };
 
 // Synchronizes creation of a thread-safe FeatureMatcher shared across multiple
