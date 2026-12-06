@@ -485,6 +485,13 @@ TEST(ApplyRigConfig, WithoutReconstruction) {
   camera2.cam_from_rig =
       Rigid3d(RandomEigenQuaterniond(), RandomEigenVectord<3>());
 
+  const auto frames = database->ReadAllFrames();
+  const double last_param = camera2.camera->params.back();
+  camera2.camera->params.pop_back();
+  EXPECT_ANY_THROW(ApplyRigConfig(configs, *database));
+  ASSERT_EQ(database->ReadAllFrames(), frames);
+  camera2.camera->params.push_back(last_param);
+
   ApplyRigConfig(configs, *database);
   EXPECT_EQ(database->NumRigs(), 1);
   EXPECT_EQ(database->NumFrames(), 5);

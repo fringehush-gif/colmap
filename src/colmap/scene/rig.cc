@@ -516,6 +516,9 @@ void ApplyRigConfig(const std::vector<RigConfig>& configs,
   for (const CameraUpdate& update : database_cameras) {
     THROW_CHECK(database.ExistsCamera(update.camera.camera_id))
         << "Cannot update a camera absent from the database";
+    THROW_CHECK_EQ(update.camera.params.size(),
+                   CameraModelNumParams(update.camera.model_id))
+        << "Invalid camera parameter count";
     THROW_CHECK_NE(update.camera.source, CameraSource::BEST)
         << "Camera source cannot be BEST when updating database.";
   }
