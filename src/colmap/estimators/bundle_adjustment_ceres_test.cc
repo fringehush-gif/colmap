@@ -230,12 +230,11 @@ TEST(DefaultBundleAdjuster, PreservesWeightedAndRobustLosses) {
         std::vector<double*> parameters;
         problem.GetParameterBlocksForResidualBlock(block, &parameters);
         // Both sets use the same cost functions, parameters and manifolds.
-        reference_options.residual_blocks.push_back(
-            problem.AddResidualBlock(
-                const_cast<ceres::CostFunction*>(
-                    problem.GetCostFunctionForResidualBlock(block)),
-                expected_loss.get(),
-                parameters));
+        reference_options.residual_blocks.push_back(problem.AddResidualBlock(
+            const_cast<ceres::CostFunction*>(
+                problem.GetCostFunctionForResidualBlock(block)),
+            expected_loss.get(),
+            parameters));
         double cost;
         unweighted_options.residual_blocks.assign(1, block);
         ASSERT_TRUE(problem.Evaluate(
