@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <queue>
 #include <variant>
@@ -787,19 +788,32 @@ std::optional<ColorCorrection> ComputeGlobalColorCorrection(
   ColorCorrection correction;
   auto& region_vert_maps = correction.region_vertex_variables;
   region_vert_maps.resize(regions.size());
-  size_t total_vars = 0;
+  constexpr size_t kUnassignedVariable = std::numeric_limits<size_t>::max();
   for (const SeamEdge& se : seam_edges) {
     for (const size_t fi : {se.face_l, se.face_r}) {
       const int ri = face_to_region[fi];
       if (ri < 0) continue;
       for (const size_t sv : {se.vert_a, se.vert_b}) {
-        if (region_vert_maps[ri].try_emplace(sv, total_vars).second) {
-          ++total_vars;
-        }
+        region_vert_maps[ri].try_emplace(sv, kUnassignedVariable);
       }
     }
   }
 
+  // Number the seam variables in the original region/face/vertex order to
+  // preserve their relative order in the sparse solve.
+  size_t total_vars = 0;
+  for (size_t ri = 0; ri < regions.size(); ++ri) {
+    auto& variables = region_vert_maps[ri];
+    if (variables.empty()) continue;
+    for (const size_t fi : regions[ri].face_ids) {
+      for (const size_t vi : GetFaceIndices(mesh.faces[fi])) {
+        const auto it = variables.find(vi);
+        if (it != variables.end() && it->second == kUnassignedVariable) {
+          it->second = total_vars++;
+        }
+      }
+    }
+  }
   if (total_vars == 0) return std::nullopt;
 
   const double beta = options.color_correction_regularization;
