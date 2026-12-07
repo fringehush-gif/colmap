@@ -473,6 +473,10 @@ void RectifyAndUndistortStereoImages(const UndistortCameraOptions& options,
                                         distorted_image2,
                                         undistorted_image2);
   distorted_image2.CloneMetadata(undistorted_image2);
+
+  // The homographies define the orientation of the rectified pixels.
+  undistorted_image1->RemoveMetaData("Orientation");
+  undistorted_image2->RemoveMetaData("Orientation");
 }
 
 }  // namespace colmap

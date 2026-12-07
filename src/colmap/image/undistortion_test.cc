@@ -699,8 +699,12 @@ TEST(RectifyAndUndistortStereoImages, Nominal) {
   Bitmap distorted_image2(100, 100, true);
   distorted_image2.Fill(BitmapColor<uint8_t>(0, 255, 0));  // Green image
 
-  distorted_image1.SetMetaData("stereo-source", "left");
-  distorted_image2.SetMetaData("stereo-source", "right");
+  const int left_orientation = 6;
+  const int right_orientation = 3;
+  distorted_image1.SetMetaData("Orientation", "int", &left_orientation);
+  distorted_image2.SetMetaData("Orientation", "int", &right_orientation);
+  distorted_image1.SetMetaData("Artist", "left");
+  distorted_image2.SetMetaData("Artist", "right");
 
   // Create relative pose between cameras (typical stereo baseline).
   const Rigid3d cam2_from_cam1(
@@ -728,8 +732,10 @@ TEST(RectifyAndUndistortStereoImages, Nominal) {
   EXPECT_EQ(undistorted_camera.height, undistorted_image1.Height());
   EXPECT_EQ(undistorted_image1.Width(), undistorted_image2.Width());
   EXPECT_EQ(undistorted_image1.Height(), undistorted_image2.Height());
-  EXPECT_EQ(undistorted_image1.GetMetaData("stereo-source"), "left");
-  EXPECT_EQ(undistorted_image2.GetMetaData("stereo-source"), "right");
+  EXPECT_FALSE(undistorted_image1.ExifOrientation().has_value());
+  EXPECT_FALSE(undistorted_image2.ExifOrientation().has_value());
+  EXPECT_EQ(undistorted_image1.GetMetaData("Artist"), "left");
+  EXPECT_EQ(undistorted_image2.GetMetaData("Artist"), "right");
 }
 
 }  // namespace
