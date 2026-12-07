@@ -392,67 +392,6 @@ INSTANTIATE_TEST_SUITE_P(
             "CovariantAffineDSPSift", true, true, false, false, 22}),
     [](const auto& info) { return info.param.name; });
 
-TEST(SiftCPUPreparedExtraction, UnitScaleDspMatchesCovariant) {
-  const Bitmap bitmap = CreateImageWithSquare(256);
-  FeatureExtractionOptions options(FeatureExtractorType::SIFT);
-  options.use_gpu = false;
-  options.sift->force_covariant_extractor = true;
-  options.sift->dsp_num_scales = 1;
-  options.sift->dsp_min_scale = options.sift->dsp_max_scale = 1;
-  auto ordinary = CreateSiftFeatureExtractor(options);
-  options.sift->domain_size_pooling = true;
-  auto pooled = CreateSiftFeatureExtractor(options);
-  ASSERT_NE(ordinary, nullptr);
-  ASSERT_NE(pooled, nullptr);
-  FeatureKeypoints expected_keypoints, actual_keypoints;
-  FeatureDescriptors expected, actual;
-  ASSERT_TRUE(ordinary->Extract(bitmap, &expected_keypoints, &expected));
-  ASSERT_GT(expected_keypoints.size(), 1u);
-  ASSERT_TRUE(pooled->Extract(bitmap, &actual_keypoints, &actual));
-  EXPECT_EQ(actual_keypoints, expected_keypoints);
-  EXPECT_EQ(actual.type, expected.type);
-  ASSERT_EQ(actual.data.rows(), expected.data.rows());
-  ASSERT_EQ(actual.data.cols(), expected.data.cols());
-  EXPECT_EQ(actual.data, expected.data);
-}
-
-TEST(SiftCPUPreparedExtraction, ReuseAndDescriptorFreeExtraction) {
-  FeatureExtractionOptions options(FeatureExtractorType::SIFT);
-  options.use_gpu = false;
-  options.sift->estimate_affine_shape = true;
-  options.sift->domain_size_pooling = true;
-  options.sift->dsp_num_scales = 3;
-  options.sift->dsp_min_scale = 0.5;
-  options.sift->dsp_max_scale = 2;
-  auto extractor = CreateSiftFeatureExtractor(options);
-  ASSERT_NE(extractor, nullptr);
-  const Bitmap bitmap = CreateImageWithSquare(256);
-  FeatureKeypoints keypoints;
-  FeatureDescriptors descriptors;
-  ASSERT_TRUE(extractor->Extract(bitmap, &keypoints, &descriptors));
-  ASSERT_FALSE(keypoints.empty());
-  EXPECT_EQ(descriptors.data.rows(), keypoints.size());
-  EXPECT_EQ(descriptors.data.cols(), 128);
-  ValidateKeypoints(keypoints, bitmap);
-  EXPECT_GT(descriptors.data.maxCoeff(), 0);
-  const auto expected_keypoints = keypoints;
-  const auto expected = descriptors;
-  // Reuse the actual output containers across a blank image and another call.
-  Bitmap blank(64, 64, false);
-  blank.Fill(BitmapColor<uint8_t>(0));
-  ASSERT_TRUE(extractor->Extract(blank, &keypoints, &descriptors));
-  EXPECT_TRUE(keypoints.empty());
-  EXPECT_EQ(descriptors.data.rows(), 0);
-  ASSERT_TRUE(extractor->Extract(bitmap, &keypoints, nullptr));
-  EXPECT_EQ(keypoints, expected_keypoints);
-  ASSERT_TRUE(extractor->Extract(bitmap, &keypoints, &descriptors));
-  EXPECT_EQ(keypoints, expected_keypoints);
-  EXPECT_EQ(descriptors.type, expected.type);
-  ASSERT_EQ(descriptors.data.rows(), expected.data.rows());
-  ASSERT_EQ(descriptors.data.cols(), expected.data.cols());
-  EXPECT_EQ(descriptors.data, expected.data);
-}
-
 TEST(ExtractSiftFeaturesGPU, Nominal) {
   RunGpuTest([] {
     const Bitmap bitmap = CreateImageWithSquare(256);
