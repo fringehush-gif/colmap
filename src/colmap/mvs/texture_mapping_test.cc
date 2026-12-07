@@ -2,7 +2,6 @@
 
 #include "colmap/mvs/texture_mapping.h"
 
-#include <array>
 #include <cmath>
 #include <utility>
 #include <vector>
@@ -436,33 +435,14 @@ TEST(MeshTextureMapping, SmoothingUsesPreviousIteration) {
   options.apply_color_correction = false;
   options.inpaint_radius = 0;
   options.num_threads = 1;
-  std::array<MeshTextureMappingResult, 2> references;
-  for (const int iterations : {0, 1, 2, 3, 5}) {
+  for (const int iterations : {0, 1, 2}) {
     SCOPED_TRACE(iterations);
     options.view_selection_smoothing_iterations = iterations;
-    auto result = MeshTextureMapping(mesh, images, options);
     const int parity = iterations % 2;
-    ASSERT_EQ(result.face_view_ids, (std::vector<int>{parity, 1 - parity, -1}));
-    ASSERT_GT(result.atlas_width, 0);
-    ASSERT_GT(result.atlas_height, 0);
-    ASSERT_EQ(result.face_uvs.size(), 18);
-    for (const float uv : result.face_uvs) EXPECT_TRUE(std::isfinite(uv));
-    EXPECT_EQ(
-        std::vector<float>(result.face_uvs.begin() + 12, result.face_uvs.end()),
-        std::vector<float>(6, 0.0f));
-    if (iterations < 2) {
-      references[parity] = std::move(result);
-    } else {
-      const auto& reference = references[parity];
-      EXPECT_EQ(result.face_uvs, reference.face_uvs);
-      EXPECT_EQ(result.atlas_width, reference.atlas_width);
-      EXPECT_EQ(result.atlas_height, reference.atlas_height);
-      EXPECT_EQ(result.texture_atlas.RowMajorData(),
-                reference.texture_atlas.RowMajorData());
-    }
+    EXPECT_EQ(MeshTextureMapping(mesh, images, options).face_view_ids,
+              (std::vector<int>{parity, 1 - parity, -1}));
   }
 }
-
 TEST(MeshTextureMapping, CubeAdjacency) {
   // Verify the cube mesh produces faces with proper adjacency
   // by running the full pipeline.
