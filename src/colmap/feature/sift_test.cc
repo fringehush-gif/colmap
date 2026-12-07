@@ -18,12 +18,230 @@
 #include "colmap/util/cuda.h"
 #endif
 
+#include "thirdparty/VLFeat/sift.h"
+
+#include <algorithm>
+#include <array>
+#include <cfenv>
+#include <cmath>
+#include <cstring>
 #include <functional>
+#include <limits>
+#include <memory>
 #include <set>
 #include <utility>
+#include <vector>
 
 namespace colmap {
 namespace {
+
+class ScopedSiftRoundingMode {
+ public:
+  ScopedSiftRoundingMode() : original_(std::fegetround()) {}
+  ~ScopedSiftRoundingMode() { std::fesetround(original_); }
+
+ private:
+  const int original_;
+};
+
+struct RawSiftGeometryCase {
+  int width;
+  int height;
+  double x;
+  double y;
+  double sigma;
+  double angle;
+};
+
+using RawSiftGeometryPtr =
+    std::unique_ptr<VlSiftRawDescriptorGeometry,
+                    decltype(&vl_sift_delete_raw_descriptor_geometry)>;
+
+RawSiftGeometryPtr PrepareRawSiftGeometry(VlSiftFilt* filter,
+                                          const RawSiftGeometryCase& geometry) {
+  return RawSiftGeometryPtr(vl_sift_prepare_raw_descriptor(filter,
+                                                           geometry.width,
+                                                           geometry.height,
+                                                           geometry.x,
+                                                           geometry.y,
+                                                           geometry.sigma,
+                                                           geometry.angle),
+                            &vl_sift_delete_raw_descriptor_geometry);
+}
+
+std::vector<vl_sift_pix> CreateRawSiftGradient(int width,
+                                               int height,
+                                               int phase = 0) {
+  std::vector<vl_sift_pix> gradient(2 * width * height);
+  for (size_t i = 0; i < gradient.size() / 2; ++i) {
+    gradient[2 * i] =
+        0.1f + static_cast<float>((17 * i + 13 * phase) % 101) / 101;
+    gradient[2 * i + 1] = static_cast<float>((29 * i + 97 * phase) % 1009) *
+                          static_cast<float>(2 * M_PI) / 1009;
+  }
+  return gradient;
+}
+
+std::array<vl_sift_pix, 128> ExpectPreparedRawSiftMatchesOrdinary(
+    VlSiftFilt* filter,
+    const RawSiftGeometryCase& geometry,
+    const VlSiftRawDescriptorGeometry* prepared,
+    const std::vector<vl_sift_pix>& gradient) {
+  std::array<vl_sift_pix, 128> ordinary;
+  std::array<vl_sift_pix, 128> actual;
+  ordinary.fill(13.25f);
+  actual.fill(17.75f);
+  vl_sift_calc_raw_descriptor(filter,
+                              gradient.data(),
+                              ordinary.data(),
+                              geometry.width,
+                              geometry.height,
+                              geometry.x,
+                              geometry.y,
+                              geometry.sigma,
+                              geometry.angle);
+  vl_sift_calc_raw_descriptor_prepared(
+      filter, prepared, gradient.data(), actual.data());
+  // Exact output bits are the parity contract, including signed zero.
+  // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison)
+  EXPECT_EQ(std::memcmp(actual.data(),
+                        ordinary.data(),
+                        ordinary.size() * sizeof(ordinary[0])),
+            0);
+  return ordinary;
+}
+
+TEST(SiftCPUPreparedRawDescriptor, OrdinaryImpulseAndZeroHaveExpectedLayout) {
+  const ScopedSiftRoundingMode restore_rounding;
+  ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+  std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> filter(
+      vl_sift_new(16, 16, 1, 3, 0), &vl_sift_delete);
+  ASSERT_NE(filter, nullptr);
+  const RawSiftGeometryCase geometry{31, 31, 15, 15, 2, 0};
+  const auto prepared = PrepareRawSiftGeometry(filter.get(), geometry);
+  ASSERT_NE(prepared, nullptr);
+  std::vector<vl_sift_pix> gradient(2 * 31 * 31, 0);
+  gradient[2 * (15 * 31 + 15)] = 1;
+  const auto descriptor = ExpectPreparedRawSiftMatchesOrdinary(
+      filter.get(), geometry, prepared.get(), gradient);
+  // One centered, zero-angle impulse contributes to four spatial cells in
+  // orientation bin zero; this anchor does not share the geometry helper.
+  for (size_t i = 0; i < descriptor.size(); ++i) {
+    SCOPED_TRACE(i);
+    if (i == 40 || i == 48 || i == 72 || i == 80) {
+      EXPECT_NEAR(descriptor[i], 0.5f, 1e-5f);
+    } else {
+      EXPECT_EQ(descriptor[i], 0);
+    }
+  }
+  std::fill(gradient.begin(), gradient.end(), 0);
+  EXPECT_EQ(ExpectPreparedRawSiftMatchesOrdinary(
+                filter.get(), geometry, prepared.get(), gradient),
+            (std::array<vl_sift_pix, 128>{}));
+}
+
+TEST(SiftCPUPreparedRawDescriptor, ReusesGeometryAcrossGradientBatches) {
+  const ScopedSiftRoundingMode restore_rounding;
+  ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+  std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> filter(
+      vl_sift_new(16, 16, 1, 3, 0), &vl_sift_delete);
+  ASSERT_NE(filter, nullptr);
+  for (const auto& geometry : {RawSiftGeometryCase{31, 31, 15, 15, 2, 0},
+                               RawSiftGeometryCase{23, 19, 0, 0, 2, -1.4}}) {
+    SCOPED_TRACE(geometry.angle);
+    const auto prepared = PrepareRawSiftGeometry(filter.get(), geometry);
+    ASSERT_NE(prepared, nullptr);
+    const auto first = ExpectPreparedRawSiftMatchesOrdinary(
+        filter.get(),
+        geometry,
+        prepared.get(),
+        CreateRawSiftGradient(geometry.width, geometry.height));
+    EXPECT_GT(*std::max_element(first.begin(), first.end()), 0);
+    EXPECT_NE(ExpectPreparedRawSiftMatchesOrdinary(
+                  filter.get(),
+                  geometry,
+                  prepared.get(),
+                  CreateRawSiftGradient(geometry.width, geometry.height, 1)),
+              first);
+  }
+}
+
+TEST(SiftCPUPreparedRawDescriptor,
+     FilterChangesFallBackAndThresholdRemainsLive) {
+  std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> filter(
+      vl_sift_new(16, 16, 1, 3, 0), &vl_sift_delete);
+  ASSERT_NE(filter, nullptr);
+  const RawSiftGeometryCase geometry{31, 31, 15, 15, 2, 0};
+  const auto prepared = PrepareRawSiftGeometry(filter.get(), geometry);
+  ASSERT_NE(prepared, nullptr);
+  const auto gradient = CreateRawSiftGradient(31, 31);
+  const auto evaluate = [&] {
+    return ExpectPreparedRawSiftMatchesOrdinary(
+        filter.get(), geometry, prepared.get(), gradient);
+  };
+  const auto original = evaluate();
+  const double magnification = vl_sift_get_magnif(filter.get());
+  vl_sift_set_magnif(filter.get(), 2);
+  EXPECT_NE(evaluate(), original);
+  vl_sift_set_magnif(filter.get(), magnification);
+  const double window = vl_sift_get_window_size(filter.get());
+  vl_sift_set_window_size(filter.get(), 0.75);
+  EXPECT_NE(evaluate(), original);
+  vl_sift_set_window_size(filter.get(), window);
+  vl_sift_set_norm_thresh(filter.get(), 100);
+  EXPECT_EQ(evaluate(), (std::array<vl_sift_pix, 128>{}));
+}
+
+TEST(SiftCPUPreparedRawDescriptor, RoundingChangesMatchOrdinary) {
+  const ScopedSiftRoundingMode restore_rounding;
+  ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+  std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> filter(
+      vl_sift_new(16, 16, 1, 3, 0), &vl_sift_delete);
+  ASSERT_NE(filter, nullptr);
+  const RawSiftGeometryCase geometry{31, 31, 15, 15, 2, 0};
+  const auto prepared = PrepareRawSiftGeometry(filter.get(), geometry);
+  ASSERT_NE(prepared, nullptr);
+  const auto gradient = CreateRawSiftGradient(31, 31);
+  int supported_modes = 0;
+  for (const int mode : {FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO}) {
+    if (std::fesetround(mode) == 0) {
+      SCOPED_TRACE(mode);
+      ++supported_modes;
+      ExpectPreparedRawSiftMatchesOrdinary(
+          filter.get(), geometry, prepared.get(), gradient);
+    }
+  }
+  if (supported_modes == 0)
+    GTEST_SKIP() << "No directed rounding mode available";
+}
+
+TEST(SiftCPUPreparedRawDescriptor, ExponentialTableEndpointMatchesOrdinary) {
+  const ScopedSiftRoundingMode restore_rounding;
+  for (const int mode : {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO}) {
+    if (std::fesetround(mode) != 0) continue;
+    SCOPED_TRACE(mode);
+    std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> filter(
+        vl_sift_new(16, 16, 1, 3, 0), &vl_sift_delete);
+    ASSERT_NE(filter, nullptr);
+    vl_sift_set_magnif(filter.get(), 3);
+    vl_sift_set_window_size(filter.get(), 0.5);
+    // This interior geometry reaches the last exponential-table entry. Both
+    // raw paths must use that entry without reading a nonexistent next one.
+    const RawSiftGeometryCase geometry{
+        31,
+        31,
+        15.5,
+        15.5,
+        (1.0 - std::numeric_limits<double>::epsilon()) / 3,
+        0};
+    const auto prepared = PrepareRawSiftGeometry(filter.get(), geometry);
+    ASSERT_NE(prepared, nullptr);
+    const auto descriptor = ExpectPreparedRawSiftMatchesOrdinary(
+        filter.get(), geometry, prepared.get(), CreateRawSiftGradient(31, 31));
+    EXPECT_GT(*std::max_element(descriptor.begin(), descriptor.end()), 0);
+    for (const float value : descriptor) EXPECT_TRUE(std::isfinite(value));
+  }
+}
 
 Bitmap CreateImageWithSquare(const int size) {
   Bitmap bitmap(size, size, false);
