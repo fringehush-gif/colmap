@@ -537,14 +537,9 @@ void ApplyRigConfig(const std::vector<RigConfig>& configs,
         CopyCameraIntrinsics(*camera, reconstruction->Camera(camera_id));
       }
     }
-    // Use the persisted frame order for calibration selection. A
-    // reconstruction camera can match different database sensors.
-    auto [new_rigs, new_frames] =
-        ComputeReconstructionRigsAndFrames(database.ReadAllRigs(),
-                                           database.ReadAllFrames(),
-                                           images,
-                                           *reconstruction,
-                                           image_name_to_image);
+    // Reuse the validated order with the IDs assigned by the database.
+    auto [new_rigs, new_frames] = ComputeReconstructionRigsAndFrames(
+        rigs, frames, images, *reconstruction, image_name_to_image);
     std::vector<Frame> ordered_frames;
     ordered_frames.reserve(new_frames.size());
     for (auto& [_, frame] : new_frames) {
