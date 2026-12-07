@@ -612,8 +612,10 @@ TEST(MeshTextureMapping, GlobalColorCorrectionSolvesSeam) {
   mesh.vertices = {PlyMeshVertex(0, 0, 0),
                    PlyMeshVertex(1, 0, 0),
                    PlyMeshVertex(0, 1, 0),
-                   PlyMeshVertex(0, 0, 1)};
-  mesh.faces = {PlyMeshFace(0, 1, 2), PlyMeshFace(1, 0, 3)};
+                   PlyMeshVertex(0, 0, 1),
+                   PlyMeshVertex(0.5f, 0.5f, 0)};
+  mesh.faces = {
+      PlyMeshFace(0, 1, 4), PlyMeshFace(0, 4, 2), PlyMeshFace(1, 0, 3)};
 
   const float K[9] = {64, 0, 32, 0, 64, 32, 0, 0, 1};
   const float R_front[9] = {1, 0, 0, 0, -1, 0, 0, 0, -1};
@@ -641,7 +643,7 @@ TEST(MeshTextureMapping, GlobalColorCorrectionSolvesSeam) {
 
     options.apply_color_correction = false;
     const auto base = MeshTextureMapping(mesh, images, options);
-    ASSERT_EQ(base.face_view_ids, (std::vector<int>{0, 1}));
+    ASSERT_EQ(base.face_view_ids, (std::vector<int>{0, 0, 1}));
     options.apply_color_correction = true;
     options.color_correction_regularization =
         missing_samples ? std::numeric_limits<double>::denorm_min() : 2;
@@ -668,6 +670,16 @@ TEST(MeshTextureMapping, GlobalColorCorrectionSolvesSeam) {
     EXPECT_NEAR(color->r, 60, 4);
     EXPECT_NEAR(color->g, 93, 2);
     EXPECT_NEAR(color->b, 180, 3);
+    // Both front faces touch this pixel. Only one correction should apply.
+    const int seam_x =
+        (base.face_uvs[0] + base.face_uvs[4]) / 2 * base.atlas_width;
+    const int seam_y =
+        (1 - (base.face_uvs[1] + base.face_uvs[5]) / 2) * base.atlas_height;
+    ASSERT_EQ(base.texture_atlas.GetPixel(seam_x, seam_y),
+              BitmapColor<uint8_t>(30, 100, 200));
+    const auto seam = corrected.texture_atlas.GetPixel(seam_x, seam_y);
+    ASSERT_TRUE(seam);
+    EXPECT_NEAR(seam->r, 52, 4);
   }
 }
 
