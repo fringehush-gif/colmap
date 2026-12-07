@@ -407,6 +407,42 @@ TEST(MeshTextureMapping, NeighborSmoothing) {
   }
 }
 
+TEST(MeshTextureMapping, SmoothingUsesPreviousIteration) {
+  // Both views see both sides of this ridge. Each face initially prefers
+  // its nearer view, then takes its only neighbor's label every iteration.
+  PlyMesh mesh;
+  mesh.vertices = {PlyMeshVertex(-1, -1, 0),
+                   PlyMeshVertex(0, -1, 1),
+                   PlyMeshVertex(0, 1, 1),
+                   PlyMeshVertex(1, -1, 0),
+                   PlyMeshVertex(0, 0, -1)};
+  mesh.faces = {
+      PlyMeshFace(0, 1, 2), PlyMeshFace(1, 3, 2), PlyMeshFace(4, 4, 4)};
+
+  const float K[9] = {64, 0, 128, 0, 64, 128, 0, 0, 1};
+  const float R[9] = {1, 0, 0, 0, -1, 0, 0, 0, -1};
+  std::vector<Image> images;
+  for (const float camera_x : {-3.0f, 3.0f}) {
+    const float T[3] = {-camera_x, 0, 5};
+    images.emplace_back("ridge.png", 256, 256, K, R, T);
+    Bitmap bitmap(256, 256, /*as_rgb=*/true);
+    bitmap.Fill(camera_x < 0 ? BitmapColor<uint8_t>(180, 70, 40)
+                             : BitmapColor<uint8_t>(30, 150, 200));
+    images.back().SetBitmap(std::move(bitmap));
+  }
+
+  MeshTextureMappingOptions options;
+  options.apply_color_correction = false;
+  options.inpaint_radius = 0;
+  options.num_threads = 1;
+  for (const int iterations : {0, 1, 2}) {
+    SCOPED_TRACE(iterations);
+    options.view_selection_smoothing_iterations = iterations;
+    const int parity = iterations % 2;
+    EXPECT_EQ(MeshTextureMapping(mesh, images, options).face_view_ids,
+              (std::vector<int>{parity, 1 - parity, -1}));
+  }
+}
 TEST(MeshTextureMapping, CubeAdjacency) {
   // Verify the cube mesh produces faces with proper adjacency
   // by running the full pipeline.
