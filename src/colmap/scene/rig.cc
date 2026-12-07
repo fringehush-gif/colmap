@@ -211,20 +211,15 @@ ComputeReconstructionRigsAndFrames(const std::vector<Rig>& database_rigs,
                        const Image& reconstruction_image) {
     const Rig& database_rig = *database_rig_ids.at(database_frame.RigId());
     const sensor_t& database_sensor_id = database_image.DataId().sensor_id;
-    const auto& database_sensors = database_rig.NonRefSensors();
-    if (const auto sensor = database_sensors.find(database_sensor_id);
-        sensor != database_sensors.end()) {
+    if (database_rig.NonRefSensors().count(database_sensor_id) != 0) {
       Rig& reconstruction_rig = reconstruction_rigs.at(database_frame.RigId());
       const sensor_t reconstruction_sensor_id =
           reconstruction.Camera(reconstruction_image.CameraId()).SensorId();
-      const auto& transform = sensor->second;
-      auto& sensors = reconstruction_rig.NonRefSensors();
-      const auto it = sensors.find(reconstruction_sensor_id);
-      if (it == sensors.end()) {
-        reconstruction_rig.AddSensor(reconstruction_sensor_id, transform);
-      } else if (!it->second && transform) {
-        // A shared camera keeps the first available calibration in frame order.
-        it->second = transform;
+      if (reconstruction_rig.NonRefSensors().count(reconstruction_sensor_id) ==
+          0) {
+        reconstruction_rig.AddSensor(
+            reconstruction_sensor_id,
+            database_rig.SensorFromRig(database_sensor_id));
       }
     }
 
@@ -258,10 +253,6 @@ ComputeReconstructionRigsAndFrames(const std::vector<Rig>& database_rigs,
   std::vector<Rig> rigs;
   rigs.reserve(reconstruction_rigs.size());
   for (auto& [_, rig] : reconstruction_rigs) {
-    for (const auto& [sensor_id, transform] : rig.NonRefSensors()) {
-      THROW_CHECK(transform.has_value())
-          << "No calibration for reconstruction sensor " << sensor_id.id;
-    }
     rigs.push_back(std::move(rig));
   }
 
