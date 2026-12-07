@@ -174,9 +174,9 @@ TEST(SimplifyMesh, OutputMeshIsValid) {
 
   for (const auto& face : result.faces) {
     // All face indices must be in-bounds.
-    EXPECT_LT(face.vertex_idx1, result.vertices.size());
-    EXPECT_LT(face.vertex_idx2, result.vertices.size());
-    EXPECT_LT(face.vertex_idx3, result.vertices.size());
+    ASSERT_LT(face.vertex_idx1, result.vertices.size());
+    ASSERT_LT(face.vertex_idx2, result.vertices.size());
+    ASSERT_LT(face.vertex_idx3, result.vertices.size());
     // No degenerate faces.
     EXPECT_NE(face.vertex_idx1, face.vertex_idx2);
     EXPECT_NE(face.vertex_idx1, face.vertex_idx3);
