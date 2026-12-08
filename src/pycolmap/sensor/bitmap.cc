@@ -10,14 +10,19 @@
 #include <pybind11/eigen.h>
 #include <pybind11/pybind11.h>
 
-using colmap::Bitmap;
-using pybind11::literals::operator""_a;
+using namespace colmap;
+using namespace pybind11::literals;
 namespace py = pybind11;
 
+#ifdef _MSC_VER  // If compiling with MSVC
+#include <stddef.h>
+typedef ptrdiff_t ssize_t;
+#endif
+
 py::array_t<uint8_t> ArrayFromBitmap(const Bitmap& self) {
-  std::vector<py::ssize_t> shape = {static_cast<py::ssize_t>(self.Height()),
-                                    static_cast<py::ssize_t>(self.Width())};
-  const auto channels = static_cast<py::ssize_t>(self.Channels());
+  std::vector<ssize_t> shape = {static_cast<ssize_t>(self.Height()),
+                                static_cast<ssize_t>(self.Width())};
+  const auto channels = static_cast<ssize_t>(self.Channels());
   if (channels != 1) {
     if (channels != 3) {
       throw std::runtime_error(

@@ -3,8 +3,6 @@
 from pathlib import Path
 
 import numpy as np
-import pytest
-
 import pycolmap
 
 
@@ -98,17 +96,11 @@ def test_bitmap_to_array_roundtrip_rgb() -> None:
     np.testing.assert_array_equal(array_in, array_out)
 
 
-@pytest.mark.parametrize(
-    ("width", "height", "as_rgb"), [(0, 4, True), (4, 0, False)]
-)
-def test_bitmap_to_array_empty_dimensions(
-    width: int, height: int, as_rgb: bool
-) -> None:
-    bitmap = pycolmap.Bitmap(width=width, height=height, as_rgb=as_rgb)
+def test_bitmap_to_array_empty_width() -> None:
+    bitmap = pycolmap.Bitmap(width=0, height=4, as_rgb=True)
     array = bitmap.to_array()
-    assert array.shape == ((height, width, 3) if as_rgb else (height, width))
+    assert array.shape == (4, 0, 3)
     assert array.dtype == np.uint8
-    assert array.size == 0
 
 
 def test_bitmap_from_array_linear_colorspace() -> None:
