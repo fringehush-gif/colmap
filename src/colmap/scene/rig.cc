@@ -356,7 +356,8 @@ void ApplyRigConfig(const std::vector<RigConfig>& configs,
   std::vector<Frame> frames;
   std::vector<CameraUpdate> database_cameras;
   FlatHashMap<camera_t, const Camera*> database_overrides;
-  FlatHashMap<camera_t, const Camera*> reconstruction_overrides;
+  FlatHashSet<std::pair<camera_t, camera_t>, PairHash>
+      reconstruction_override_targets;
 
   for (const RigConfig& config : configs) {
     Rig rig;
@@ -395,10 +396,8 @@ void ApplyRigConfig(const std::vector<RigConfig>& configs,
             const Image* reconstruction_image =
                 FindImageByName(image_name_to_image, image.Name());
             if (reconstruction_image != nullptr) {
-              StageReconstructionCameraOverride(
-                  reconstruction_image->CameraId(),
-                  *config_camera.camera,
-                  reconstruction_overrides);
+              reconstruction_override_targets.emplace(
+                  image.CameraId(), reconstruction_image->CameraId());
             }
           }
         }
@@ -498,13 +497,22 @@ void ApplyRigConfig(const std::vector<RigConfig>& configs,
   for (const CameraUpdate& update : database_cameras) {
     THROW_CHECK(database.ExistsCamera(update.camera.camera_id))
         << "Cannot update a camera absent from the database";
-    THROW_CHECK_EQ(update.camera.params.size(),
-                   CameraModelNumParams(update.camera.model_id))
-        << "Invalid camera parameter count";
+    THROW_CHECK(update.camera.VerifyParams()) << "Invalid camera parameters";
     THROW_CHECK_NE(update.camera.source, CameraSource::BEST)
         << "Camera source cannot be BEST when updating database.";
   }
+  FlatHashMap<camera_t, const Camera*> reconstruction_overrides;
   if (reconstruction != nullptr) {
+    // Resolve each database camera's final override before checking for
+    // conflicts between distinct database cameras in the reconstruction.
+    for (const auto& [database_camera_id, reconstruction_camera_id] :
+         reconstruction_override_targets) {
+      StageReconstructionCameraOverride(
+          reconstruction_camera_id,
+          *database_overrides.at(database_camera_id),
+          reconstruction_overrides);
+    }
+
     // Validate the grouping before changing the database.
     ComputeReconstructionRigsAndFrames(
         rigs, frames, images, *reconstruction, image_name_to_image);

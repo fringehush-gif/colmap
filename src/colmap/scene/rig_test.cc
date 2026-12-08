@@ -9,7 +9,9 @@
 #include "colmap/util/testing.h"
 
 #include <fstream>
+#include <limits>
 #include <locale>
+#include <tuple>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -323,17 +325,11 @@ TEST(ApplyRigConfig, WithDifferingDatabaseAndReconstructionIds) {
   EXPECT_EQ(database->ReadCamera(2), camera2.camera);
 }
 
-enum class SharedIntrinsicsCase {
-  kExplicitFirst,
-  kExplicitLast,
-  kInferredFirst,
-  kInferredLast,
-};
-
 class ApplyRigConfigSharedCamera
-    : public ::testing::TestWithParam<SharedIntrinsicsCase> {};
+    : public ::testing::TestWithParam<std::tuple<bool, bool>> {};
 
 TEST_P(ApplyRigConfigSharedCamera, PreservesIntrinsics) {
+  const auto [left_explicit, left_first] = GetParam();
   auto database = Database::Open(kInMemorySqliteDatabasePath);
   Reconstruction reconstruction;
   const auto make_camera = [](camera_t id, double focal) {
@@ -360,8 +356,6 @@ TEST_P(ApplyRigConfigSharedCamera, PreservesIntrinsics) {
   };
   add_image(1, "ref_1", 1, 10);
   add_image(2, "ref_2", 1, 10);
-  const bool left_first = GetParam() == SharedIntrinsicsCase::kExplicitFirst ||
-                          GetParam() == SharedIntrinsicsCase::kInferredFirst;
   add_image(3, left_first ? "left_1" : "left_2", 2, 20);
   add_image(4, left_first ? "right_2" : "right_1", 3, 20);
 
@@ -370,9 +364,6 @@ TEST_P(ApplyRigConfigSharedCamera, PreservesIntrinsics) {
   config.cameras[0].image_prefix = "ref_";
   config.cameras[0].ref_sensor = true;
   config.cameras[1].image_prefix = "left_";
-  const bool left_explicit =
-      GetParam() == SharedIntrinsicsCase::kExplicitFirst ||
-      GetParam() == SharedIntrinsicsCase::kExplicitLast;
   if (left_explicit) {
     config.cameras[1].camera = make_camera(2, 200);
   }
@@ -387,15 +378,16 @@ TEST_P(ApplyRigConfigSharedCamera, PreservesIntrinsics) {
                    left_explicit ? 100 : 300);
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    ,
-    ApplyRigConfigSharedCamera,
-    ::testing::Values(SharedIntrinsicsCase::kExplicitFirst,
-                      SharedIntrinsicsCase::kExplicitLast,
-                      SharedIntrinsicsCase::kInferredFirst,
-                      SharedIntrinsicsCase::kInferredLast));
+INSTANTIATE_TEST_SUITE_P(,
+                         ApplyRigConfigSharedCamera,
+                         ::testing::Combine(::testing::Values(true, false),
+                                            ::testing::Values(true, false)));
 
-TEST(ApplyRigConfig, KeepsExplicitIntrinsicsForReusedDatabaseCamera) {
+class ApplyRigConfigReusedDatabaseCamera
+    : public ::testing::TestWithParam<std::tuple<bool, bool>> {};
+
+TEST_P(ApplyRigConfigReusedDatabaseCamera, KeepsLastExplicitIntrinsics) {
+  const auto [second_explicit, reverse_order] = GetParam();
   auto database = Database::Open(kInMemorySqliteDatabasePath);
   Reconstruction reconstruction;
   for (const camera_t id : {1, 2}) {
@@ -424,13 +416,28 @@ TEST(ApplyRigConfig, KeepsExplicitIntrinsicsForReusedDatabaseCamera) {
   configs[1].cameras.resize(2);
   configs[1].cameras[0].ref_sensor = true;
   configs[1].cameras[0].image_prefix = "anchor_";
-  configs[1].cameras[1].image_prefix = "second_";
+  auto& second = configs[1].cameras[1];
+  second.image_prefix = "second_";
+  if (second_explicit) {
+    second.camera = reconstruction.Camera(1);
+    second.camera->params[0] = 200;
+  }
+  if (reverse_order) {
+    std::swap(configs[0], configs[1]);
+  }
 
   ApplyRigConfig(configs, *database, &reconstruction);
   EXPECT_EQ(reconstruction.NumRegFrames(), 2);
-  EXPECT_DOUBLE_EQ(database->ReadCamera(1).FocalLength(), 300);
-  EXPECT_DOUBLE_EQ(reconstruction.Camera(1).FocalLength(), 300);
+  const double expected_focal = second_explicit && !reverse_order ? 200 : 300;
+  EXPECT_DOUBLE_EQ(database->ReadCamera(1).FocalLength(), expected_focal);
+  EXPECT_DOUBLE_EQ(reconstruction.Camera(1).FocalLength(), expected_focal);
 }
+
+INSTANTIATE_TEST_SUITE_P(,
+                         ApplyRigConfigReusedDatabaseCamera,
+                         ::testing::Values(std::make_tuple(false, false),
+                                           std::make_tuple(true, false),
+                                           std::make_tuple(true, true)));
 
 TEST(ApplyRigConfig, WithPartialReconstruction) {
   auto database = Database::Open(kInMemorySqliteDatabasePath);
@@ -542,6 +549,47 @@ TEST(ApplyRigConfig, RejectsCameraSharedBetweenSensors) {
   EXPECT_EQ(database->ReadAllFrames(), frames);
   EXPECT_EQ(database->ReadAllCameras(), cameras);
   EXPECT_EQ(reconstruction.Cameras(), reconstruction_cameras);
+}
+
+TEST(ApplyRigConfig, RejectsNonfiniteCameraIntrinsicsBeforeWriting) {
+  auto database = Database::Open(kInMemorySqliteDatabasePath);
+  Reconstruction reconstruction;
+  CreateTestData(/*num_frames=*/1,
+                 /*num_cameras_per_rig=*/1,
+                 database.get(),
+                 &reconstruction);
+  const auto image = database->ReadAllImages().at(0);
+  const auto& reconstruction_image = reconstruction.Image(image.ImageId());
+  const auto frame_id = reconstruction_image.FrameId();
+  const auto rig_id = reconstruction.Frame(frame_id).RigId();
+  const auto reconstruction_camera =
+      reconstruction.Camera(reconstruction_image.CameraId());
+
+  RigConfig config;
+  auto& override = config.cameras.emplace_back();
+  override.image_prefix = "camera0_";
+  override.ref_sensor = true;
+  override.camera = reconstruction_camera;
+  override.camera->source = CameraSource::USER;
+  override.camera->params[0] = std::numeric_limits<double>::quiet_NaN();
+
+  const auto rigs = database->ReadAllRigs();
+  const auto frames = database->ReadAllFrames();
+  const auto cameras = database->ReadAllCameras();
+  try {
+    ApplyRigConfig({config}, *database, &reconstruction);
+    ADD_FAILURE() << "Expected ApplyRigConfig to throw";
+  } catch (const std::exception& e) {
+    EXPECT_THAT(e.what(), testing::HasSubstr("Invalid camera parameters"));
+  }
+  EXPECT_EQ(database->ReadAllRigs(), rigs);
+  EXPECT_EQ(database->ReadAllFrames(), frames);
+  EXPECT_EQ(database->ReadAllCameras(), cameras);
+  const auto actual_frame_id = reconstruction.Image(image.ImageId()).FrameId();
+  EXPECT_EQ(actual_frame_id, frame_id);
+  EXPECT_EQ(reconstruction.Frame(actual_frame_id).RigId(), rig_id);
+  EXPECT_EQ(reconstruction.Camera(reconstruction_camera.camera_id),
+            reconstruction_camera);
 }
 
 TEST(ApplyRigConfig, RejectsUnmatchedReconstructionImageBeforeWriting) {
