@@ -316,13 +316,14 @@ void UndistortImage(const UndistortCameraOptions& options,
       Bitmap cropped(static_cast<int>(undistorted_camera->width),
                      static_cast<int>(undistorted_camera->height),
                      distorted_bitmap.IsRGB());
-      const int row_bytes = cropped.Pitch();
-      const int source_pitch = distorted_bitmap.Pitch();
+      const size_t pixel_bytes = distorted_bitmap.Channels();
+      const size_t row_bytes = undistorted_camera->width * pixel_bytes;
+      const size_t source_pitch = distorted_camera.width * pixel_bytes;
       const uint8_t* source = distorted_bitmap.RowMajorData().data() +
                               roi.min_y * source_pitch +
-                              roi.min_x * (distorted_bitmap.BitsPerPixel() / 8);
+                              roi.min_x * pixel_bytes;
       uint8_t* target = cropped.RowMajorData().data();
-      for (int y = 0; y < cropped.Height(); ++y) {
+      for (size_t y = 0; y < undistorted_camera->height; ++y) {
         std::copy_n(
             source + y * source_pitch, row_bytes, target + y * row_bytes);
       }
