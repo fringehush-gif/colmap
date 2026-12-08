@@ -300,6 +300,38 @@ TEST(UndistortImage, PinholeCropPreservesLinearColor) {
   EXPECT_EQ(reloaded.RowMajorData().front(), 128);
 }
 
+TEST(UndistortCamera, NeutralCropHonorsConstraints) {
+  const Camera camera =
+      Camera::CreateFromModelId(1, CameraModelId::kSimpleRadial, 16, 16, 16);
+  UndistortCameraOptions options;
+  options.roi_min_x = options.roi_min_y = 0.25;
+  options.roi_max_x = options.roi_max_y = 0.75;
+  options.min_scale = options.max_scale = 0.5;
+  EXPECT_EQ(UndistortCamera(options, camera).width, 4);
+  options.min_scale = options.max_scale = 2.0;
+  EXPECT_EQ(UndistortCamera(options, camera).width, 16);
+
+  // The size limit can restore the ROI dimensions without restoring its focal.
+  options.max_image_size = 8;
+  Bitmap source(16, 16, /*as_rgb=*/false);
+  source.Fill(BitmapColor<uint8_t>(0));
+  source.SetPixel(6, 6, BitmapColor<uint8_t>(255));
+  Bitmap output;
+  Camera output_camera;
+  UndistortImage(options, source, camera, &output, &output_camera);
+  ASSERT_EQ(output.Width(), 8);
+  EXPECT_EQ(output_camera.FocalLengthX(), 8.0);
+  Bitmap expected;
+  WarpImageBetweenCameras(
+      options.warp_options, camera, output_camera, source, &expected);
+  EXPECT_EQ(output.RowMajorData(), expected.RowMajorData());
+
+  options.max_image_size = -1;
+  options.min_scale = options.max_scale = 1.0;
+  options.max_cam_point_norm = 0.0;
+  EXPECT_THROW(UndistortCamera(options, camera), std::invalid_argument);
+}
+
 TEST(UndistortCamera, NoBlankPixels) {
   UndistortCameraOptions options;
   options.blank_pixels = 0;
@@ -341,8 +373,6 @@ TEST(UndistortCamera, NoBlankPixels) {
 }
 
 TEST(UndistortImage, PinholeCropPreservesPixels) {
-  const Camera camera =
-      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 16, 16, 16);
   Bitmap source(16, 16, /*as_rgb=*/false);
   for (int y = 0; y < source.Height(); ++y) {
     for (int x = 0; x < source.Width(); ++x) {
@@ -351,17 +381,26 @@ TEST(UndistortImage, PinholeCropPreservesPixels) {
     }
   }
 
-  // The smaller crop also exercises the usual warp-then-resize path on stock.
-  for (const int offset : {4, 12}) {
-    UndistortCameraOptions options;
-    options.roi_min_x = options.roi_min_y = offset / 16.0;
-    Bitmap output;
-    Camera output_camera;
-    UndistortImage(options, source, camera, &output, &output_camera);
+  for (const CameraModelId model_id : {CameraModelId::kPinhole,
+                                       CameraModelId::kSimpleRadial,
+                                       CameraModelId::kEUCM}) {
+    Camera camera = Camera::CreateFromModelId(1, model_id, 16, 16, 16);
+    SCOPED_TRACE(camera.ModelName());
+    if (model_id == CameraModelId::kEUCM) {
+      camera.params[4] = 0.0;
+      camera.params[5] = 1.3;
+    }
+    for (const int offset : {4, 12}) {
+      UndistortCameraOptions options;
+      options.roi_min_x = options.roi_min_y = offset / 16.0;
+      Bitmap output;
+      Camera output_camera;
+      UndistortImage(options, source, camera, &output, &output_camera);
 
-    Bitmap expected = source.Clone();
-    expected.Crop(offset, offset, 16 - offset, 16 - offset);
-    EXPECT_EQ(output.RowMajorData(), expected.RowMajorData());
+      Bitmap expected = source.Clone();
+      expected.Crop(offset, offset, 16 - offset, 16 - offset);
+      EXPECT_EQ(output.RowMajorData(), expected.RowMajorData());
+    }
   }
 }
 
