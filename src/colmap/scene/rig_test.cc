@@ -382,7 +382,11 @@ INSTANTIATE_TEST_SUITE_P(,
                          ::testing::Combine(::testing::Values(true, false),
                                             ::testing::Values(true, false)));
 
-TEST(ApplyRigConfig, KeepsExplicitIntrinsicsForReusedDatabaseCamera) {
+class ApplyRigConfigReusedDatabaseCamera
+    : public ::testing::TestWithParam<std::tuple<bool, bool>> {};
+
+TEST_P(ApplyRigConfigReusedDatabaseCamera, KeepsLastExplicitIntrinsics) {
+  const auto [second_explicit, reverse_order] = GetParam();
   auto database = Database::Open(kInMemorySqliteDatabasePath);
   Reconstruction reconstruction;
   for (const camera_t id : {1, 2}) {
@@ -411,13 +415,28 @@ TEST(ApplyRigConfig, KeepsExplicitIntrinsicsForReusedDatabaseCamera) {
   configs[1].cameras.resize(2);
   configs[1].cameras[0].ref_sensor = true;
   configs[1].cameras[0].image_prefix = "anchor_";
-  configs[1].cameras[1].image_prefix = "second_";
+  auto& second = configs[1].cameras[1];
+  second.image_prefix = "second_";
+  if (second_explicit) {
+    second.camera = reconstruction.Camera(1);
+    second.camera->params[0] = 200;
+  }
+  if (reverse_order) {
+    std::swap(configs[0], configs[1]);
+  }
 
   ApplyRigConfig(configs, *database, &reconstruction);
   EXPECT_EQ(reconstruction.NumRegFrames(), 2);
-  EXPECT_DOUBLE_EQ(database->ReadCamera(1).FocalLength(), 300);
-  EXPECT_DOUBLE_EQ(reconstruction.Camera(1).FocalLength(), 300);
+  const double expected_focal = second_explicit && !reverse_order ? 200 : 300;
+  EXPECT_DOUBLE_EQ(database->ReadCamera(1).FocalLength(), expected_focal);
+  EXPECT_DOUBLE_EQ(reconstruction.Camera(1).FocalLength(), expected_focal);
 }
+
+INSTANTIATE_TEST_SUITE_P(,
+                         ApplyRigConfigReusedDatabaseCamera,
+                         ::testing::Values(std::make_tuple(false, false),
+                                           std::make_tuple(true, false),
+                                           std::make_tuple(true, true)));
 
 TEST(ApplyRigConfig, WithPartialReconstruction) {
   auto database = Database::Open(kInMemorySqliteDatabasePath);
