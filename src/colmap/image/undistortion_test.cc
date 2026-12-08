@@ -6,6 +6,7 @@
 #include "colmap/sensor/bitmap.h"
 #include "colmap/util/eigen_matchers.h"
 #include "colmap/util/logging.h"
+#include "colmap/util/testing.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -272,6 +273,63 @@ TEST(UndistortCamera, BlankPixels) {
   }
 
   EXPECT_GT(num_blank_pixels, 0);
+}
+
+TEST(UndistortImage, PinholeCropPreservesLinearColor) {
+  const auto path = CreateTestDir() / "crop.png";
+  Bitmap source(16, 16, /*as_rgb=*/true);
+  source.Fill(BitmapColor<uint8_t>(128, 128, 128));
+  ASSERT_TRUE(source.Write(path));
+
+  Bitmap linear;
+  ASSERT_TRUE(
+      linear.Read(path, /*as_rgb=*/true, /*linearize_colorspace=*/true));
+  ASSERT_NE(linear.RowMajorData().front(), 128);
+  const Camera camera =
+      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 16, 16, 16);
+  UndistortCameraOptions options;
+  options.roi_min_x = options.roi_min_y = 0.25;
+  Bitmap output;
+  Camera output_camera;
+  UndistortImage(options, linear, camera, &output, &output_camera);
+  ASSERT_TRUE(output.Write(path));
+
+  Bitmap reloaded;
+  ASSERT_TRUE(reloaded.Read(path));
+  EXPECT_EQ(reloaded.Width(), 12);
+  EXPECT_EQ(reloaded.RowMajorData().front(), 128);
+}
+
+TEST(UndistortCamera, NeutralCropHonorsConstraints) {
+  const Camera camera =
+      Camera::CreateFromModelId(1, CameraModelId::kSimpleRadial, 16, 16, 16);
+  UndistortCameraOptions options;
+  options.roi_min_x = options.roi_min_y = 0.25;
+  options.roi_max_x = options.roi_max_y = 0.75;
+  options.min_scale = options.max_scale = 0.5;
+  EXPECT_EQ(UndistortCamera(options, camera).width, 4);
+  options.min_scale = options.max_scale = 2.0;
+  EXPECT_EQ(UndistortCamera(options, camera).width, 16);
+
+  // The size limit can restore the ROI dimensions without restoring its focal.
+  options.max_image_size = 8;
+  Bitmap source(16, 16, /*as_rgb=*/false);
+  source.Fill(BitmapColor<uint8_t>(0));
+  source.SetPixel(6, 6, BitmapColor<uint8_t>(255));
+  Bitmap output;
+  Camera output_camera;
+  UndistortImage(options, source, camera, &output, &output_camera);
+  ASSERT_EQ(output.Width(), 8);
+  EXPECT_EQ(output_camera.FocalLengthX(), 8.0);
+  Bitmap expected;
+  WarpImageBetweenCameras(
+      options.warp_options, camera, output_camera, source, &expected);
+  EXPECT_EQ(output.RowMajorData(), expected.RowMajorData());
+
+  options.max_image_size = -1;
+  options.min_scale = options.max_scale = 1.0;
+  options.max_cam_point_norm = 0.0;
+  EXPECT_THROW(UndistortCamera(options, camera), std::invalid_argument);
 }
 
 TEST(UndistortCamera, NoBlankPixels) {

@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <utility>
 
 namespace colmap {
 namespace {
@@ -31,7 +30,12 @@ void RescaleToMaxImageSize(const UndistortCameraOptions& options,
 }
 
 // The neutral parameters make the supported lenses exactly pinhole for a crop.
-bool HasNeutralCropProjection(const Camera& camera) {
+bool SupportsNeutralCrop(const UndistortCameraOptions& options,
+                         const Camera& camera) {
+  if (!(options.min_scale <= 1.0 && options.max_scale >= 1.0 &&
+        options.max_cam_point_norm < 0.0)) {
+    return false;
+  }
   const auto model = camera.model_id;
   if ((model != SimpleRadialCameraModel::model_id &&
        model != EUCMCameraModel::model_id) ||
@@ -146,7 +150,7 @@ Camera UndistortCamera(const UndistortCameraOptions& options,
   // Scale in order to match the boundary of the undistorted image.
   if (camera.model_id != SimplePinholeCameraModel::model_id &&
       camera.model_id != PinholeCameraModel::model_id &&
-      !(roi_enabled && HasNeutralCropProjection(camera))) {
+      !(roi_enabled && SupportsNeutralCrop(options, camera))) {
     // For fisheye camera, CamFromImg returns perspective-normalized coords
     // where |cam_point| = tan(theta). Near theta = pi/2, tan(theta) diverges:
     // border pixels outside the valid fisheye circle (common with off-center
@@ -317,7 +321,7 @@ void UndistortImage(const UndistortCameraOptions& options,
   if (!options.target_camera.has_value() &&
       (model == SimplePinholeCameraModel::model_id ||
        model == PinholeCameraModel::model_id ||
-       HasNeutralCropProjection(distorted_camera)) &&
+       SupportsNeutralCrop(options, distorted_camera)) &&
       (warp.interpolation == Interpolation::kBilinear ||
        warp.interpolation == Interpolation::kNearestNeighbor) &&
       // At 1 or above, a caller can force resampling of smaller images.
@@ -332,22 +336,11 @@ void UndistortImage(const UndistortCameraOptions& options,
         distorted_camera.FocalLengthX() > 0 &&
         distorted_camera.FocalLengthY() > 0) {
       THROW_CHECK_NOTNULL(undistorted_bitmap);
-      Bitmap cropped(static_cast<int>(undistorted_camera->width),
-                     static_cast<int>(undistorted_camera->height),
-                     distorted_bitmap.IsRGB());
-      const size_t pixel_bytes = distorted_bitmap.Channels();
-      const size_t row_bytes = undistorted_camera->width * pixel_bytes;
-      const size_t source_pitch = distorted_camera.width * pixel_bytes;
-      const uint8_t* source = distorted_bitmap.RowMajorData().data() +
-                              roi.min_y * source_pitch +
-                              roi.min_x * pixel_bytes;
-      uint8_t* target = cropped.RowMajorData().data();
-      for (size_t y = 0; y < undistorted_camera->height; ++y) {
-        std::copy_n(
-            source + y * source_pitch, row_bytes, target + y * row_bytes);
-      }
-      distorted_bitmap.CloneMetadata(&cropped);
-      *undistorted_bitmap = std::move(cropped);
+      *undistorted_bitmap = distorted_bitmap.CloneCrop(
+          static_cast<int>(roi.min_x),
+          static_cast<int>(roi.min_y),
+          static_cast<int>(undistorted_camera->width),
+          static_cast<int>(undistorted_camera->height));
       return;
     }
   }
