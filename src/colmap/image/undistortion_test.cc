@@ -314,6 +314,31 @@ TEST(UndistortCamera, NoBlankPixels) {
   }
 }
 
+TEST(UndistortImage, PinholeCropPreservesPixels) {
+  const Camera camera =
+      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 16, 16, 16);
+  Bitmap source(16, 16, /*as_rgb=*/false);
+  for (int y = 0; y < source.Height(); ++y) {
+    for (int x = 0; x < source.Width(); ++x) {
+      source.SetPixel(
+          x, y, BitmapColor<uint8_t>(1 + (37 * x + 71 * y + x * y) % 251));
+    }
+  }
+
+  // The smaller crop also exercises the usual warp-then-resize path on stock.
+  for (const int offset : {4, 12}) {
+    UndistortCameraOptions options;
+    options.roi_min_x = options.roi_min_y = offset / 16.0;
+    Bitmap output;
+    Camera output_camera;
+    UndistortImage(options, source, camera, &output, &output_camera);
+
+    Bitmap expected = source.Clone();
+    expected.Crop(offset, offset, 16 - offset, 16 - offset);
+    EXPECT_EQ(output.RowMajorData(), expected.RowMajorData());
+  }
+}
+
 TEST(UndistortImage, WarpOptions) {
   Camera distorted_camera =
       Camera::CreateFromModelId(1, CameraModelId::kSimpleRadial, 100, 100, 100);

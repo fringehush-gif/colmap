@@ -8,6 +8,7 @@
 #include "colmap/util/hash_containers.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace colmap {
 namespace {
@@ -26,6 +27,29 @@ void RescaleToMaxImageSize(const UndistortCameraOptions& options,
   if (max_image_scale < 1.0) {
     camera->Rescale(max_image_scale);
   }
+}
+
+struct UndistortionRoi {
+  size_t min_x;
+  size_t min_y;
+  size_t max_x;
+  size_t max_y;
+};
+
+UndistortionRoi GetUndistortionRoi(const UndistortCameraOptions& options,
+                                   const Camera& camera) {
+  const auto pixel = [](const double fraction, const size_t extent) {
+    return static_cast<size_t>(
+        std::round(fraction * static_cast<double>(extent)));
+  };
+  const size_t min_x =
+      std::min(pixel(options.roi_min_x, camera.width), camera.width - 1);
+  const size_t min_y =
+      std::min(pixel(options.roi_min_y, camera.height), camera.height - 1);
+  return {min_x,
+          min_y,
+          std::max(pixel(options.roi_max_x, camera.width), min_x + 1),
+          std::max(pixel(options.roi_max_y, camera.height), min_y + 1)};
 }
 
 }  // namespace
@@ -86,25 +110,13 @@ Camera UndistortCamera(const UndistortCameraOptions& options,
   size_t roi_max_x = camera.width;
   size_t roi_max_y = camera.height;
 
-  const bool roi_enabled = options.roi_min_x > 0.0 || options.roi_min_y > 0.0 ||
-                           options.roi_max_x < 1.0 || options.roi_max_y < 1.0;
-
-  if (roi_enabled) {
-    roi_min_x = static_cast<size_t>(
-        std::round(options.roi_min_x * static_cast<double>(camera.width)));
-    roi_min_y = static_cast<size_t>(
-        std::round(options.roi_min_y * static_cast<double>(camera.height)));
-    roi_max_x = static_cast<size_t>(
-        std::round(options.roi_max_x * static_cast<double>(camera.width)));
-    roi_max_y = static_cast<size_t>(
-        std::round(options.roi_max_y * static_cast<double>(camera.height)));
-
-    // Make sure that the roi is valid.
-    roi_min_x = std::min(roi_min_x, camera.width - 1);
-    roi_min_y = std::min(roi_min_y, camera.height - 1);
-    roi_max_x = std::max(roi_max_x, roi_min_x + 1);
-    roi_max_y = std::max(roi_max_y, roi_min_y + 1);
-
+  if (options.roi_min_x > 0.0 || options.roi_min_y > 0.0 ||
+      options.roi_max_x < 1.0 || options.roi_max_y < 1.0) {
+    const auto roi = GetUndistortionRoi(options, camera);
+    roi_min_x = roi.min_x;
+    roi_min_y = roi.min_y;
+    roi_max_x = roi.max_x;
+    roi_max_y = roi.max_y;
     undistorted_camera.width = roi_max_x - roi_min_x;
     undistorted_camera.height = roi_max_y - roi_min_y;
 
@@ -278,6 +290,47 @@ void UndistortImage(const UndistortCameraOptions& options,
   }
 
   *undistorted_camera = UndistortCamera(options, distorted_camera);
+
+  // A unit-scale crop is an integer translation. Copy even the edge pixels,
+  // which bilinear sampling cannot read without an adjacent pixel.
+  const auto& warp = options.warp_options;
+  const auto model = distorted_camera.model_id;
+  using Interpolation = WarpImageOptions::Interpolation;
+  if (!options.target_camera.has_value() &&
+      (model == SimplePinholeCameraModel::model_id ||
+       model == PinholeCameraModel::model_id) &&
+      (warp.interpolation == Interpolation::kBilinear ||
+       warp.interpolation == Interpolation::kNearestNeighbor) &&
+      // At 1 or above, a caller can force resampling of smaller images.
+      warp.direct_warp_min_scale >= 0.0 && warp.direct_warp_min_scale < 1.0 &&
+      distorted_bitmap.Width() > 0 && distorted_bitmap.Height() > 0 &&
+      (undistorted_camera->width < distorted_camera.width ||
+       undistorted_camera->height < distorted_camera.height)) {
+    const auto roi = GetUndistortionRoi(options, distorted_camera);
+    if (undistorted_camera->width == roi.max_x - roi.min_x &&
+        undistorted_camera->height == roi.max_y - roi.min_y &&
+        distorted_camera.VerifyParams() &&
+        distorted_camera.FocalLengthX() > 0 &&
+        distorted_camera.FocalLengthY() > 0) {
+      THROW_CHECK_NOTNULL(undistorted_bitmap);
+      Bitmap cropped(static_cast<int>(undistorted_camera->width),
+                     static_cast<int>(undistorted_camera->height),
+                     distorted_bitmap.IsRGB());
+      const int row_bytes = cropped.Pitch();
+      const int source_pitch = distorted_bitmap.Pitch();
+      const uint8_t* source = distorted_bitmap.RowMajorData().data() +
+                              roi.min_y * source_pitch +
+                              roi.min_x * (distorted_bitmap.BitsPerPixel() / 8);
+      uint8_t* target = cropped.RowMajorData().data();
+      for (int y = 0; y < cropped.Height(); ++y) {
+        std::copy_n(
+            source + y * source_pitch, row_bytes, target + y * row_bytes);
+      }
+      distorted_bitmap.CloneMetadata(&cropped);
+      *undistorted_bitmap = std::move(cropped);
+      return;
+    }
+  }
 
   WarpImageBetweenCameras(options.warp_options,
                           distorted_camera,
