@@ -6,6 +6,7 @@
 #include "colmap/sensor/bitmap.h"
 #include "colmap/util/eigen_matchers.h"
 #include "colmap/util/logging.h"
+#include "colmap/util/testing.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -272,6 +273,31 @@ TEST(UndistortCamera, BlankPixels) {
   }
 
   EXPECT_GT(num_blank_pixels, 0);
+}
+
+TEST(UndistortImage, PinholeCropPreservesLinearColor) {
+  const auto path = CreateTestDir() / "crop.png";
+  Bitmap source(16, 16, /*as_rgb=*/true);
+  source.Fill(BitmapColor<uint8_t>(128, 128, 128));
+  ASSERT_TRUE(source.Write(path));
+
+  Bitmap linear;
+  ASSERT_TRUE(
+      linear.Read(path, /*as_rgb=*/true, /*linearize_colorspace=*/true));
+  ASSERT_NE(linear.RowMajorData().front(), 128);
+  const Camera camera =
+      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 16, 16, 16);
+  UndistortCameraOptions options;
+  options.roi_min_x = options.roi_min_y = 0.25;
+  Bitmap output;
+  Camera output_camera;
+  UndistortImage(options, linear, camera, &output, &output_camera);
+  ASSERT_TRUE(output.Write(path));
+
+  Bitmap reloaded;
+  ASSERT_TRUE(reloaded.Read(path));
+  EXPECT_EQ(reloaded.Width(), 12);
+  EXPECT_EQ(reloaded.RowMajorData().front(), 128);
 }
 
 TEST(UndistortCamera, NoBlankPixels) {

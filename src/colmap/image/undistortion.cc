@@ -8,7 +8,6 @@
 #include "colmap/util/hash_containers.h"
 
 #include <algorithm>
-#include <utility>
 
 namespace colmap {
 namespace {
@@ -313,22 +312,11 @@ void UndistortImage(const UndistortCameraOptions& options,
         distorted_camera.FocalLengthX() > 0 &&
         distorted_camera.FocalLengthY() > 0) {
       THROW_CHECK_NOTNULL(undistorted_bitmap);
-      Bitmap cropped(static_cast<int>(undistorted_camera->width),
-                     static_cast<int>(undistorted_camera->height),
-                     distorted_bitmap.IsRGB());
-      const size_t pixel_bytes = distorted_bitmap.Channels();
-      const size_t row_bytes = undistorted_camera->width * pixel_bytes;
-      const size_t source_pitch = distorted_camera.width * pixel_bytes;
-      const uint8_t* source = distorted_bitmap.RowMajorData().data() +
-                              roi.min_y * source_pitch +
-                              roi.min_x * pixel_bytes;
-      uint8_t* target = cropped.RowMajorData().data();
-      for (size_t y = 0; y < undistorted_camera->height; ++y) {
-        std::copy_n(
-            source + y * source_pitch, row_bytes, target + y * row_bytes);
-      }
-      distorted_bitmap.CloneMetadata(&cropped);
-      *undistorted_bitmap = std::move(cropped);
+      *undistorted_bitmap = distorted_bitmap.CloneCrop(
+          static_cast<int>(roi.min_x),
+          static_cast<int>(roi.min_y),
+          static_cast<int>(undistorted_camera->width),
+          static_cast<int>(undistorted_camera->height));
       return;
     }
   }
