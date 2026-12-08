@@ -64,7 +64,10 @@ ObservationManager::ObservationManager(
         const auto corr_range =
             correspondence_graph_->FindCorrespondences(image_id, point2D_idx);
         for (const auto* corr = corr_range.beg; corr < corr_range.end; ++corr) {
-          image_stats_[corr->image_id].num_visible_correspondences += 1;
+          if (const auto it = image_stats_.find(corr->image_id);
+              it != image_stats_.end()) {
+            it->second.num_visible_correspondences += 1;
+          }
         }
       }
     }
@@ -622,7 +625,11 @@ void ObservationManager::RegisterFrame(const frame_t frame_id) {
         const auto corr_range =
             correspondence_graph_->FindCorrespondences(data_id.id, point2D_idx);
         for (const auto* corr = corr_range.beg; corr < corr_range.end; ++corr) {
-          image_stats_[corr->image_id].num_visible_correspondences += 1;
+          // A streaming caller can add this image to the manager later.
+          if (const auto it = image_stats_.find(corr->image_id);
+              it != image_stats_.end()) {
+            it->second.num_visible_correspondences += 1;
+          }
         }
       }
     }
@@ -640,7 +647,11 @@ void ObservationManager::DeRegisterFrame(const frame_t frame_id) {
         const auto corr_range =
             correspondence_graph_->FindCorrespondences(data_id.id, point2D_idx);
         for (const auto* corr = corr_range.beg; corr < corr_range.end; ++corr) {
-          auto& stats = image_stats_[corr->image_id];
+          const auto it = image_stats_.find(corr->image_id);
+          if (it == image_stats_.end()) {
+            continue;
+          }
+          auto& stats = it->second;
           THROW_CHECK_GT(stats.num_visible_correspondences, 0)
               << "Visible correspondences underflow for image "
               << corr->image_id << " when deregistering frame " << frame_id;
