@@ -1057,16 +1057,6 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
 
     matches->clear();
 
-    std::shared_ptr<FeatureDescriptorIndex> index1;
-    std::shared_ptr<FeatureDescriptorIndex> index2;
-    if (!options_.sift->cpu_brute_force_matcher) {
-      auto get_index = [this](const Image& image) {
-        return options_.sift->cpu_descriptor_index_cache->Get(image.image_id);
-      };
-      index1 = index_cache_.GetOrCreate(image1, get_index);
-      index2 = index_cache_.GetOrCreate(image2, get_index);
-    }
-
     if (image1.descriptors->data.rows() == 0 ||
         image2.descriptors->data.rows() == 0) {
       return;
@@ -1085,6 +1075,14 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
                                 matches);
       return;
     }
+
+    const auto get_index = [this](const Image& image) {
+      return options_.sift->cpu_descriptor_index_cache->Get(image.image_id);
+    };
+    const auto index1 = options_.sift->cross_check
+                            ? index_cache_.GetOrCreate(image1, get_index)
+                            : nullptr;
+    const auto index2 = index_cache_.GetOrCreate(image2, get_index);
 
     Eigen::RowMajorMatrixXi indices_1to2;
     Eigen::RowMajorMatrixXf l2_dists_1to2;
