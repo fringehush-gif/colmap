@@ -146,6 +146,9 @@ class Bitmap {
   // image bounds. Cropping to the full image is a no-op.
   void Crop(int left, int top, int width, int height);
 
+  // Copy just the crop, preserving the source metadata and colorspace.
+  Bitmap CloneCrop(int left, int top, int width, int height) const;
+
   // Clone the image to a new bitmap object.
   Bitmap Clone() const;
   Bitmap CloneAsGrey() const;
@@ -174,6 +177,11 @@ class Bitmap {
   };
 
  private:
+  std::vector<uint8_t> CopyCropPixels(int left,
+                                      int top,
+                                      int width,
+                                      int height) const;
+
   // Replace the image dimensions and pixel data, updating the metadata
   // accordingly. The channel count is preserved.
   void SetImageData(int width, int height, std::vector<uint8_t>&& data);

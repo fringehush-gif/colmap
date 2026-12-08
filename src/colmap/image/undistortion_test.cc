@@ -6,6 +6,7 @@
 #include "colmap/sensor/bitmap.h"
 #include "colmap/util/eigen_matchers.h"
 #include "colmap/util/logging.h"
+#include "colmap/util/testing.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -274,6 +275,31 @@ TEST(UndistortCamera, BlankPixels) {
   EXPECT_GT(num_blank_pixels, 0);
 }
 
+TEST(UndistortImage, PinholeCropPreservesLinearColor) {
+  const auto path = CreateTestDir() / "crop.png";
+  Bitmap source(16, 16, /*as_rgb=*/true);
+  source.Fill(BitmapColor<uint8_t>(128, 128, 128));
+  ASSERT_TRUE(source.Write(path));
+
+  Bitmap linear;
+  ASSERT_TRUE(
+      linear.Read(path, /*as_rgb=*/true, /*linearize_colorspace=*/true));
+  ASSERT_NE(linear.RowMajorData().front(), 128);
+  const Camera camera =
+      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 16, 16, 16);
+  UndistortCameraOptions options;
+  options.roi_min_x = options.roi_min_y = 0.25;
+  Bitmap output;
+  Camera output_camera;
+  UndistortImage(options, linear, camera, &output, &output_camera);
+  ASSERT_TRUE(output.Write(path));
+
+  Bitmap reloaded;
+  ASSERT_TRUE(reloaded.Read(path));
+  EXPECT_EQ(reloaded.Width(), 12);
+  EXPECT_EQ(reloaded.RowMajorData().front(), 128);
+}
+
 TEST(UndistortCamera, NoBlankPixels) {
   UndistortCameraOptions options;
   options.blank_pixels = 0;
@@ -311,6 +337,31 @@ TEST(UndistortCamera, NoBlankPixels) {
       ASSERT_NE(color->g, 0);
       ASSERT_NE(color->b, 0);
     }
+  }
+}
+
+TEST(UndistortImage, PinholeCropPreservesPixels) {
+  const Camera camera =
+      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 16, 16, 16);
+  Bitmap source(16, 16, /*as_rgb=*/false);
+  for (int y = 0; y < source.Height(); ++y) {
+    for (int x = 0; x < source.Width(); ++x) {
+      source.SetPixel(
+          x, y, BitmapColor<uint8_t>(1 + (37 * x + 71 * y + x * y) % 251));
+    }
+  }
+
+  // The smaller crop also exercises the usual warp-then-resize path on stock.
+  for (const int offset : {4, 12}) {
+    UndistortCameraOptions options;
+    options.roi_min_x = options.roi_min_y = offset / 16.0;
+    Bitmap output;
+    Camera output_camera;
+    UndistortImage(options, source, camera, &output, &output_camera);
+
+    Bitmap expected = source.Clone();
+    expected.Crop(offset, offset, 16 - offset, 16 - offset);
+    EXPECT_EQ(output.RowMajorData(), expected.RowMajorData());
   }
 }
 

@@ -664,26 +664,49 @@ void Bitmap::Crop(const int left,
                   const int top,
                   const int width,
                   const int height) {
+  if (left == 0 && top == 0 && width > 0 && height > 0 && width == width_ &&
+      height == height_) {
+    return;
+  }
+  SetImageData(width, height, CopyCropPixels(left, top, width, height));
+}
+
+Bitmap Bitmap::CloneCrop(const int left,
+                         const int top,
+                         const int width,
+                         const int height) const {
+  auto pixels = CopyCropPixels(left, top, width, height);
+  Bitmap cropped;
+  cropped.channels_ = channels_;
+  cropped.linear_colorspace_ = linear_colorspace_;
+  CloneMetadata(&cropped);
+  cropped.SetImageData(width, height, std::move(pixels));
+  return cropped;
+}
+
+std::vector<uint8_t> Bitmap::CopyCropPixels(const int left,
+                                            const int top,
+                                            const int width,
+                                            const int height) const {
   THROW_CHECK_GE(left, 0);
   THROW_CHECK_GE(top, 0);
   THROW_CHECK_GT(width, 0);
   THROW_CHECK_GT(height, 0);
-  THROW_CHECK_LE(left + width, width_);
-  THROW_CHECK_LE(top + height, height_);
-  if (left == 0 && top == 0 && width == width_ && height == height_) {
-    return;
-  }
+  THROW_CHECK_LE(left, width_);
+  THROW_CHECK_LE(top, height_);
+  THROW_CHECK_LE(width, width_ - left);
+  THROW_CHECK_LE(height, height_ - top);
 
-  std::vector<uint8_t> cropped(width * height * channels_);
-  const int src_pitch = Pitch();
-  const int dst_pitch = width * channels_;
-  for (int y = 0; y < height; ++y) {
+  const size_t src_pitch = static_cast<size_t>(width_) * channels_;
+  const size_t dst_pitch = static_cast<size_t>(width) * channels_;
+  std::vector<uint8_t> cropped(dst_pitch * height);
+  for (size_t y = 0; y < static_cast<size_t>(height); ++y) {
     std::memcpy(cropped.data() + y * dst_pitch,
-                data_.data() + (top + y) * src_pitch + left * channels_,
+                data_.data() + (top + y) * src_pitch +
+                    static_cast<size_t>(left) * channels_,
                 dst_pitch);
   }
-
-  SetImageData(width, height, std::move(cropped));
+  return cropped;
 }
 
 Bitmap Bitmap::Clone() const { return *this; }
