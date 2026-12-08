@@ -587,18 +587,18 @@ void FeatureMatcherController::Match(
     }
 
     const bool exists_matches = cache_->ExistsMatches(image_id1, image_id2);
-    const bool exists_two_view_geometry =
-        cache_->ExistsTwoViewGeometry(image_id1, image_id2);
-
-    if (exists_matches && exists_two_view_geometry) {
-      continue;
-    }
-
     // Without geometric verification, no two-view geometry is ever stored, so
     // existing matches are all there is to compute for the pair. Pushing it to
     // the verifier queue below would block forever, because no verifier
     // workers exist in this configuration.
     if (exists_matches && skip_geometric_verification_) {
+      continue;
+    }
+
+    const bool exists_two_view_geometry =
+        cache_->ExistsTwoViewGeometry(image_id1, image_id2);
+
+    if (exists_matches && exists_two_view_geometry) {
       continue;
     }
 
