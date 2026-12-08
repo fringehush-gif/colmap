@@ -315,8 +315,6 @@ TEST(UndistortCamera, NoBlankPixels) {
 }
 
 TEST(UndistortImage, PinholeCropPreservesPixels) {
-  const Camera camera =
-      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 16, 16, 16);
   Bitmap source(16, 16, /*as_rgb=*/false);
   for (int y = 0; y < source.Height(); ++y) {
     for (int x = 0; x < source.Width(); ++x) {
@@ -325,17 +323,26 @@ TEST(UndistortImage, PinholeCropPreservesPixels) {
     }
   }
 
-  // The smaller crop also exercises the usual warp-then-resize path on stock.
-  for (const int offset : {4, 12}) {
-    UndistortCameraOptions options;
-    options.roi_min_x = options.roi_min_y = offset / 16.0;
-    Bitmap output;
-    Camera output_camera;
-    UndistortImage(options, source, camera, &output, &output_camera);
+  for (const CameraModelId model_id : {CameraModelId::kPinhole,
+                                       CameraModelId::kSimpleRadial,
+                                       CameraModelId::kEUCM}) {
+    Camera camera = Camera::CreateFromModelId(1, model_id, 16, 16, 16);
+    SCOPED_TRACE(camera.ModelName());
+    if (model_id == CameraModelId::kEUCM) {
+      camera.params[4] = 0.0;
+      camera.params[5] = 1.3;
+    }
+    for (const int offset : {4, 12}) {
+      UndistortCameraOptions options;
+      options.roi_min_x = options.roi_min_y = offset / 16.0;
+      Bitmap output;
+      Camera output_camera;
+      UndistortImage(options, source, camera, &output, &output_camera);
 
-    Bitmap expected = source.Clone();
-    expected.Crop(offset, offset, 16 - offset, 16 - offset);
-    EXPECT_EQ(output.RowMajorData(), expected.RowMajorData());
+      Bitmap expected = source.Clone();
+      expected.Crop(offset, offset, 16 - offset, 16 - offset);
+      EXPECT_EQ(output.RowMajorData(), expected.RowMajorData());
+    }
   }
 }
 

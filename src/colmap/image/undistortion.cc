@@ -8,6 +8,7 @@
 #include "colmap/util/hash_containers.h"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace colmap {
@@ -27,6 +28,21 @@ void RescaleToMaxImageSize(const UndistortCameraOptions& options,
   if (max_image_scale < 1.0) {
     camera->Rescale(max_image_scale);
   }
+}
+
+// The neutral parameters make the supported lenses exactly pinhole for a crop.
+bool HasNeutralCropProjection(const Camera& camera) {
+  const auto model = camera.model_id;
+  if ((model != SimpleRadialCameraModel::model_id &&
+       model != EUCMCameraModel::model_id) ||
+      !camera.VerifyParams()) {
+    return false;
+  }
+  if (model == SimpleRadialCameraModel::model_id) {
+    return camera.params[3] == 0.0;
+  }
+  return camera.params[4] == 0.0 && camera.params[5] > 0.0 &&
+         std::isfinite(camera.params[5]);
 }
 
 struct UndistortionRoi {
@@ -110,8 +126,9 @@ Camera UndistortCamera(const UndistortCameraOptions& options,
   size_t roi_max_x = camera.width;
   size_t roi_max_y = camera.height;
 
-  if (options.roi_min_x > 0.0 || options.roi_min_y > 0.0 ||
-      options.roi_max_x < 1.0 || options.roi_max_y < 1.0) {
+  const bool roi_enabled = options.roi_min_x > 0.0 || options.roi_min_y > 0.0 ||
+                           options.roi_max_x < 1.0 || options.roi_max_y < 1.0;
+  if (roi_enabled) {
     const auto roi = GetUndistortionRoi(options, camera);
     roi_min_x = roi.min_x;
     roi_min_y = roi.min_y;
@@ -128,7 +145,8 @@ Camera UndistortCamera(const UndistortCameraOptions& options,
 
   // Scale in order to match the boundary of the undistorted image.
   if (camera.model_id != SimplePinholeCameraModel::model_id &&
-      camera.model_id != PinholeCameraModel::model_id) {
+      camera.model_id != PinholeCameraModel::model_id &&
+      !(roi_enabled && HasNeutralCropProjection(camera))) {
     // For fisheye camera, CamFromImg returns perspective-normalized coords
     // where |cam_point| = tan(theta). Near theta = pi/2, tan(theta) diverges:
     // border pixels outside the valid fisheye circle (common with off-center
@@ -298,7 +316,8 @@ void UndistortImage(const UndistortCameraOptions& options,
   using Interpolation = WarpImageOptions::Interpolation;
   if (!options.target_camera.has_value() &&
       (model == SimplePinholeCameraModel::model_id ||
-       model == PinholeCameraModel::model_id) &&
+       model == PinholeCameraModel::model_id ||
+       HasNeutralCropProjection(distorted_camera)) &&
       (warp.interpolation == Interpolation::kBilinear ||
        warp.interpolation == Interpolation::kNearestNeighbor) &&
       // At 1 or above, a caller can force resampling of smaller images.
