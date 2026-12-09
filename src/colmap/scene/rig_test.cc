@@ -312,6 +312,24 @@ TEST(ApplyRigConfig, WithDifferingDatabaseAndReconstructionIds) {
   camera2.camera->source = CameraSource::USER;
   const Camera unchanged_camera = differing_reconstruction.Camera(2);
 
+  const auto rigs = database->ReadAllRigs();
+  const auto frames = database->ReadAllFrames();
+  const auto cameras = database->ReadAllCameras();
+  const auto reconstruction_cameras = differing_reconstruction.Cameras();
+  const auto registered_frames = differing_reconstruction.RegFrameIds();
+  const double focal = camera2.camera->params[0];
+  camera2.camera->params[0] = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_THAT(
+      [&] { ApplyRigConfig(configs, *database, &differing_reconstruction); },
+      testing::ThrowsMessage<std::invalid_argument>(
+          testing::HasSubstr("Invalid camera parameters")));
+  EXPECT_EQ(database->ReadAllRigs(), rigs);
+  EXPECT_EQ(database->ReadAllFrames(), frames);
+  EXPECT_EQ(database->ReadAllCameras(), cameras);
+  EXPECT_EQ(differing_reconstruction.Cameras(), reconstruction_cameras);
+  EXPECT_EQ(differing_reconstruction.RegFrameIds(), registered_frames);
+  camera2.camera->params[0] = focal;
+
   ApplyRigConfig(configs, *database, &differing_reconstruction);
   EXPECT_EQ(database->NumRigs(), 1);
   EXPECT_EQ(database->NumFrames(), 5);
@@ -495,7 +513,9 @@ TEST(ApplyRigConfig, WithoutReconstruction) {
   const auto frames = database->ReadAllFrames();
   const double last_param = camera2.camera->params.back();
   camera2.camera->params.pop_back();
-  EXPECT_ANY_THROW(ApplyRigConfig(configs, *database));
+  EXPECT_THAT([&] { ApplyRigConfig(configs, *database); },
+              testing::ThrowsMessage<std::invalid_argument>(
+                  testing::HasSubstr("Invalid camera parameters")));
   ASSERT_EQ(database->ReadAllFrames(), frames);
   camera2.camera->params.push_back(last_param);
 
@@ -539,57 +559,13 @@ TEST(ApplyRigConfig, RejectsCameraSharedBetweenSensors) {
   const auto frames = database->ReadAllFrames();
   const auto cameras = database->ReadAllCameras();
   const auto reconstruction_cameras = reconstruction.Cameras();
-  try {
-    ApplyRigConfig(configs, *database, &reconstruction);
-    ADD_FAILURE() << "Expected ApplyRigConfig to throw";
-  } catch (const std::exception& e) {
-    EXPECT_THAT(e.what(), testing::HasSubstr("share camera"));
-  }
+  EXPECT_THAT([&] { ApplyRigConfig(configs, *database, &reconstruction); },
+              testing::ThrowsMessage<std::invalid_argument>(
+                  testing::HasSubstr("share camera")));
   EXPECT_EQ(database->ReadAllRigs(), rigs);
   EXPECT_EQ(database->ReadAllFrames(), frames);
   EXPECT_EQ(database->ReadAllCameras(), cameras);
   EXPECT_EQ(reconstruction.Cameras(), reconstruction_cameras);
-}
-
-TEST(ApplyRigConfig, RejectsNonfiniteCameraIntrinsicsBeforeWriting) {
-  auto database = Database::Open(kInMemorySqliteDatabasePath);
-  Reconstruction reconstruction;
-  CreateTestData(/*num_frames=*/1,
-                 /*num_cameras_per_rig=*/1,
-                 database.get(),
-                 &reconstruction);
-  const auto image = database->ReadAllImages().at(0);
-  const auto& reconstruction_image = reconstruction.Image(image.ImageId());
-  const auto frame_id = reconstruction_image.FrameId();
-  const auto rig_id = reconstruction.Frame(frame_id).RigId();
-  const auto reconstruction_camera =
-      reconstruction.Camera(reconstruction_image.CameraId());
-
-  RigConfig config;
-  auto& override = config.cameras.emplace_back();
-  override.image_prefix = "camera0_";
-  override.ref_sensor = true;
-  override.camera = reconstruction_camera;
-  override.camera->source = CameraSource::USER;
-  override.camera->params[0] = std::numeric_limits<double>::quiet_NaN();
-
-  const auto rigs = database->ReadAllRigs();
-  const auto frames = database->ReadAllFrames();
-  const auto cameras = database->ReadAllCameras();
-  try {
-    ApplyRigConfig({config}, *database, &reconstruction);
-    ADD_FAILURE() << "Expected ApplyRigConfig to throw";
-  } catch (const std::exception& e) {
-    EXPECT_THAT(e.what(), testing::HasSubstr("Invalid camera parameters"));
-  }
-  EXPECT_EQ(database->ReadAllRigs(), rigs);
-  EXPECT_EQ(database->ReadAllFrames(), frames);
-  EXPECT_EQ(database->ReadAllCameras(), cameras);
-  const auto actual_frame_id = reconstruction.Image(image.ImageId()).FrameId();
-  EXPECT_EQ(actual_frame_id, frame_id);
-  EXPECT_EQ(reconstruction.Frame(actual_frame_id).RigId(), rig_id);
-  EXPECT_EQ(reconstruction.Camera(reconstruction_camera.camera_id),
-            reconstruction_camera);
 }
 
 TEST(ApplyRigConfig, RejectsUnmatchedReconstructionImageBeforeWriting) {
@@ -605,7 +581,10 @@ TEST(ApplyRigConfig, RejectsUnmatchedReconstructionImageBeforeWriting) {
 
   const auto rigs = database->ReadAllRigs();
   const auto frames = database->ReadAllFrames();
-  EXPECT_ANY_THROW(ApplyRigConfig({}, *database, &reconstruction));
+  EXPECT_THAT(
+      [&] { ApplyRigConfig({}, *database, &reconstruction); },
+      testing::ThrowsMessage<std::invalid_argument>(testing::HasSubstr(
+          "Every reconstruction image must have a matching database image")));
   EXPECT_EQ(database->ReadAllRigs(), rigs);
   EXPECT_EQ(database->ReadAllFrames(), frames);
 }
