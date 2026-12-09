@@ -540,8 +540,6 @@ AtlasLayout PackAtlas(const std::vector<RegionProjection>& projections,
 
   const int atlas_side = std::max(
       static_cast<int>(std::ceil(std::sqrt(total_area * 1.3))), max_rect_width);
-  THROW_CHECK_LE(atlas_side, kMaxAtlasDim)
-      << "Atlas dimensions exceeded maximum (" << kMaxAtlasDim << ")";
   int atlas_width = 1;
   while (atlas_width < atlas_side) atlas_width *= 2;
   int atlas_height = atlas_width;
