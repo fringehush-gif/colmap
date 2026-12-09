@@ -144,7 +144,7 @@ TEST_F(VLFeatConvolution, DoubleSupportsAndLayouts) {
 }
 
 template <typename T, int width = 9, int height = 3>
-void CheckWhollyOutsidePadding() {
+void CheckWhollyOutsidePadding(int dispatch = 1) {
   constexpr int src_stride = (width + 15) / 16 * 16;
   alignas(16) std::array<T, height * src_stride> source{};
   for (int x = 0; x < width; ++x) {
@@ -152,7 +152,7 @@ void CheckWhollyOutsidePadding() {
     source[(height - 1) * src_stride + x] = T(x + 1);
   }
   const T filter[] = {T(0.25), T(0.75)};
-  for (const int simd : {1}) {
+  for (const int simd : {dispatch}) {
     vl_set_simd_enabled(simd);
     for (const vl_index begin : {vl_index(-height - 1), vl_index(height + 1)}) {
       for (const unsigned int mode : {VL_PAD_BY_ZERO, VL_PAD_BY_CONTINUITY}) {
@@ -195,6 +195,11 @@ TEST_F(VLFeatConvolution, Sse2WhollyOutsidePaddingUsesEdgeRows) {
   CheckWhollyOutsidePadding<float, 129, 33>();
   CheckWhollyOutsidePadding<double>();
 #endif
+}
+
+TEST_F(VLFeatConvolution, GenericWhollyOutsidePaddingUsesEdgeRows) {
+  CheckWhollyOutsidePadding<float>(0);
+  CheckWhollyOutsidePadding<double>(0);
 }
 
 TEST_F(VLFeatConvolution, ShiftedOverlapKeepsColumnOrder) {
