@@ -64,7 +64,10 @@ ObservationManager::ObservationManager(
         const auto corr_range =
             correspondence_graph_->FindCorrespondences(image_id, point2D_idx);
         for (const auto* corr = corr_range.beg; corr < corr_range.end; ++corr) {
-          image_stats_[corr->image_id].num_visible_correspondences += 1;
+          if (const auto it = image_stats_.find(corr->image_id);
+              it != image_stats_.end()) {
+            it->second.num_visible_correspondences += 1;
+          }
         }
       }
     }
@@ -161,7 +164,12 @@ void ObservationManager::AddImage(const image_t image_id) {
       const auto corr_range =
           correspondence_graph_->FindCorrespondences(image_id, point2D_idx);
       for (const auto* corr = corr_range.beg; corr < corr_range.end; ++corr) {
-        const Image& corr_image = reconstruction_.Image(corr->image_id);
+        const auto corr_image_it =
+            reconstruction_.Images().find(corr->image_id);
+        if (corr_image_it == reconstruction_.Images().end()) {
+          continue;
+        }
+        const Image& corr_image = corr_image_it->second;
         if (corr_image.HasPose()) {
           const Point2D& corr_point2D = corr_image.Point2D(corr->point2D_idx);
           if (corr_point2D.HasPoint3D()) {
@@ -191,12 +199,12 @@ ObservationManager::ImageStat ObservationManager::InitImageStat(
   return image_stat;
 }
 
-void ObservationManager::IncrementCorrespondenceHasPoint3D(
-    const image_t image_id, const point2D_t point2D_idx) {
-  const Image& image = reconstruction_.Image(image_id);
-  const Point2D& point2D = image.Point2D(point2D_idx);
-  ImageStat& stats = image_stats_.at(image_id);
+namespace {
 
+template <typename ImageStat>
+void IncrementVisibility(ImageStat& stats,
+                         const point2D_t point2D_idx,
+                         const Point2D& point2D) {
   stats.num_correspondences_have_point3D[point2D_idx] += 1;
   if (stats.num_correspondences_have_point3D[point2D_idx] == 1) {
     stats.num_visible_points3D += 1;
@@ -206,12 +214,11 @@ void ObservationManager::IncrementCorrespondenceHasPoint3D(
   THROW_CHECK_LE(stats.num_visible_points3D, stats.num_observations);
 }
 
-void ObservationManager::DecrementCorrespondenceHasPoint3D(
-    const image_t image_id, const point2D_t point2D_idx) {
-  const Image& image = reconstruction_.Image(image_id);
-  const Point2D& point2D = image.Point2D(point2D_idx);
-  ImageStat& stats = image_stats_.at(image_id);
-
+template <typename ImageStat>
+void DecrementVisibility(ImageStat& stats,
+                         const image_t image_id,
+                         const point2D_t point2D_idx,
+                         const Point2D& point2D) {
   THROW_CHECK_GT(stats.num_correspondences_have_point3D[point2D_idx], 0)
       << "Correspondence counter underflow for image " << image_id
       << " point2D " << point2D_idx;
@@ -222,6 +229,23 @@ void ObservationManager::DecrementCorrespondenceHasPoint3D(
   }
 
   THROW_CHECK_LE(stats.num_visible_points3D, stats.num_observations);
+}
+
+}  // namespace
+
+void ObservationManager::IncrementCorrespondenceHasPoint3D(
+    const image_t image_id, const point2D_t point2D_idx) {
+  const Image& image = reconstruction_.Image(image_id);
+  const Point2D& point2D = image.Point2D(point2D_idx);
+  IncrementVisibility(image_stats_.at(image_id), point2D_idx, point2D);
+}
+
+void ObservationManager::DecrementCorrespondenceHasPoint3D(
+    const image_t image_id, const point2D_t point2D_idx) {
+  const Image& image = reconstruction_.Image(image_id);
+  const Point2D& point2D = image.Point2D(point2D_idx);
+  DecrementVisibility(
+      image_stats_.at(image_id), image_id, point2D_idx, point2D);
 }
 
 void ObservationManager::SetObservationAsTriangulated(
@@ -240,9 +264,13 @@ void ObservationManager::SetObservationAsTriangulated(
   const auto corr_range =
       correspondence_graph_->FindCorrespondences(image_id, point2D_idx);
   for (const auto* corr = corr_range.beg; corr < corr_range.end; ++corr) {
-    Image& corr_image = reconstruction_.Image(corr->image_id);
-    const Point2D& corr_point2D = corr_image.Point2D(corr->point2D_idx);
-    IncrementCorrespondenceHasPoint3D(corr->image_id, corr->point2D_idx);
+    const auto corr_stats = image_stats_.find(corr->image_id);
+    if (corr_stats == image_stats_.end()) {
+      continue;
+    }
+    const Point2D& corr_point2D =
+        reconstruction_.Image(corr->image_id).Point2D(corr->point2D_idx);
+    IncrementVisibility(corr_stats->second, corr->point2D_idx, corr_point2D);
     // Update number of shared 3D points between image pairs and make sure to
     // only count the correspondences once (not twice forward and backward).
     if (point2D.point3D_id == corr_point2D.point3D_id &&
@@ -271,9 +299,14 @@ void ObservationManager::ResetTriObservations(const image_t image_id,
   const auto corr_range =
       correspondence_graph_->FindCorrespondences(image_id, point2D_idx);
   for (const auto* corr = corr_range.beg; corr < corr_range.end; ++corr) {
-    Image& corr_image = reconstruction_.Image(corr->image_id);
-    const Point2D& corr_point2D = corr_image.Point2D(corr->point2D_idx);
-    DecrementCorrespondenceHasPoint3D(corr->image_id, corr->point2D_idx);
+    const auto corr_stats = image_stats_.find(corr->image_id);
+    if (corr_stats == image_stats_.end()) {
+      continue;
+    }
+    const Point2D& corr_point2D =
+        reconstruction_.Image(corr->image_id).Point2D(corr->point2D_idx);
+    DecrementVisibility(
+        corr_stats->second, corr->image_id, corr->point2D_idx, corr_point2D);
     // Update number of shared 3D points between image pairs and make sure to
     // only count the correspondences once (not twice forward and backward).
     if (point2D.point3D_id == corr_point2D.point3D_id &&
@@ -622,7 +655,11 @@ void ObservationManager::RegisterFrame(const frame_t frame_id) {
         const auto corr_range =
             correspondence_graph_->FindCorrespondences(data_id.id, point2D_idx);
         for (const auto* corr = corr_range.beg; corr < corr_range.end; ++corr) {
-          image_stats_[corr->image_id].num_visible_correspondences += 1;
+          // A streaming caller can add this image to the manager later.
+          if (const auto it = image_stats_.find(corr->image_id);
+              it != image_stats_.end()) {
+            it->second.num_visible_correspondences += 1;
+          }
         }
       }
     }
@@ -640,7 +677,11 @@ void ObservationManager::DeRegisterFrame(const frame_t frame_id) {
         const auto corr_range =
             correspondence_graph_->FindCorrespondences(data_id.id, point2D_idx);
         for (const auto* corr = corr_range.beg; corr < corr_range.end; ++corr) {
-          auto& stats = image_stats_[corr->image_id];
+          const auto it = image_stats_.find(corr->image_id);
+          if (it == image_stats_.end()) {
+            continue;
+          }
+          auto& stats = it->second;
           THROW_CHECK_GT(stats.num_visible_correspondences, 0)
               << "Visible correspondences underflow for image "
               << corr->image_id << " when deregistering frame " << frame_id;
