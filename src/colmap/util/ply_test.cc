@@ -328,10 +328,11 @@ TEST(Ply, ReadHeaderWithTabsAndRepeatedSpaces) {
   const auto path = CreateTestDir() / "whitespace.ply";
   {
     std::ofstream file(path);
-    file << "ply\nformat  ascii\t1.0\nelement\tvertex 3\n"
+    file << "ply\nformat  ascii\t1.0\nelement material 0\nelement\tvertex +3\n"
          << "property\tfloat  x\nproperty float\ty\nproperty  float z\n"
          << "property\tuchar\tred\nproperty uchar green\nproperty uchar blue\n"
-         << "element\tface 1\nproperty list  uchar int vertex_indices\n"
+         << "element edge 0\nelement\tface 1\n"
+         << "property list  uchar int vertex_indices\n"
          << "end_header\n"
          << "0 0 0 10 20 30\n1 0 0 10 20 30\n0 1 0 10 20 30\n3 0 1 2\n";
   }
@@ -347,6 +348,71 @@ TEST(Ply, ReadHeaderWithTabsAndRepeatedSpaces) {
   ASSERT_EQ(mesh.faces.size(), 1);
 }
 
+TEST(Ply, RejectsInvalidHeaders) {
+  const auto path = CreateTestDir() / "invalid_header.ply";
+  constexpr const char* kProperties =
+      "property float x\nproperty float y\nproperty float z\n";
+  const auto ExpectRejected = [&](const char* declarations,
+                                  const char* end = "end_header\n") {
+    SCOPED_TRACE(declarations);
+    std::ofstream(path) << declarations << kProperties << end;
+    EXPECT_ANY_THROW(ReadPly(path));
+    EXPECT_ANY_THROW(ReadPlyMesh(path));
+  };
+
+  ExpectRejected("format ascii 1.0\nelement vertex 0\n");
+  ExpectRejected("ply\nelement vertex 0\n");
+  ExpectRejected("ply\nformat invalid 1.0\nelement vertex 0\n");
+  ExpectRejected("ply\nformat ascii 2.0\nelement vertex 0\n");
+  ExpectRejected("ply\nformat ascii 1.0\nelement vertex 0\n", "");
+  ExpectRejected("ply\nformat ascii 1.0\nformat ascii 1.0\nelement vertex 0\n");
+  ExpectRejected("ply\nformat ascii 1.0\nelement vertex 0garbage\n");
+  ExpectRejected("ply\nformat ascii 1.0\nelement vertex 0\nelement vertex 0\n");
+}
+
+TEST(Ply, RejectsInvalidFaceElements) {
+  const auto path = CreateTestDir() / "invalid_face_element.ply";
+  for (const char* face_declarations :
+       {"element face 0garbage\n", "element face 0\nelement face 0\n"}) {
+    SCOPED_TRACE(face_declarations);
+    std::ofstream(path)
+        << "ply\nformat ascii 1.0\nelement vertex 0\n"
+           "property float x\nproperty float y\nproperty float z\n"
+        << face_declarations << "end_header\n";
+    EXPECT_ANY_THROW(ReadPlyMesh(path));
+  }
+}
+
+TEST(Ply, RejectsPayloadBeforeVertices) {
+  const auto path = CreateTestDir() / "before_vertices.ply";
+  for (const char* preceding_element :
+       {"element point 1\nproperty float x\nproperty float y\n"
+        "property float z\nproperty float w\n",
+        "element face 1\nproperty list uchar int vertex_indices\n"}) {
+    SCOPED_TRACE(preceding_element);
+    std::ofstream(path)
+        << "ply\nformat ascii 1.0\n"
+        << preceding_element
+        << "element vertex 3\nproperty float x\n"
+           "property float y\nproperty float z\nproperty float w\n"
+           "end_header\n3 0 1 2\n0 0 0 1\n1 0 0 1\n3 0 1 2\n";
+    EXPECT_ANY_THROW(ReadPly(path));
+    EXPECT_ANY_THROW(ReadPlyMesh(path));
+  }
+}
+
+TEST(Ply, RejectsIgnoredPayloadBeforeFaces) {
+  const auto path = CreateTestDir() / "before_faces.ply";
+  std::ofstream(path)
+      << "ply\nformat ascii 1.0\nelement vertex 3\n"
+         "property float x\nproperty float y\nproperty float z\n"
+         "element polygon 1\nproperty list uchar int vertices\n"
+         "element face 1\nproperty list uchar int vertex_indices\n"
+         "end_header\n0 0 0\n1 0 0\n0 1 0\n3 2 1 0\n3 0 1 2\n";
+  EXPECT_EQ(ReadPly(path).size(), 3);
+  EXPECT_ANY_THROW(ReadPlyMesh(path));
+}
+
 TEST(Ply, ReadTextZeroVerticesIgnoresFollowingElements) {
   const auto test_file = CreateTestDir() / "empty.ply";
   std::ofstream file(test_file);
@@ -356,6 +422,7 @@ TEST(Ply, ReadTextZeroVerticesIgnoresFollowingElements) {
           "property uchar blue\nend_header\n1 2 3\n";
   file.close();
   EXPECT_TRUE(ReadPly(test_file).empty());
+  EXPECT_TRUE(ReadPlyMesh(test_file).mesh.vertices.empty());
 }
 
 TEST(Ply, ReadTextTruncatedVertices) {
