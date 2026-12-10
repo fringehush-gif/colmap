@@ -18,22 +18,16 @@
 namespace colmap {
 namespace {
 
-// Write a binary PLY mesh with the given vertex properties (e.g. "short x")
-// and triangular faces. The payload callback receives a Write function that
-// encodes one scalar in the file's endianness; it must write exactly
-// num_vertices vertices. Pass explicitly typed values (e.g. int16_t(-300))
-// so that scalars get the intended width. Optional face_uvs contains six
-// texture coordinates per face.
-template <typename WritePayload, typename FaceIndex = int32_t>
-std::filesystem::path WriteBinaryPlyMesh(
+// The callback writes vertex and face data using explicitly typed scalars.
+template <typename WritePayload>
+std::filesystem::path WriteBinaryPlyMeshWithFaceProperties(
     const std::string& file_name,
     const std::string& format,
     size_t num_vertices,
     const std::vector<std::string>& properties,
-    WritePayload&& write_payload,
-    const std::vector<std::array<FaceIndex, 3>>& faces = {},
-    const std::string& face_index_type = "int",
-    const std::vector<float>& face_uvs = {}) {
+    size_t num_faces,
+    const std::vector<std::string>& face_properties,
+    WritePayload&& write_payload) {
   const auto test_file = CreateTestDir() / file_name;
   {
     std::ofstream text_file(test_file);
@@ -43,10 +37,9 @@ std::filesystem::path WriteBinaryPlyMesh(
     for (const auto& property : properties) {
       text_file << "property " << property << "\n";
     }
-    text_file << "element face " << faces.size() << "\n";
-    text_file << "property list uchar " << face_index_type << " vertex_index\n";
-    if (!face_uvs.empty()) {
-      text_file << "property list uchar float texcoord\n";
+    text_file << "element face " << num_faces << "\n";
+    for (const auto& property : face_properties) {
+      text_file << "property " << property << "\n";
     }
     text_file << "end_header\n";
     text_file.close();
@@ -61,20 +54,48 @@ std::filesystem::path WriteBinaryPlyMesh(
                         sizeof(converted));
     };
     write_payload(Write);
-    for (size_t i = 0; i < faces.size(); ++i) {
-      Write(uint8_t(3));
-      for (const FaceIndex idx : faces[i]) {
-        Write(idx);
-      }
-      if (!face_uvs.empty()) {
-        Write(uint8_t(6));
-        for (size_t j = 0; j < 6; ++j) {
-          Write(face_uvs.at(6 * i + j));
-        }
-      }
-    }
   }
   return test_file;
+}
+
+// Write vertices followed by triangular faces with optional UV coordinates.
+template <typename WritePayload, typename FaceIndex = int32_t>
+std::filesystem::path WriteBinaryPlyMesh(
+    const std::string& file_name,
+    const std::string& format,
+    size_t num_vertices,
+    const std::vector<std::string>& properties,
+    WritePayload&& write_payload,
+    const std::vector<std::array<FaceIndex, 3>>& faces = {},
+    const std::string& face_index_type = "int",
+    const std::vector<float>& face_uvs = {}) {
+  std::vector<std::string> face_properties = {"list uchar " + face_index_type +
+                                              " vertex_index"};
+  if (!face_uvs.empty()) {
+    face_properties.emplace_back("list uchar float texcoord");
+  }
+  return WriteBinaryPlyMeshWithFaceProperties(
+      file_name,
+      format,
+      num_vertices,
+      properties,
+      faces.size(),
+      face_properties,
+      [&](const auto& Write) {
+        write_payload(Write);
+        for (size_t i = 0; i < faces.size(); ++i) {
+          Write(uint8_t(3));
+          for (const FaceIndex idx : faces[i]) {
+            Write(idx);
+          }
+          if (!face_uvs.empty()) {
+            Write(uint8_t(6));
+            for (size_t j = 0; j < 6; ++j) {
+              Write(face_uvs.at(6 * i + j));
+            }
+          }
+        }
+      });
 }
 
 // Write an ASCII PLY mesh with the given vertex properties, vertex lines,
@@ -83,7 +104,9 @@ std::filesystem::path WriteTextPlyMesh(
     const std::string& file_name,
     const std::vector<std::string>& properties,
     const std::vector<std::string>& vertex_lines,
-    const std::vector<std::string>& face_lines = {}) {
+    const std::vector<std::string>& face_lines = {},
+    const std::vector<std::string>& face_properties = {
+        "list uchar int vertex_index"}) {
   const auto test_file = CreateTestDir() / file_name;
   std::ofstream file(test_file);
   file << "ply\n";
@@ -93,7 +116,9 @@ std::filesystem::path WriteTextPlyMesh(
     file << "property " << property << "\n";
   }
   file << "element face " << face_lines.size() << "\n";
-  file << "property list uchar int vertex_index\n";
+  for (const auto& property : face_properties) {
+    file << "property " << property << "\n";
+  }
   file << "end_header\n";
   for (const auto& vertex_line : vertex_lines) {
     file << vertex_line << "\n";
@@ -598,6 +623,105 @@ TEST(Ply, RejectTruncatedBinaryTextureCoordinates) {
       }
     }
   }
+}
+
+TEST(Ply, ReadBinaryPlyMeshWithExtraFaceProperties) {
+  PlyTexturedMesh original = CreateTestTexturedMesh();
+  original.texture_file.clear();
+  original.face_uvs.clear();
+  const auto path = WriteBinaryPlyMeshWithFaceProperties(
+      "extra_faces.ply",
+      "binary_little_endian",
+      original.mesh.vertices.size(),
+      {"float x", "float y", "float z"},
+      original.mesh.faces.size(),
+      {"list uchar int vertex_indices",
+       "list uchar int neighbor_indices",
+       "uchar material_index"},
+      [&](const auto& Write) {
+        for (const auto& vertex : original.mesh.vertices) {
+          Write(vertex.x);
+          Write(vertex.y);
+          Write(vertex.z);
+        }
+
+        // If the extra list is mistaken for face 2, its indices are valid but
+        // form a different triangle.
+        for (size_t i = 0; i < original.mesh.faces.size(); ++i) {
+          const auto& face = original.mesh.faces[i];
+          Write(uint8_t(3));
+          Write(static_cast<int32_t>(face.vertex_idx1));
+          Write(static_cast<int32_t>(face.vertex_idx2));
+          Write(static_cast<int32_t>(face.vertex_idx3));
+          Write(uint8_t(i == 0 ? 3 : 2));
+          Write(int32_t(0));
+          Write(int32_t(i == 0 ? 2 : 1));
+          if (i == 0) {
+            Write(int32_t(3));
+          }
+          Write(uint8_t(i == 0 ? 7 : 2));
+        }
+      });
+  VerifyTexturedMesh(ReadPlyMesh(path), original);
+}
+
+TEST(Ply, ReadTextPlyMeshPrefersFirstNamedFaceIndexList) {
+  const auto path = WriteTextPlyMesh("ordered_faces.ply",
+                                     {"float x", "float y", "float z"},
+                                     {"0 0 0", "1 0 0", "0 1 0", "1 1 0"},
+                                     {"3 0 2 3 3 0 1 2 3 1 2 3 7"},
+                                     {"list uchar int neighbor_indices",
+                                      "list uchar int vertex_indices",
+                                      "list uchar int vertex_index",
+                                      "uchar material_index"});
+
+  const auto mesh = ReadPlyMesh(path).mesh;
+  ASSERT_EQ(mesh.faces.size(), 1);
+  EXPECT_EQ(mesh.faces[0].vertex_idx1, 0);
+  EXPECT_EQ(mesh.faces[0].vertex_idx2, 1);
+  EXPECT_EQ(mesh.faces[0].vertex_idx3, 2);
+}
+
+TEST(Ply, ReadBinaryPlyMeshWithTexcoordsBeforeCustomFaceIndices) {
+  PlyTexturedMesh original = CreateTestTexturedMesh();
+  original.texture_file.clear();
+  const auto path = WriteBinaryPlyMeshWithFaceProperties(
+      "ordered_uvs.ply",
+      "binary_big_endian",
+      original.mesh.vertices.size(),
+      {"float x", "float y", "float z"},
+      original.mesh.faces.size(),
+      {"list ushort double texcoord", "list uchar int corners"},
+      [&](const auto& Write) {
+        for (const auto& vertex : original.mesh.vertices) {
+          Write(vertex.x);
+          Write(vertex.y);
+          Write(vertex.z);
+        }
+        for (size_t i = 0; i < original.mesh.faces.size(); ++i) {
+          Write(uint16_t(6));
+          for (size_t j = 0; j < 6; ++j) {
+            Write(static_cast<double>(original.face_uvs[6 * i + j]));
+          }
+          const auto& face = original.mesh.faces[i];
+          Write(uint8_t(3));
+          Write(static_cast<int32_t>(face.vertex_idx1));
+          Write(static_cast<int32_t>(face.vertex_idx2));
+          Write(static_cast<int32_t>(face.vertex_idx3));
+        }
+      });
+  VerifyTexturedMesh(ReadPlyMesh(path), original);
+}
+
+TEST(Ply, ReadTextPlyMeshWithZeroFacesAndNoIndexList) {
+  const auto path = WriteTextPlyMesh("zero_faces.ply",
+                                     {"float x", "float y", "float z"},
+                                     {"0 0 0"},
+                                     {},
+                                     {"uchar material_index"});
+  const auto mesh = ReadPlyMesh(path).mesh;
+  EXPECT_EQ(mesh.vertices.size(), 1);
+  EXPECT_TRUE(mesh.faces.empty());
 }
 
 TEST(Ply, ReadPlyMeshWithoutTexcoords) {
