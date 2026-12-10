@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -810,7 +811,8 @@ TEST(Ply, ReadBinaryPlyMeshWithMixedColorTypes) {
                                               Write(3.0f);
                                               Write(uint8_t(200));
                                               Write(uint16_t(100));
-                                              Write(1.0f);
+                                              Write(std::numeric_limits<
+                                                    float>::infinity());
                                               Write(4.0f);
                                               Write(5.0f);
                                               Write(6.0f);
@@ -854,21 +856,93 @@ TEST(Ply, ReadBinaryPlyMeshUshortFaceIndices) {
   EXPECT_EQ(mesh.faces[0].vertex_idx3, 40000);
 }
 
+TEST(Ply, ReadTextPlyMeshClampsIntegerColors) {
+  for (const std::string type : {"ushort", "uint"}) {
+    const auto path = WriteTextPlyMesh(
+        "clamped-colors.ply",
+        {"float x",
+         "float y",
+         "float z",
+         "short red",
+         type + " green",
+         "uchar blue"},
+        {type == "uint" ? "1 2 3 -1 4294967295 42" : "1 2 3 -1 300 42"});
+    const auto mesh = ReadPlyMesh(path).mesh;
+    ASSERT_EQ(mesh.vertices.size(), 1);
+    ExpectPositionEq(mesh.vertices[0], 1, 2, 3);
+    ExpectColorEq(mesh.vertices[0], 0, 255, 42);
+  }
+}
+
+TEST(Ply, ReadPlyMeshPreservesDoubleColorPrecision) {
+  const std::vector<std::string> properties = {"float x",
+                                               "float y",
+                                               "float z",
+                                               "double red",
+                                               "double green",
+                                               "double blue"};
+  const auto Check = [](const PlyMesh& mesh) {
+    ASSERT_EQ(mesh.vertices.size(), 1);
+    ExpectPositionEq(mesh.vertices[0], 1, 2, 3);
+    ExpectColorEq(mesh.vertices[0], 0, 127, 255);
+  };
+  Check(ReadPlyMesh(WriteTextPlyMesh("double-colors.ply",
+                                     properties,
+                                     {"1 2 3 -1 0.5019607843137254 2"}))
+            .mesh);
+  for (const std::string format :
+       {"binary_little_endian", "binary_big_endian"}) {
+    const auto path = WriteBinaryPlyMesh(
+        "double-colors.ply", format, 1, properties, [](const auto& Write) {
+          Write(1.0f);
+          Write(2.0f);
+          Write(3.0f);
+          Write(-1.0);
+          Write(0.5019607843137254);
+          Write(2.0);
+        });
+    Check(ReadPlyMesh(path).mesh);
+  }
+}
+
+TEST(Ply, RejectsNaNMeshColors) {
+  const auto path =
+      WriteBinaryPlyMesh("nan-colors.ply",
+                         "binary_little_endian",
+                         1,
+                         {"float x",
+                          "float y",
+                          "float z",
+                          "float red",
+                          "float green",
+                          "float blue"},
+                         [](const auto& Write) {
+                           Write(1.0f);
+                           Write(2.0f);
+                           Write(3.0f);
+                           Write(std::numeric_limits<float>::quiet_NaN());
+                           Write(0.25f);
+                           Write(0.75f);
+                         });
+  EXPECT_THROW(ReadPlyMesh(path), std::invalid_argument);
+}
+
 TEST(Ply, ReadTextPlyMeshWithFloatColors) {
-  const auto test_file =
-      WriteTextPlyMesh("mesh_float_colors.ply",
-                       {"float x",
-                        "float y",
-                        "float z",
-                        "float red",
-                        "float green",
-                        "float blue"},
-                       {"0 0 0 1.0 0.5 0.0", "1 0 0 0.0 1.0 0.25"});
+  const auto test_file = WriteTextPlyMesh(
+      "mesh_float_colors.ply",
+      {"float x",
+       "float y",
+       "float z",
+       "float red",
+       "float green",
+       "float blue"},
+      {"0 0 0 1.0 0.5019607843137254 0.0", "1 0 0 0.0 1.0 0.25"});
 
   const PlyMesh mesh = ReadPlyMesh(test_file).mesh;
 
   ASSERT_EQ(mesh.vertices.size(), 2);
-  ExpectColorEq(mesh.vertices[0], 255, 127, 0);
+  // The declared float retains float32 rounding at the double boundary.
+  ExpectColorEq(mesh.vertices[0], 255, 128, 0);
   ExpectColorEq(mesh.vertices[1], 0, 255, 63);
 }
 

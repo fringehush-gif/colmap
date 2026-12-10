@@ -9,6 +9,7 @@
 #include "colmap/util/string.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -53,6 +54,12 @@ size_t PlyScalarTypeSize(const std::string& type) {
 bool IsPlyFloatType(const std::string& type) {
   return type == "float" || type == "float32" || type == "double" ||
          type == "float64";
+}
+
+// Floating-point mesh colors use the normalized 0-1 range.
+uint8_t PlyColor(const double value) {
+  THROW_CHECK(!std::isnan(value)) << "NaN PLY color";
+  return static_cast<uint8_t>(std::clamp(value, 0.0, 255.0));
 }
 
 }  // namespace
@@ -627,9 +634,17 @@ PlyTexturedMesh ReadPlyMesh(const std::filesystem::path& path) {
     // 0-1 range and are scaled to 8-bit (truncating fractional values).
     auto ReadColor =
         [&](const char* buf, size_t byte_pos, const std::string& type) {
-          const float value = ReadScalar(buf, byte_pos, type);
-          const float scaled = IsPlyFloatType(type) ? value * 255.0f : value;
-          return static_cast<uint8_t>(std::clamp(scaled, 0.0f, 255.0f));
+          if (!IsPlyFloatType(type)) {
+            return static_cast<uint8_t>(
+                std::clamp(ReadScalar(buf, byte_pos, type), 0.0f, 255.0f));
+          }
+          if (type == "double" || type == "float64") {
+            const auto value = ReadFromBuffer<double>(buf, byte_pos);
+            return PlyColor((is_little_endian ? LittleEndianToNative(value)
+                                              : BigEndianToNative(value)) *
+                            255.0);
+          }
+          return PlyColor(ReadScalar(buf, byte_pos, type) * 255.0f);
         };
 
     auto ReadInt =
@@ -728,16 +743,16 @@ PlyTexturedMesh ReadPlyMesh(const std::filesystem::path& path) {
       }
     }
   } else {
-    // Parse an ASCII color channel from its declared scalar type. Integer
-    // channels keep the historical parsing; float/double channels use the
-    // standard 0-1 range and are scaled to 8-bit, matching the binary path.
+    // Use the same typed color conversion for ASCII and binary fields.
     auto ParseAsciiColor = [](const std::string& item,
                               const std::string& type) {
-      if (IsPlyFloatType(type)) {
-        const float value = StringToDouble(item);
-        return static_cast<uint8_t>(std::clamp(value * 255.0f, 0.0f, 255.0f));
+      if (type == "float" || type == "float32") {
+        return PlyColor(static_cast<float>(StringToDouble(item)) * 255.0f);
       }
-      return static_cast<uint8_t>(std::stoi(item));
+      if (type == "double" || type == "float64") {
+        return PlyColor(StringToDouble(item) * 255.0);
+      }
+      return static_cast<uint8_t>(std::clamp(std::stoll(item), 0LL, 255LL));
     };
 
     // Read ASCII vertex data
