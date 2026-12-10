@@ -110,13 +110,22 @@ def baseline_diagnostic(text, owner):
     ), matched
 
 
-def candidate_xml_pass(path):
-    if not path.exists():
+def completed_test(
+    exit_code, path, text, count=11, required_name="DuplicateImageNames/0"
+):
+    if exit_code != 0 or not path.exists():
         return False
     cases = ET.parse(path).findall(".//testcase")
+    # Configured halt_on_error/exitcode reject reports; a recovered runtime
+    # layout warning is startup behavior, not a project race diagnostic.
     return (
-        len(cases) == 11
-        and any(case.get("name") == "DuplicateImageNames/0" for case in cases)
+        len(cases) == count
+        and any(case.get("name") == required_name for case in cases)
+        and not re.search(
+            r"WARNING: ThreadSanitizer: data race|FATAL: ThreadSanitizer|"
+            r"ThreadSanitizer: CHECK failed",
+            text,
+        )
         and all(
             case.get("status") == "run"
             and case.get("result") == "completed"
@@ -139,6 +148,7 @@ def runtime_startup_events(text):
 
 def main():
     save("state.json", {"state": "preflight", "raceQualification": "pending"})
+    assert os.environ.get("OPENIMAGEIO_THREADS") == "1"
     assert git("rev-parse", f"{CANDIDATE}^{{tree}}").decode().strip() == TREE
     assert git("rev-parse", f"{CANDIDATE}^").decode().strip() == CONTROL
     assert set(
@@ -161,6 +171,7 @@ def main():
             "candidateDuplicateWorkers": 2,
             "baselineFilter": FILTER,
             "candidateExpectedCases": 11,
+            "commonProviderEnvironment": {"OPENIMAGEIO_THREADS": "1"},
         },
     )
     (EVIDENCE / "baseline-workspace.cc").write_bytes(baseline)
@@ -240,6 +251,49 @@ def main():
     binary = build / "src/colmap/mvs/workspace_test"
     linked_identities(binary, "baseline")
     test_env = dict(os.environ, LD_DEBUG="libs")
+    admission_exit = run(
+        "provider-admission",
+        [
+            binary,
+            "--gtest_filter=Workspace.ImportPMVSClusterVisibility",
+            "--gtest_color=no",
+            f"--gtest_output=xml:{EVIDENCE / 'provider-admission.xml'}",
+        ],
+        120,
+        env=test_env,
+        required=False,
+    )
+    admission_log = (EVIDENCE / "provider-admission.log").read_text(
+        encoding="utf-8", errors="replace"
+    )
+    admission_ok = completed_test(
+        admission_exit,
+        EVIDENCE / "provider-admission.xml",
+        admission_log,
+        count=1,
+        required_name="ImportPMVSClusterVisibility",
+    )
+    save(
+        "provider-admission-result.json",
+        {
+            "exit": admission_exit,
+            "oneCompletedCaseNoSkipsOrBugReports": admission_ok,
+            "runtimeStartupEvents": runtime_startup_events(admission_log),
+        },
+    )
+    if not admission_ok:
+        save(
+            "state.json",
+            {
+                "state": "provider-admission-blocked",
+                "raceQualification": "gap-remains",
+                "baselineDuplicateObservationStarted": False,
+                "candidateBuildOrTestsStarted": False,
+            },
+        )
+        raise RuntimeError(
+            "Provider admission failed; no further qualification"
+        )
     baseline_exit = run(
         "baseline-test",
         [
@@ -291,15 +345,8 @@ def main():
     candidate_log = (EVIDENCE / "candidate-test.log").read_text(
         encoding="utf-8", errors="replace"
     )
-    candidate_ok = candidate_exit == 0 and candidate_xml_pass(
-        EVIDENCE / "candidate.xml"
-    )
-    # Configured halt_on_error/exitcode reject reports; a recovered runtime
-    # layout warning is startup behavior, not a project race diagnostic.
-    candidate_ok = candidate_ok and not re.search(
-        r"WARNING: ThreadSanitizer: data race|FATAL: ThreadSanitizer|"
-        r"ThreadSanitizer: CHECK failed",
-        candidate_log,
+    candidate_ok = completed_test(
+        candidate_exit, EVIDENCE / "candidate.xml", candidate_log
     )
     save(
         "state.json",
@@ -307,6 +354,7 @@ def main():
             "state": "completed",
             "baselineTargetedDiagnosticObserved": baseline_ok,
             "candidate11CasesNoSkipsOrBugReports": candidate_ok,
+            "providerAdmissionOneCasePassed": admission_ok,
             "runtimeStartupEvents": {
                 "canary": runtime_startup_events(
                     (EVIDENCE / "startup.log").read_text(
@@ -315,6 +363,7 @@ def main():
                 ),
                 "control": runtime_startup_events(text),
                 "candidate": runtime_startup_events(candidate_log),
+                "providerAdmission": runtime_startup_events(admission_log),
             },
             "raceQualification": "scoped-result-needs-review"
             if baseline_ok and candidate_ok
