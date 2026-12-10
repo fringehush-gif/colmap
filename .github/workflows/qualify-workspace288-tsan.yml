@@ -1,0 +1,108 @@
+name: Qualify Workspace duplicate loading with TSan
+
+on:
+  push:
+    branches:
+      - codex/qualify-workspace288-tsan-20261210
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workspace288-hosted-tsan
+  cancel-in-progress: false
+
+jobs:
+  workspace-tsan:
+    if: github.repository == 'fringehush-gif/colmap'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CC: clang-18
+      CXX: clang++-18
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      GLOG_logtostderr: "1"
+      TSAN_OPTIONS: halt_on_error=1:exitcode=66:symbolize=1:verbosity=1:external_symbolizer_path=/usr/bin/llvm-symbolizer-18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the existing CI compiler and its sanitizer runtime
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          mkdir evidence
+          {
+            uname -a
+            cat /etc/os-release
+            printf 'ImageOS=%s\nImageVersion=%s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+            cat /proc/sys/vm/mmap_rnd_bits /proc/sys/kernel/randomize_va_space
+            git rev-parse HEAD
+          } > evidence/host.txt
+          sudo apt-get update 2>&1 | tee evidence/apt-update.log
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 libclang-rt-18-dev llvm-18 libomp-18-dev \
+            2>&1 | tee evidence/apt-compiler.log
+          clang++-18 --version > evidence/compiler.txt
+          clang++-18 -print-resource-dir >> evidence/compiler.txt
+          sha256sum /usr/bin/clang++-18 /usr/bin/llvm-symbolizer-18 > evidence/compiler.sha256
+          dpkg-query -W clang-18 libclang-rt-18-dev llvm-18 libomp-18-dev > evidence/runtime-packages.txt
+          runtime=$(clang++-18 -print-file-name=libclang_rt.tsan-x86_64.a)
+          test -f "$runtime"
+          sha256sum "$runtime" > evidence/tsan-runtime.sha256
+
+      - name: Require ordinary TSan thread and join startup before building COLMAP
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          clang++-18 -std=c++17 -O1 -g -fno-omit-frame-pointer -fsanitize=thread -pthread \
+            python/ci/workspace_tsan_startup.cc -o evidence/tsan-startup \
+            2>&1 | tee evidence/startup-compile.log
+          sha256sum evidence/tsan-startup python/ci/workspace_tsan_startup.cc > evidence/startup.sha256
+          set +e
+          timeout --kill-after=10s 30s evidence/tsan-startup > evidence/startup.log 2>&1
+          status=$?
+          set -e
+          printf '%s\n' "$status" > evidence/startup.exit
+          cat evidence/startup.log
+          test "$status" -eq 0
+          grep -Fxq TSAN_THREAD_JOIN_OK evidence/startup.log
+          ! grep -Eq 'WARNING: ThreadSanitizer: data race|FATAL: ThreadSanitizer|ThreadSanitizer: CHECK failed' evidence/startup.log
+
+      - name: Install CPU Workspace dependencies using the Ubuntu CI package route
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build libboost-program-options-dev \
+            libboost-graph-dev libboost-system-dev libeigen3-dev libceres-dev \
+            libopenimageio-dev openimageio-tools libsuitesparse-dev libmetis-dev \
+            libgoogle-glog-dev libgtest-dev libgmock-dev libsqlite3-dev \
+            libglew-dev libopenblas-dev liblapack-dev \
+            2>&1 | tee evidence/apt-dependencies.log
+          # Match the existing Ubuntu CI workaround for OpenImageIO's config.
+          sudo mkdir -p /usr/include/opencv4
+          dpkg-query -W > evidence/packages.txt
+
+      - name: Qualify the exact source pair through the maintained Workspace target
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=2 origin \
+            c2e4c0ad7491aa999c7981c9ec14271d202eb1b8 \
+            728016670fbae9548d7dae12025661bb1d661241 \
+            2>&1 | tee evidence/fetch.log
+          python3 python/ci/check_workspace_tsan.py
+
+      - name: Retain the qualification and startup failures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: workspace288-tsan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            evidence/**
+            !evidence/tsan-startup
+          if-no-files-found: error
+          retention-days: 14
