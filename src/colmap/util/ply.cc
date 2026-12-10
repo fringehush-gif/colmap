@@ -9,8 +9,10 @@
 #include "colmap/util/string.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <sstream>
 
 #include <Eigen/Core>
@@ -55,11 +57,63 @@ bool IsPlyFloatType(const std::string& type) {
          type == "float64";
 }
 
+enum class PlyFormat {
+  kMissing,
+  kAscii,
+  kBinaryLittleEndian,
+  kBinaryBigEndian,
+};
+
+void ReadPlyMagic(std::istream& file) {
+  std::string line;
+  THROW_CHECK(std::getline(file, line)) << "Missing PLY header";
+  StringTrim(&line);
+  THROW_CHECK_EQ(line, "ply") << "Invalid PLY magic";
+}
+
+PlyFormat ParsePlyFormat(const std::vector<std::string>& tokens) {
+  THROW_CHECK(tokens.size() == 3 && tokens[2] == "1.0")
+      << "Invalid PLY format declaration";
+  if (tokens[1] == "ascii") {
+    return PlyFormat::kAscii;
+  }
+  if (tokens[1] == "binary_little_endian") {
+    return PlyFormat::kBinaryLittleEndian;
+  }
+  if (tokens[1] == "binary_big_endian") {
+    return PlyFormat::kBinaryBigEndian;
+  }
+  LOG(FATAL_THROW) << "Unsupported PLY format: " << tokens[1];
+  return PlyFormat::kMissing;
+}
+
+std::optional<size_t> ParsePlyElementCount(
+    const std::vector<std::string>& tokens) {
+  if (tokens.size() != 3) {
+    return std::nullopt;
+  }
+  const std::string& token = tokens[2];
+  const char* begin = token.data();
+  const char* end = begin + token.size();
+  // Preserve counts with a leading '+' and the spelling "-0".
+  const char sign = *begin;
+  if (sign == '+' || sign == '-') {
+    ++begin;
+  }
+  size_t count = 0;
+  const auto [ptr, error] = std::from_chars(begin, end, count);
+  if (error != std::errc{} || ptr != end || (sign == '-' && count != 0)) {
+    return std::nullopt;
+  }
+  return count;
+}
+
 }  // namespace
 
 std::vector<PlyPoint> ReadPly(const std::filesystem::path& path) {
   std::ifstream file(path, std::ios::binary);
   THROW_CHECK_FILE_OPEN(file, path);
+  ReadPlyMagic(file);
 
   std::vector<PlyPoint> points;
 
@@ -96,8 +150,9 @@ std::vector<PlyPoint> ReadPly(const std::filesystem::path& path) {
   bool NZ_double = false;
 
   bool in_vertex_section = false;
-  bool is_binary = false;
-  bool is_little_endian = false;
+  bool seen_vertex_section = false;
+  bool has_unread_payload = false;
+  PlyFormat format = PlyFormat::kMissing;
   size_t num_bytes_per_line = 0;
   size_t num_vertices = 0;
 
@@ -115,27 +170,29 @@ std::vector<PlyPoint> ReadPly(const std::filesystem::path& path) {
 
     const std::vector<std::string> line_elems = StringSplit(line, " \t");
 
-    if (line_elems.size() == 3 && line_elems[0] == "format" &&
-        line_elems[2] == "1.0") {
-      if (line_elems[1] == "ascii") {
-        is_binary = false;
-      } else if (line_elems[1] == "binary_little_endian") {
-        is_binary = true;
-        is_little_endian = true;
-      } else if (line_elems[1] == "binary_big_endian") {
-        is_binary = true;
-        is_little_endian = false;
-      }
+    if (line_elems[0] == "format") {
+      THROW_CHECK(format == PlyFormat::kMissing) << "Duplicate PLY format";
+      format = ParsePlyFormat(line_elems);
     }
 
-    if (line_elems.size() >= 3 && line_elems[0] == "element") {
-      in_vertex_section = false;
-      if (line_elems[1] == "vertex") {
-        num_vertices = std::stoll(line_elems[2]);
-        in_vertex_section = true;
-      } else if (std::stoll(line_elems[2]) > 0) {
-        LOG(WARNING) << "Only vertex elements supported; ignoring "
-                     << line_elems[1];
+    if (line_elems[0] == "element") {
+      in_vertex_section = line_elems.size() >= 2 && line_elems[1] == "vertex";
+      const auto count = ParsePlyElementCount(line_elems);
+      if (in_vertex_section) {
+        THROW_CHECK(!seen_vertex_section) << "Duplicate PLY vertex element";
+        THROW_CHECK(count.has_value())
+            << "Invalid PLY vertex element: " << line;
+        num_vertices = *count;
+        THROW_CHECK(num_vertices == 0 || !has_unread_payload)
+            << "Unsupported PLY element before vertices";
+        seen_vertex_section = true;
+      } else {
+        // Only a known zero count proves the ignored element has no payload.
+        has_unread_payload |= count.value_or(1) != 0;
+        if (line_elems.size() >= 3 && std::stoll(line_elems[2]) > 0) {
+          LOG(WARNING) << "Only vertex elements supported; ignoring "
+                       << line_elems[1];
+        }
       }
     }
 
@@ -206,6 +263,12 @@ std::vector<PlyPoint> ReadPly(const std::filesystem::path& path) {
       }
     }
   }
+
+  THROW_CHECK(format != PlyFormat::kMissing) << "Missing PLY format";
+  THROW_CHECK_EQ(line, "end_header") << "Missing PLY end_header";
+
+  const bool is_binary = format != PlyFormat::kAscii;
+  const bool is_little_endian = format == PlyFormat::kBinaryLittleEndian;
 
   const bool is_normal_missing =
       (NX_index == -1) || (NY_index == -1) || (NZ_index == -1);
@@ -427,20 +490,22 @@ void WriteBinaryPlyPoints(const std::filesystem::path& path,
 PlyTexturedMesh ReadPlyMesh(const std::filesystem::path& path) {
   std::ifstream file(path, std::ios::binary);
   THROW_CHECK_FILE_OPEN(file, path);
+  ReadPlyMagic(file);
 
   PlyTexturedMesh result;
 
   std::string line;
 
-  bool is_binary = false;
-  bool is_little_endian = false;
+  PlyFormat format = PlyFormat::kMissing;
   size_t num_vertices = 0;
   size_t num_faces = 0;
   bool has_texcoord = false;
 
-  // Track vertex properties for proper parsing.
   bool in_vertex_section = false;
   bool in_face_section = false;
+  bool seen_vertex_section = false;
+  bool seen_face_section = false;
+  bool has_unread_payload = false;
   std::string face_count_type = "uchar";
   std::string face_index_type = "int";
   size_t num_bytes_per_vertex = 0;
@@ -471,17 +536,9 @@ PlyTexturedMesh ReadPlyMesh(const std::filesystem::path& path) {
 
     const std::vector<std::string> line_elems = StringSplit(line, " \t");
 
-    if (line_elems.size() == 3 && line_elems[0] == "format" &&
-        line_elems[2] == "1.0") {
-      if (line_elems[1] == "ascii") {
-        is_binary = false;
-      } else if (line_elems[1] == "binary_little_endian") {
-        is_binary = true;
-        is_little_endian = true;
-      } else if (line_elems[1] == "binary_big_endian") {
-        is_binary = true;
-        is_little_endian = false;
-      }
+    if (line_elems[0] == "format") {
+      THROW_CHECK(format == PlyFormat::kMissing) << "Duplicate PLY format";
+      format = ParsePlyFormat(line_elems);
     }
 
     if (line.size() >= 19 && line.substr(0, 19) == "comment TextureFile") {
@@ -491,15 +548,29 @@ PlyTexturedMesh ReadPlyMesh(const std::filesystem::path& path) {
       }
     }
 
-    if (line_elems.size() >= 3 && line_elems[0] == "element") {
-      in_vertex_section = false;
-      in_face_section = false;
-      if (line_elems[1] == "vertex") {
-        num_vertices = std::stoll(line_elems[2]);
-        in_vertex_section = true;
-      } else if (line_elems[1] == "face") {
-        num_faces = std::stoll(line_elems[2]);
-        in_face_section = true;
+    if (line_elems[0] == "element") {
+      in_vertex_section = line_elems.size() >= 2 && line_elems[1] == "vertex";
+      in_face_section = line_elems.size() >= 2 && line_elems[1] == "face";
+      const auto count = ParsePlyElementCount(line_elems);
+      // The reader consumes vertices followed by faces without skipping data.
+      if (in_vertex_section) {
+        THROW_CHECK(!seen_vertex_section) << "Duplicate PLY vertex element";
+        THROW_CHECK(count.has_value())
+            << "Invalid PLY vertex element: " << line;
+        num_vertices = *count;
+        THROW_CHECK(num_vertices == 0 ||
+                    (!has_unread_payload && num_faces == 0))
+            << "Unsupported PLY element before vertices";
+        seen_vertex_section = true;
+      } else if (in_face_section) {
+        THROW_CHECK(!seen_face_section) << "Duplicate PLY face element";
+        THROW_CHECK(count.has_value()) << "Invalid PLY face element: " << line;
+        num_faces = *count;
+        THROW_CHECK(num_faces == 0 || !has_unread_payload)
+            << "Unsupported PLY element before faces";
+        seen_face_section = true;
+      } else {
+        has_unread_payload |= count.value_or(1) != 0;
       }
     }
 
@@ -549,6 +620,12 @@ PlyTexturedMesh ReadPlyMesh(const std::filesystem::path& path) {
       num_bytes_per_vertex += PlyScalarTypeSize(dtype);
     }
   }
+
+  THROW_CHECK(format != PlyFormat::kMissing) << "Missing PLY format";
+  THROW_CHECK_EQ(line, "end_header") << "Missing PLY end_header";
+
+  const bool is_binary = format != PlyFormat::kAscii;
+  const bool is_little_endian = format == PlyFormat::kBinaryLittleEndian;
 
   THROW_CHECK(X_index != -1 && Y_index != -1 && Z_index != -1)
       << "Invalid PLY mesh format: x, y, z properties missing";
