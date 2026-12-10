@@ -796,30 +796,30 @@ TEST(Ply, ReadBinaryPlyMeshWithBigEndianIntegerCoordinates) {
 }
 
 TEST(Ply, ReadBinaryPlyMeshWithMixedColorTypes) {
-  const auto test_file = WriteBinaryPlyMesh("mesh_mixed_colors.ply",
-                                            "binary_little_endian",
-                                            2,
-                                            {"float x",
-                                             "float y",
-                                             "float z",
-                                             "uchar red",
-                                             "ushort green",
-                                             "float blue"},
-                                            [](const auto& Write) {
-                                              Write(1.0f);
-                                              Write(2.0f);
-                                              Write(3.0f);
-                                              Write(uint8_t(200));
-                                              Write(uint16_t(100));
-                                              Write(std::numeric_limits<
-                                                    float>::infinity());
-                                              Write(4.0f);
-                                              Write(5.0f);
-                                              Write(6.0f);
-                                              Write(uint8_t(10));
-                                              Write(uint16_t(300));
-                                              Write(0.5f);
-                                            });
+  const auto test_file =
+      WriteBinaryPlyMesh("mesh_mixed_colors.ply",
+                         "binary_little_endian",
+                         2,
+                         {"float x",
+                          "float y",
+                          "float z",
+                          "uchar red",
+                          "ushort green",
+                          "float blue"},
+                         [](const auto& Write) {
+                           Write(1.0f);
+                           Write(2.0f);
+                           Write(3.0f);
+                           Write(uint8_t(200));
+                           Write(uint16_t(100));
+                           Write(std::numeric_limits<float>::infinity());
+                           Write(4.0f);
+                           Write(5.0f);
+                           Write(6.0f);
+                           Write(uint8_t(10));
+                           Write(uint16_t(300));
+                           Write(0.5f);
+                         });
 
   const PlyMesh mesh = ReadPlyMesh(test_file).mesh;
 
