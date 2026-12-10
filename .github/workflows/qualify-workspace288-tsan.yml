@@ -38,7 +38,12 @@ jobs:
             uname -a
             cat /etc/os-release
             printf 'ImageOS=%s\nImageVersion=%s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
-            cat /proc/sys/vm/mmap_rnd_bits /proc/sys/kernel/randomize_va_space
+            for setting in /proc/sys/vm/mmap_rnd_bits /proc/sys/kernel/randomize_va_space; do
+              printf '%s: ' "$setting"
+              if ! cat "$setting" 2>> evidence/host-readback-errors.log; then
+                printf 'unavailable (read failed; see host-readback-errors.log)\n'
+              fi
+            done
             git rev-parse HEAD
           } > evidence/host.txt
           sudo apt-get update 2>&1 | tee evidence/apt-update.log
