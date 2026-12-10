@@ -217,36 +217,15 @@ class FeatureMatcherThread : public Thread {
 
 class GeometricVerifierThread : public Thread {
  public:
-  template <typename PairGeneratorType>
-  static std::unique_ptr<Thread> Create(
-      const GeometricVerifierOptions& verifier_options,
-      const typename PairGeneratorType::PairingOptions& pairing_options,
-      const TwoViewGeometryOptions& geometry_options,
-      const std::filesystem::path& database_path) {
-    auto database = Database::Open(database_path);
-    auto cache = std::make_shared<FeatureMatcherCache>(
-        pairing_options.CacheSize(), database);
-    return std::make_unique<GeometricVerifierThread>(
-        verifier_options,
-        geometry_options,
-        database,
-        cache,
-        [pairing_options, cache]() {
-          return std::make_unique<PairGeneratorType>(pairing_options, cache);
-        });
-  }
-
-  using PairGeneratorFactory = std::function<std::unique_ptr<PairGenerator>()>;
-
   GeometricVerifierThread(const GeometricVerifierOptions& verifier_options,
+                          const ExistingMatchedPairingOptions& pairing_options,
                           const TwoViewGeometryOptions& geometry_options,
                           std::shared_ptr<Database> database,
-                          std::shared_ptr<FeatureMatcherCache> cache,
-                          PairGeneratorFactory pair_generator_factory)
-      : geometry_options_(geometry_options),
+                          std::shared_ptr<FeatureMatcherCache> cache)
+      : pairing_options_(pairing_options),
+        geometry_options_(geometry_options),
         database_(std::move(database)),
         cache_(std::move(cache)),
-        pair_generator_factory_(std::move(pair_generator_factory)),
         verifier_(verifier_options, geometry_options, cache_) {
     THROW_CHECK(geometry_options.Check());
   }
@@ -262,10 +241,8 @@ class GeometricVerifierThread : public Thread {
       return;
     }
 
-    std::unique_ptr<PairGenerator> pair_generator =
-        THROW_CHECK_NOTNULL(pair_generator_factory_());
-
-    while (!pair_generator->HasFinished()) {
+    ExistingMatchedPairGenerator pair_generator(pairing_options_, cache_);
+    while (!pair_generator.HasFinished()) {
       if (IsStopped()) {
         run_timer.PrintMinutes();
         return;
@@ -273,7 +250,7 @@ class GeometricVerifierThread : public Thread {
       Timer timer;
       timer.Start();
       const std::vector<std::pair<image_t, image_t>> image_pairs =
-          pair_generator->Next();
+          pair_generator.Next();
       verifier_.Verify(image_pairs);
       LOG(INFO) << StringPrintf("in %.3fs", timer.ElapsedSeconds());
     }
@@ -291,10 +268,10 @@ class GeometricVerifierThread : public Thread {
     run_timer.PrintMinutes();
   }
 
+  const ExistingMatchedPairingOptions pairing_options_;
   const TwoViewGeometryOptions geometry_options_;
   const std::shared_ptr<Database> database_;
   const std::shared_ptr<FeatureMatcherCache> cache_;
-  const PairGeneratorFactory pair_generator_factory_;
   GeometricVerifierController verifier_;
 };
 
@@ -522,8 +499,11 @@ std::unique_ptr<Thread> CreateGeometricVerifier(
     const ExistingMatchedPairingOptions& pairing_options,
     const TwoViewGeometryOptions& geometry_options,
     const std::filesystem::path& database_path) {
-  return GeometricVerifierThread::Create<ExistingMatchedPairGenerator>(
-      verifier_options, pairing_options, geometry_options, database_path);
+  auto database = Database::Open(database_path);
+  auto cache = std::make_shared<FeatureMatcherCache>(
+      pairing_options.CacheSize(), database);
+  return std::make_unique<GeometricVerifierThread>(
+      verifier_options, pairing_options, geometry_options, database, cache);
 }
 
 }  // namespace colmap
