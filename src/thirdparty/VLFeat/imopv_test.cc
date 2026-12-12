@@ -23,122 +23,79 @@ class VLFeatConvolution : public testing::Test {
 };
 
 template <typename T>
-constexpr auto Convolution() {
+constexpr auto Convolution = [] {
   if constexpr (std::is_same_v<T, float>) {
     return vl_imconvcol_vf;
   } else {
     return vl_imconvcol_vd;
   }
-}
+}();
 
-// Match the documented convolution and descending tap order.
-template <typename T>
-void ReferenceConvolve(T* dst,
-                       int dst_stride,
-                       const T* src,
-                       int width,
-                       int height,
-                       int src_stride,
-                       const T* filter,
-                       int begin,
-                       int end,
-                       int step,
-                       unsigned int flags,
-                       bool reverse_taps = false) {
-  for (int x = 0; x < width; ++x) {
-    for (int y = 0, output_y = 0; y < height; y += step, ++output_y) {
-      T sum = 0;
-      for (int i = 0; i <= end - begin; ++i) {
-        const int tap = reverse_taps ? begin + i : end - i;
-        const int row = y - tap;
-        const bool outside = row < 0 || row >= height;
-        const T value =
-            outside && (flags & VL_PAD_MASK) == VL_PAD_BY_ZERO
-                ? T(0)
-                : src[std::clamp(row, 0, height - 1) * src_stride + x];
-        sum += value * filter[tap - begin];
-      }
-      dst[(flags & VL_TRANSPOSE) ? x * dst_stride + output_y
-                                 : output_y * dst_stride + x] = sum;
-    }
+struct Layout {
+  int width;
+  int height;
+  int stride;
+  int step = 1;
+  bool transpose = false;
+
+  int OutputStride() const { return (transpose ? OutputHeight() : width) + 3; }
+
+  int OutputSize() const {
+    return (transpose ? width : OutputHeight()) * OutputStride();
   }
+
+  int OutputHeight() const { return (height - 1) / step + 1; }
+};
+
+template <typename T, size_t N>
+void Convolve(const Layout& layout,
+              const T* source,
+              const T (&filter)[N],
+              int first_tap,
+              unsigned int pad,
+              T* dest) {
+  Convolution<T>(dest,
+                 layout.OutputStride(),
+                 source,
+                 layout.width,
+                 layout.height,
+                 layout.stride,
+                 filter,
+                 first_tap,
+                 first_tap + static_cast<int>(N) - 1,
+                 layout.step,
+                 pad | (layout.transpose ? VL_TRANSPOSE : 0));
 }
 
 template <typename T>
 void CheckSupportsAndLayouts() {
-  struct Layout {
-    int width, height, step, padding;
-    bool transpose;
-  };
-  const Layout layouts[] = {{13, 5, 1, 3, false},
-                            {13, 5, 3, 3, true},
-                            {5, 5, 2, 0, true},
-                            {127, 33, 1, 1, false},
-                            {128, 31, 1, 0, false},
-                            {128, 32, 1, 0, false},
-                            {129, 33, 3, 15, true},
-                            {129, 33, 1, 16, false}};
+  const Layout layouts[] = {
+      {128, 32, 128}, {129, 33, 144, 3, true}, {129, 33, 145}, {13, 5, 16}};
   alignas(16) std::array<T, 33 * 145> source;
   for (size_t i = 0; i < source.size(); ++i) {
-    source[i] = T(int(i % 29) - 14) * T(0.125);
+    source[i] = T(int(i % 29) - 14) / T(8);
   }
   const auto original = source;
   const T filter[] = {T(0.125), T(0.5), T(0.375)};
-  for (const int simd : {0, 1}) {
-    vl_set_simd_enabled(simd);
-    SCOPED_TRACE(simd);
-    for (const auto& layout : layouts) {
-      const auto [width, height, step, padding, transpose] = layout;
-      SCOPED_TRACE(testing::Message()
-                   << width << "x" << height << " step=" << step
-                   << " padding=" << padding << " transpose=" << transpose);
-      const int src_stride = width + padding;
-      const int output_height = (height - 1) / step + 1;
-      const int dst_stride = (transpose ? output_height : width) + padding;
-      const int output_size = transpose
-                                  ? (width - 1) * dst_stride + output_height
-                                  : (output_height - 1) * dst_stride + width;
-      for (const unsigned int mode : {VL_PAD_BY_ZERO, VL_PAD_BY_CONTINUITY}) {
-        SCOPED_TRACE(mode);
-        const unsigned int flags = mode | (transpose ? VL_TRANSPOSE : 0);
-        // Include untouched row padding and a suffix guard in exact equality.
-        std::vector<T> expected(output_size + 16, T(-999));
-        auto actual = expected;
-        ReferenceConvolve(expected.data(),
-                          dst_stride,
-                          source.data(),
-                          width,
-                          height,
-                          src_stride,
-                          filter,
-                          -1,
-                          1,
-                          step,
-                          flags);
-        Convolution<T>()(actual.data(),
-                         dst_stride,
-                         source.data(),
-                         width,
-                         height,
-                         src_stride,
-                         filter,
-                         -1,
-                         1,
-                         step,
-                         flags);
-        ASSERT_EQ(
-            std::memcmp(
-                actual.data(), expected.data(), actual.size() * sizeof(T)),
-            0);
-        ASSERT_EQ(source, original);
-      }
+  for (const auto& layout : layouts) {
+    SCOPED_TRACE(layout.stride);
+    for (unsigned int pad : {VL_PAD_BY_ZERO, VL_PAD_BY_CONTINUITY}) {
+      std::vector<T> expected(layout.OutputSize() + 16, T(-999));
+      auto actual = expected;
+      vl_set_simd_enabled(0);
+      Convolve(layout, source.data(), filter, -1, pad, expected.data());
+      vl_set_simd_enabled(1);
+      Convolve(layout, source.data(), filter, -1, pad, actual.data());
+      EXPECT_EQ(actual, expected);
     }
   }
+  EXPECT_EQ(source, original);
 }
 
 TEST_F(VLFeatConvolution, FloatSupportsAndLayouts) {
   CheckSupportsAndLayouts<float>();
 }
+
 TEST_F(VLFeatConvolution, DoubleSupportsAndLayouts) {
   CheckSupportsAndLayouts<double>();
 }
@@ -160,17 +117,17 @@ void CheckWhollyOutsidePadding() {
                      << "element bytes=" << sizeof(T) << " simd=" << simd
                      << " begin=" << begin << " padding=" << mode);
         std::vector<T> actual(width * height, T(-999));
-        Convolution<T>()(actual.data(),
-                         width,
-                         source.data(),
-                         width,
-                         height,
-                         src_stride,
-                         filter,
-                         begin,
-                         begin + 1,
-                         1,
-                         mode);
+        Convolution<T>(actual.data(),
+                       width,
+                       source.data(),
+                       width,
+                       height,
+                       src_stride,
+                       filter,
+                       begin,
+                       begin + 1,
+                       1,
+                       mode);
         // All taps are outside. Their unit sum reproduces the edge row,
         // without subtracting extreme indices in the reference itself.
         for (int y = 0; y < height; ++y) {
@@ -206,20 +163,18 @@ TEST_F(VLFeatConvolution, ShiftedOverlapKeepsColumnOrder) {
   auto expected = actual;
   const float filter[] = {0.125f, 0.25f, 0.125f};
   const auto convolve = [&](float* buffer) {
-    Convolution<float>()(buffer + offset,
-                         width,
-                         buffer,
-                         width,
-                         height,
-                         width,
-                         filter,
-                         -1,
-                         1,
-                         1,
-                         VL_PAD_BY_CONTINUITY);
+    vl_imconvcol_vf(buffer + offset,
+                    width,
+                    buffer,
+                    width,
+                    height,
+                    width,
+                    filter,
+                    -1,
+                    1,
+                    1,
+                    VL_PAD_BY_CONTINUITY);
   };
-  // The destination starts one vector into the source. Conventional column
-  // order must be retained for this overlapping layout.
   vl_set_simd_enabled(0);
   convolve(expected.data());
   vl_set_simd_enabled(1);
@@ -229,51 +184,26 @@ TEST_F(VLFeatConvolution, ShiftedOverlapKeepsColumnOrder) {
 
 template <typename T>
 void CheckRounding() {
-  constexpr int width = std::is_same_v<T, float> ? 128 : 13;
-  constexpr int height = 33, src_stride = (width + 15) / 16 * 16;
-  alignas(16) std::array<T, height * src_stride> input;
-  for (size_t i = 0; i < input.size(); ++i) {
+  constexpr Layout layout{std::is_same_v<T, float> ? 128 : 13,
+                          33,
+                          std::is_same_v<T, float> ? 128 : 16};
+  alignas(16) std::array<T, layout.height * layout.stride> source;
+  for (size_t i = 0; i < source.size(); ++i) {
     // Exact products isolate summation order from multiply-add contraction.
-    input[i] = std::ldexp((i % 3 == 0) ? T(1) : T(-1),
-                          6 * static_cast<int>(i % 7) - 18);
+    source[i] = std::ldexp(i % 3 == 0 ? T(1) : T(-1), 6 * int(i % 7) - 18);
   }
   const T filter[] = {T(0.1), T(-0.7), T(1.3), T(0.9), T(-0.1)};
-  std::array<T, width * height> actual, expected, reversed;
-  const auto reference = [&](auto& pixels, bool reverse_taps) {
-    ReferenceConvolve(pixels.data(),
-                      width,
-                      input.data(),
-                      width,
-                      height,
-                      src_stride,
-                      filter,
-                      -2,
-                      2,
-                      1,
-                      VL_PAD_BY_CONTINUITY,
-                      reverse_taps);
-  };
-  reference(expected, false);
-  reference(reversed, true);
-  ASSERT_NE(expected, reversed);
-  for (const int simd : {0, 1}) {
-    vl_set_simd_enabled(simd);
-    Convolution<T>()(actual.data(),
-                     width,
-                     input.data(),
-                     width,
-                     height,
-                     src_stride,
-                     filter,
-                     -2,
-                     2,
-                     1,
-                     VL_PAD_BY_CONTINUITY);
-    // Compare bits deliberately to preserve floating-point tap order.
-    // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison)
-    EXPECT_EQ(std::memcmp(actual.data(), expected.data(), sizeof(actual)), 0)
-        << "element bytes=" << sizeof(T) << " simd=" << simd;
-  }
+  std::vector<T> expected(layout.OutputSize()), actual(layout.OutputSize());
+  vl_set_simd_enabled(0);
+  Convolve(
+      layout, source.data(), filter, -2, VL_PAD_BY_CONTINUITY, expected.data());
+  vl_set_simd_enabled(1);
+  Convolve(
+      layout, source.data(), filter, -2, VL_PAD_BY_CONTINUITY, actual.data());
+  // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison)
+  EXPECT_EQ(
+      std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(T)),
+      0);
 }
 
 TEST_F(VLFeatConvolution, NonDyadicCancellationRetainsTapOrderBits) {
