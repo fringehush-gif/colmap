@@ -1409,6 +1409,20 @@ TEST(MatchGuidedSiftFeaturesGPU, Nominal) {
     TwoViewGeometry two_view_geometry = CreatePlanarTwoViewGeometry();
 
     constexpr double kMaxError = 4.0;
+    TwoViewGeometry essential;
+    essential.config = TwoViewGeometry::CALIBRATED;
+    essential.E = EssentialMatrixFromPose(
+        Rigid3d(Eigen::Quaterniond::Identity(), Eigen::Vector3d::UnitX()));
+    FeatureMatches ordinary;
+    matcher->Match(image1, image2, &ordinary);
+    ASSERT_EQ(ordinary.size(), 2);
+    ExpectReversedMatches(ordinary);
+    matcher->MatchGuided(kMaxError, image1, image2, &essential);
+    ASSERT_EQ(essential.inlier_matches.size(), 2);
+    ExpectReversedInlierMatches(essential);
+    matcher->Match(image1, image2, &ordinary);
+    ASSERT_EQ(ordinary.size(), 2);
+    ExpectReversedMatches(ordinary);
 
     matcher->MatchGuided(kMaxError, image1, image2, &two_view_geometry);
     ExpectReversedInlierMatches(two_view_geometry);
