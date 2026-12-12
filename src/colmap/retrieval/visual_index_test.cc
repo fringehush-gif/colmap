@@ -8,6 +8,7 @@
 #include "colmap/util/testing.h"
 
 #include <sstream>
+#include <stdexcept>
 
 #include <gtest/gtest.h>
 
@@ -193,9 +194,33 @@ TEST_P(ParameterizedVisualIndexTests, Rebuild) {
 
   visual_index->Add(index_options, 1, keypoints1, descriptors1);
   visual_index->Prepare();
+
+  auto invalid = index_options;
+  invalid.num_neighbors = 0;
+  EXPECT_THROW(visual_index->Add(invalid, 2, keypoints1, descriptors1),
+               std::invalid_argument);
+  EXPECT_FALSE(visual_index->IsImageIndexed(2));
+  EXPECT_THROW(visual_index->Add(index_options, -1, keypoints1, descriptors1),
+               std::invalid_argument);
+  EXPECT_FALSE(visual_index->IsImageIndexed(-1));
+
+  const auto insufficient =
+      CreateRandomDescriptors(1, desc_dim, FeatureExtractorType::ALIKED_N16ROT);
+  EXPECT_THROW(visual_index->Build(build_options, insufficient),
+               std::exception);
+  auto invalid_build = build_options;
+  invalid_build.num_checks = 0;
+  EXPECT_THROW(visual_index->Build(invalid_build, descriptors), std::exception);
+  EXPECT_EQ(visual_index->FeatureType(), FeatureExtractorType::SIFT);
   visual_index->Query(query_options, descriptors1, &image_scores);
   ASSERT_EQ(image_scores.size(), 1);
   EXPECT_EQ(image_scores[0].image_id, 1);
+  visual_index->Add(index_options, 2, keypoints1, descriptors1);
+  EXPECT_TRUE(visual_index->IsImageIndexed(2));
+  const auto empty =
+      CreateRandomDescriptors(0, desc_dim, FeatureExtractorType::SIFT);
+  visual_index->Add(index_options, -1, {}, empty);
+  EXPECT_TRUE(visual_index->IsImageIndexed(-1));
 }
 
 TEST_P(ParameterizedVisualIndexTests, SpatialVerification) {
