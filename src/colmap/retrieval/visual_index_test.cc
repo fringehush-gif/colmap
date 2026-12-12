@@ -8,6 +8,7 @@
 #include "colmap/util/file.h"
 #include "colmap/util/testing.h"
 
+#include <bitset>
 #include <fstream>
 #include <sstream>
 #include <utility>
@@ -79,6 +80,40 @@ void WriteExactVocabulary(const std::filesystem::path& path) {
   inverted.Write(&file);
   file.close();
   ASSERT_TRUE(file);
+}
+
+TEST(VisualIndex, ProjectionKeepsWordSpecificThresholds) {
+  using Index = InvertedIndex<float, 128, 64>;
+  Index index;
+  index.Initialize(2);
+
+  Index::WordIds words(10, 1);
+  words.topRows(5).setZero();
+  words.bottomRows(5).setOnes();
+  const auto training =
+      CreateScalarDescriptors({-2, -2, -2, -2, -2, 2, 2, 2, 2, 2});
+  index.ComputeHammingEmbedding(training.data, words);
+
+  const auto queries = CreateScalarDescriptors({-2, 3});
+  Index::ProjDescType projection;
+  std::bitset<64> descriptor;
+  index.ProjectDescriptor(queries.data.row(0), &projection);
+  index.ConvertProjectedToBinaryDescriptor(0, projection, &descriptor);
+  EXPECT_TRUE(descriptor.none());
+
+  index.ProjectDescriptor(queries.data.row(1), &projection);
+  index.ConvertProjectedToBinaryDescriptor(1, projection, &descriptor);
+  EXPECT_EQ(descriptor, std::bitset<64>(1));
+  index.ProjectDescriptor(queries.data.row(0), &projection);
+  index.ConvertProjectedToBinaryDescriptor(1, projection, &descriptor);
+  EXPECT_TRUE(descriptor.none());
+
+  const auto between = CreateScalarDescriptors({0});
+  index.ProjectDescriptor(between.data.row(0), &projection);
+  index.ConvertProjectedToBinaryDescriptor(0, projection, &descriptor);
+  EXPECT_EQ(descriptor, std::bitset<64>(1));
+  index.ConvertProjectedToBinaryDescriptor(1, projection, &descriptor);
+  EXPECT_TRUE(descriptor.none());
 }
 
 TEST(VisualIndex, MultiwordMatchesRetainMaximumScore) {
