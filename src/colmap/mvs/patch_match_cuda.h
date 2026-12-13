@@ -12,6 +12,7 @@
 #include "colmap/mvs/patch_match.h"
 #include "colmap/util/cuda_to_hip.h"
 
+#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <vector>
@@ -32,8 +33,8 @@ class PatchMatchCuda {
   std::vector<int> GetConsistentImageIdxs() const;
 
  private:
-  template <int kWindowSize, int kWindowStep>
-  void RunWithWindowSizeAndStep();
+  template <int kWindowSize, int kWindowStep, typename Storage>
+  void RunWithWindowSizeAndStep(std::unique_ptr<GpuMat<Storage>>& cost_map);
 
   void ComputeCudaConfig();
 
@@ -45,7 +46,8 @@ class PatchMatchCuda {
   void InitWorkspaceMemory();
 
   // Rotate reference image by 90 degrees in counter-clockwise direction.
-  void Rotate();
+  template <typename Storage>
+  void Rotate(std::unique_ptr<GpuMat<Storage>>& cost_map);
 
   const PatchMatchOptions options_;
   const PatchMatch::Problem problem_;
@@ -98,6 +100,10 @@ class PatchMatchCuda {
   std::unique_ptr<GpuMat<float>> sel_prob_map_;
   std::unique_ptr<GpuMat<float>> prev_sel_prob_map_;
   std::unique_ptr<GpuMat<float>> cost_map_;
+#ifndef COLMAP_HIP_ENABLED
+  std::unique_ptr<GpuMat<uint16_t>> compact_cost_map_;
+  std::unique_ptr<GpuMat<uint32_t>> cost_domain_error_;
+#endif
   std::unique_ptr<GpuMatPRNG> rand_state_map_;
   std::unique_ptr<GpuMat<uint8_t>> consistency_mask_;
 

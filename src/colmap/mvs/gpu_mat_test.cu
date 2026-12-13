@@ -8,10 +8,40 @@
 #include "colmap/mvs/gpu_mat.h"
 #include "colmap/mvs/gpu_mat_prng.h"
 
+#ifndef COLMAP_HIP_ENABLED
+#include "colmap/mvs/unorm16.h"
+
+#include <array>
+#endif
+
 #include <gtest/gtest.h>
 
 namespace colmap {
 namespace mvs {
+
+#ifndef COLMAP_HIP_ENABLED
+namespace {
+
+__global__ void EncodeUnorm16Costs(GpuMatView<uint16_t> codes) {
+  // Two values straddle rounded midpoints; 1.0f is an exact even tie.
+  constexpr uint32_t values[] = {
+      0x00000000u, 0x384000c0u, 0x3b808081u, 0x3f800000u, 0x40000000u};
+  const unsigned i = threadIdx.x;
+  codes.Set(
+      0, i, 0, unorm16::RoundScaled(__uint_as_float(values[i]), 32767.5f));
+}
+
+}  // namespace
+
+TEST(GpuMat, NccCostUnorm16Rounding) {
+  GpuMat<uint16_t> codes(5, 1, 1);
+  EncodeUnorm16Costs<<<1, 5>>>(codes.View());
+  CUDA_SAFE_CALL(cudaGetLastError());
+  std::array<uint16_t, 5> actual;
+  codes.CopyToHost(actual.data(), sizeof(actual));
+  EXPECT_EQ(actual, (std::array<uint16_t, 5>{0, 1, 129, 32768, 65535}));
+}
+#endif
 
 TEST(GpuMat, FillWithVector) {
   GpuMat<float> array(100, 100, 2);

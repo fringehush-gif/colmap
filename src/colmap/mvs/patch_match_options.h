@@ -94,6 +94,10 @@ struct PatchMatchOptions {
   // Whether to write the consistency graph.
   bool write_consistency_graph = false;
 
+  // Store persisted NCC costs as lossy UNORM16 (CUDA radius 5, step 1).
+  // Use a clean dense workspace when changing this option.
+  bool ncc_cost_unorm16 = false;
+
   void Print() const;
   bool Check() const;
 };

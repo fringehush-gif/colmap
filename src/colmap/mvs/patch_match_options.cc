@@ -21,6 +21,7 @@ void PatchMatchOptions::Print() const {
   PrintOption(depth_max);
   PrintOption(window_radius);
   PrintOption(window_step);
+  PrintOption(ncc_cost_unorm16);
   PrintOption(sigma_spatial);
   PrintOption(sigma_color);
   PrintOption(num_samples);
@@ -42,6 +43,15 @@ void PatchMatchOptions::Print() const {
 }
 
 bool PatchMatchOptions::Check() const {
+  if (ncc_cost_unorm16) {
+#if defined(COLMAP_CUDA_ENABLED) && !defined(COLMAP_HIP_ENABLED)
+    CHECK_OPTION_EQ(window_radius, 5);
+    CHECK_OPTION_EQ(window_step, 1);
+#else
+    LOG(ERROR) << "UNORM16 NCC costs require CUDA";
+    return false;
+#endif
+  }
   if (depth_min != -1.0f || depth_max != -1.0f) {
     CHECK_OPTION_IN(depth_min, 0.0f, depth_max);
   }
