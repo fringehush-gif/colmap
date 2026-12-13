@@ -18,6 +18,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <sstream>
 
 // The number of threads per Cuda thread block. Warning: Do not change this
@@ -1383,31 +1384,45 @@ __host__ __device__ size_t CheckpointRowCount(const size_t height) {
   return height / kCheckpointStripeRows + (height % kCheckpointStripeRows != 0);
 }
 
-bool CanUseCheckpointScratch(const PatchMatchOptions& options,
-                             const GpuMat<float>& cost_map,
-                             const GpuMat<float>& previous_probabilities) {
+size_t CheckpointScratchHeight(const PatchMatchOptions& options,
+                               const GpuMat<float>& cost_map,
+                               const GpuMat<float>& previous_probabilities) {
 #ifdef COLMAP_HIP_ENABLED
-  return false;
+  return 0;
 #else
-  if (options.window_radius != 5 || options.window_step != 1 ||
-      cost_map.GetDepth() <= 1) {
-    return false;
+  const size_t width = cost_map.GetWidth();
+  const size_t height = cost_map.GetHeight();
+  const size_t sources = cost_map.GetDepth();
+  if (options.window_radius != 5 || options.window_step != 1 || sources <= 1 ||
+      width == 0 || height == 0) {
+    return 0;
   }
-  const size_t dense_pitch = cost_map.GetWidth() * sizeof(float);
+  const size_t max_size = std::numeric_limits<size_t>::max();
+  if (width > max_size / sizeof(float)) {
+    return 0;
+  }
+  const size_t dense_pitch = width * sizeof(float);
   if (cost_map.GetPitch() != dense_pitch ||
       previous_probabilities.GetPitch() != dense_pitch) {
-    return false;
+    return 0;
   }
-  // Each orientation must fit its checkpoints and one stripe per source
-  // in the single scratch plane shared with rotation.
-  for (const size_t height : {cost_map.GetWidth(), cost_map.GetHeight()}) {
-    if (height == 0 ||
-        cost_map.GetDepth() >
-            height / (CheckpointRowCount(height) + kCheckpointStripeRows)) {
-      return false;
+  // Allow at most one eighth of a plane extra to avoid a full source volume.
+  // Rotation still uses the first width * height elements.
+  const size_t max_height = height + height / 8;
+  if (max_height < height || max_height > max_size / dense_pitch) {
+    return 0;
+  }
+  const size_t max_elements = width * max_height;
+  size_t elements = width * height;
+  for (const size_t rows : {height, width}) {
+    const size_t columns = width * height / rows;
+    const size_t scratch_rows = CheckpointRowCount(rows) + kCheckpointStripeRows;
+    if (sources > max_elements / columns / scratch_rows) {
+      return 0;
     }
+    elements = std::max(elements, columns * scratch_rows * sources);
   }
-  return true;
+  return elements / width + (elements % width != 0);
 #endif
 }
 
@@ -2381,10 +2396,12 @@ void PatchMatchCuda::InitWorkspaceMemory() {
 
   // The checkpoint path uses the raw scratch allocation as a dense plane.
   // Its allocated pitch can only increase the available byte capacity.
-  const bool checkpoint =
-      CanUseCheckpointScratch(options_, *cost_map_, *prev_sel_prob_map_);
+  const size_t scratch_height =
+      CheckpointScratchHeight(options_, *cost_map_, *prev_sel_prob_map_);
   sel_prob_map_ = std::make_unique<GpuMat<float>>(
-      ref_width_, ref_height_, checkpoint ? 1 : sources);
+      ref_width_,
+      scratch_height == 0 ? ref_height_ : scratch_height,
+      scratch_height == 0 ? sources : 1);
 
   const int ref_max_dim = std::max(ref_width_, ref_height_);
   global_workspace_ = std::make_unique<GpuMat<float>>(
