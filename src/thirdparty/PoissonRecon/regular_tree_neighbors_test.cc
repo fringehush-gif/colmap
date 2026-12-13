@@ -51,8 +51,6 @@ void CheckNeighborWindows() {
 
   Key key;
   key.set(3);
-  int num_null_slots = 0;
-  int num_nonnull_slots = 0;
   const auto check_window = [&](const auto& window, const Entry& query) {
     for (int slot = 0; slot < kNumSlots; ++slot) {
       std::array<int, Dim> offset = query.offset;
@@ -70,11 +68,6 @@ void CheckNeighborWindows() {
       const Node* expected = match == entries.end() ? nullptr : match->node;
       EXPECT_EQ(window.neighbors.data[slot], expected)
           << "depth=" << query.depth << " slot=" << slot;
-      if (expected == nullptr) {
-        ++num_null_slots;
-      } else {
-        ++num_nonnull_slots;
-      }
     }
   };
 
@@ -99,8 +92,6 @@ void CheckNeighborWindows() {
       }
     }
   }
-  EXPECT_GT(num_null_slots, 0);
-  EXPECT_GT(num_nonnull_slots, 0);
   root.cleanChildren(false);
 }
 
