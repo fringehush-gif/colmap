@@ -1416,7 +1416,8 @@ size_t CheckpointScratchHeight(const PatchMatchOptions& options,
   size_t elements = width * height;
   for (const size_t rows : {height, width}) {
     const size_t columns = width * height / rows;
-    const size_t scratch_rows = CheckpointRowCount(rows) + kCheckpointStripeRows;
+    const size_t scratch_rows =
+        CheckpointRowCount(rows) + kCheckpointStripeRows;
     if (sources > max_elements / columns / scratch_rows) {
       return 0;
     }
