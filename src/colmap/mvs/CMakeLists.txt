@@ -249,7 +249,12 @@ if(CUDA_ENABLED)
 
     COLMAP_ADD_TEST(
         NAME gpu_mat_test
-        SRCS gpu_mat_test.cu patch_match_controller_test.cc
+        SRCS gpu_mat_test.cu
+        LINK_LIBS colmap_mvs_cuda
+    )
+    COLMAP_ADD_TEST(
+        NAME patch_match_controller_test
+        SRCS patch_match_controller_test.cc
         LINK_LIBS colmap_mvs_cuda
     )
 endif()
