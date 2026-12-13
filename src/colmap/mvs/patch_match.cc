@@ -103,23 +103,34 @@ void PatchMatch::Run() {
 
   Check();
 
-  patch_match_cuda_ = std::make_unique<PatchMatchCuda>(options_, problem_);
-  patch_match_cuda_->Run();
+  if (options_.ncc_cost_unorm16) {
+    patch_match_cuda_.reset();
+    auto result = std::make_unique<PatchMatchCuda>(options_, problem_);
+    result->Run();
+    patch_match_cuda_ = std::move(result);
+  } else {
+    patch_match_cuda_ = std::make_unique<PatchMatchCuda>(options_, problem_);
+    patch_match_cuda_->Run();
+  }
 }
 
 DepthMap PatchMatch::GetDepthMap() const {
+  THROW_CHECK_NOTNULL(patch_match_cuda_);
   return patch_match_cuda_->GetDepthMap();
 }
 
 NormalMap PatchMatch::GetNormalMap() const {
+  THROW_CHECK_NOTNULL(patch_match_cuda_);
   return patch_match_cuda_->GetNormalMap();
 }
 
 Mat<float> PatchMatch::GetSelProbMap() const {
+  THROW_CHECK_NOTNULL(patch_match_cuda_);
   return patch_match_cuda_->GetSelProbMap();
 }
 
 ConsistencyGraph PatchMatch::GetConsistencyGraph() const {
+  THROW_CHECK_NOTNULL(patch_match_cuda_);
   const auto& ref_image = problem_.images->at(problem_.ref_image_idx);
   return ConsistencyGraph(ref_image.GetWidth(),
                           ref_image.GetHeight(),
@@ -141,6 +152,9 @@ PatchMatchController::PatchMatchController(
 }
 
 void PatchMatchController::Run() {
+  if (options_.ncc_cost_unorm16) {
+    THROW_CHECK(options_.Check());
+  }
   Timer run_timer;
   run_timer.Start();
   ReadWorkspace();

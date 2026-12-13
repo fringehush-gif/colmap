@@ -1153,6 +1153,11 @@ void OptionManager::AddPatchMatchStereoOptions() {
                    &patch_match_stereo->allow_missing_files);
   AddDefaultOption("PatchMatchStereo.write_consistency_graph",
                    &patch_match_stereo->write_consistency_graph);
+  AddDefaultOption("PatchMatchStereo.ncc_cost_unorm16",
+                   &patch_match_stereo->ncc_cost_unorm16,
+                   "Store persisted NCC costs as lossy UNORM16 "
+                   "(CUDA radius 5, step 1). Use a clean dense workspace "
+                   "when switching this option.");
   AddDefaultOption("PatchMatchStereo.num_threads",
                    &patch_match_stereo->num_threads);
 }

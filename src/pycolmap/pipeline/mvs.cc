@@ -163,6 +163,11 @@ void BindMVS(py::module& m) {
               "allow_missing_files",
               &PMOpts::allow_missing_files,
               "Whether to tolerate missing images/maps in the problem setup")
+          .def_readwrite("ncc_cost_unorm16",
+                         &PMOpts::ncc_cost_unorm16,
+                         "Store persisted NCC costs as lossy UNORM16 "
+                         "(CUDA radius 5, step 1). Use a clean dense workspace "
+                         "when switching this option.")
           .def_readwrite("write_consistency_graph",
                          &PMOpts::write_consistency_graph,
                          "Whether to write the consistency graph.")
