@@ -163,6 +163,12 @@ void BindMVS(py::module& m) {
               "allow_missing_files",
               &PMOpts::allow_missing_files,
               "Whether to tolerate missing images/maps in the problem setup")
+          .def_readwrite("probability_unorm16",
+                         &PMOpts::probability_unorm16,
+                         "Pack selection probabilities as lossy UNORM16 on "
+                         "eligible CUDA checkpoint views (radius 5, step 1). "
+                         "Other views use FP32. Use a clean workspace when "
+                         "switching this option.")
           .def_readwrite("write_consistency_graph",
                          &PMOpts::write_consistency_graph,
                          "Whether to write the consistency graph.")

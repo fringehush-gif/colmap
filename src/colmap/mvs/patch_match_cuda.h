@@ -32,8 +32,9 @@ class PatchMatchCuda {
   std::vector<int> GetConsistentImageIdxs() const;
 
  private:
-  template <int kWindowSize, int kWindowStep>
-  void RunWithWindowSizeAndStep();
+  template <int kWindowSize, int kWindowStep, typename Probability>
+  void RunWithWindowSizeAndStep(
+      const std::unique_ptr<GpuMat<Probability>>& previous);
 
   void ComputeCudaConfig();
 
@@ -97,6 +98,10 @@ class PatchMatchCuda {
   std::unique_ptr<GpuMat<float>> normal_map_;
   std::unique_ptr<GpuMat<float>> sel_prob_map_;
   std::unique_ptr<GpuMat<float>> prev_sel_prob_map_;
+#ifndef COLMAP_HIP_ENABLED
+  std::unique_ptr<GpuMat<uint16_t>> compact_sel_prob_map_;
+  std::unique_ptr<GpuMat<uint32_t>> probability_domain_error_;
+#endif
   std::unique_ptr<GpuMat<float>> cost_map_;
   std::unique_ptr<GpuMatPRNG> rand_state_map_;
   std::unique_ptr<GpuMat<uint8_t>> consistency_mask_;

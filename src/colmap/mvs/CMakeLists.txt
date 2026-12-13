@@ -252,6 +252,11 @@ if(CUDA_ENABLED)
         SRCS gpu_mat_test.cu
         LINK_LIBS colmap_mvs_cuda
     )
+    COLMAP_ADD_TEST(
+        NAME patch_match_controller_test
+        SRCS patch_match_controller_test.cc
+        LINK_LIBS colmap_mvs_cuda
+    )
 endif()
 
 # ROCm HIP support for MVS (patch_match_stereo on AMD GPUs).

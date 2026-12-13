@@ -1153,6 +1153,12 @@ void OptionManager::AddPatchMatchStereoOptions() {
                    &patch_match_stereo->allow_missing_files);
   AddDefaultOption("PatchMatchStereo.write_consistency_graph",
                    &patch_match_stereo->write_consistency_graph);
+  AddDefaultOption("PatchMatchStereo.probability_unorm16",
+                   &patch_match_stereo->probability_unorm16,
+                   "Pack selection probabilities as lossy UNORM16 on "
+                   "eligible CUDA checkpoint views (radius 5, step 1). "
+                   "Other views use FP32. Use a clean workspace when "
+                   "switching this option.");
   AddDefaultOption("PatchMatchStereo.num_threads",
                    &patch_match_stereo->num_threads);
 }
