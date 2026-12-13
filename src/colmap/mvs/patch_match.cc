@@ -153,7 +153,13 @@ PatchMatchController::PatchMatchController(
 
 void PatchMatchController::Run() {
   if (options_.ncc_cost_unorm16) {
-    THROW_CHECK(options_.Check());
+    auto validation_options = options_;
+    // Per-view setup infers both bounds if either bound is unset.
+    if (validation_options.depth_min < 0 || validation_options.depth_max < 0) {
+      validation_options.depth_min = -1;
+      validation_options.depth_max = -1;
+    }
+    THROW_CHECK(validation_options.Check());
   }
   Timer run_timer;
   run_timer.Start();
