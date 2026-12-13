@@ -1339,19 +1339,17 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
 #endif
     } else if (use_homography) {
 #if defined(COLMAP_CACHE_CPU_GUIDED_GEOMETRY)
-      std::vector<Eigen::Vector3f> homogeneous_points1(
-          image1.keypoints->size());
-      for (size_t i = 0; i < homogeneous_points1.size(); ++i) {
+      std::vector<Eigen::Vector2f> projected_points1(image1.keypoints->size());
+      for (size_t i = 0; i < projected_points1.size(); ++i) {
         const auto& keypoint = (*image1.keypoints)[i];
-        homogeneous_points1[i] =
-            H * Eigen::Vector3f(keypoint.x, keypoint.y, 1.0f);
+        projected_points1[i] =
+            (H * Eigen::Vector3f(keypoint.x, keypoint.y, 1.0f)).hnormalized();
       }
-      guided_filter = [&, homogeneous_points1 = std::move(homogeneous_points1)](
+      guided_filter = [&, projected_points1 = std::move(projected_points1)](
                           const Eigen::Index i1, const Eigen::Index i2) {
         const auto& keypoint2 = (*image2.keypoints)[i2];
         const Eigen::Vector2f p2(keypoint2.x, keypoint2.y);
-        return (homogeneous_points1[i1].hnormalized() - p2).squaredNorm() >
-               max_residual;
+        return (projected_points1[i1] - p2).squaredNorm() > max_residual;
       };
 #else
       guided_filter = [&](const Eigen::Index i1, const Eigen::Index i2) {
