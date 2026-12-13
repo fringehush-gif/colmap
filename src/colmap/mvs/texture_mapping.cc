@@ -125,23 +125,34 @@ std::vector<Eigen::Vector3f> ComputeFaceNormals(const PlyMesh& mesh) {
 }
 
 FaceAdjacencyMap BuildFaceAdjacency(const PlyMesh& mesh) {
+  struct EdgeFaces {
+    std::array<size_t, 2> face_ids;
+    int num_faces = 0;
+  };
+
   const size_t num_faces = mesh.faces.size();
-  NodeHashMap<uint64_t, std::vector<size_t>> edge_to_faces;
+  FlatHashMap<uint64_t, EdgeFaces> edge_to_faces;
   edge_to_faces.reserve(num_faces * 3);
 
   for (size_t fi = 0; fi < num_faces; ++fi) {
     const std::array<size_t, 3> idx = GetFaceIndices(mesh.faces[fi]);
     for (int e = 0; e < 3; ++e) {
       const uint64_t key = EdgeKey(idx[e], idx[(e + 1) % 3]);
-      edge_to_faces[key].push_back(fi);
+      EdgeFaces& faces = edge_to_faces[key];
+      if (faces.num_faces < 2) {
+        faces.face_ids[faces.num_faces++] = fi;
+      } else {
+        // Edges with more than two occurrences do not connect any faces.
+        faces.num_faces = 3;
+      }
     }
   }
 
   FaceAdjacencyMap adjacency(num_faces);
-  for (const auto& [edge_key, face_list] : edge_to_faces) {
-    if (face_list.size() == 2) {
-      adjacency[face_list[0]].push_back(face_list[1]);
-      adjacency[face_list[1]].push_back(face_list[0]);
+  for (const auto& [edge_key, faces] : edge_to_faces) {
+    if (faces.num_faces == 2) {
+      adjacency[faces.face_ids[0]].push_back(faces.face_ids[1]);
+      adjacency[faces.face_ids[1]].push_back(faces.face_ids[0]);
     }
   }
 
@@ -198,7 +209,6 @@ struct OcclusionTester {
       triangle_to_face.push_back(i);
     }
     tree.rebuild(triangles.begin(), triangles.end());
-    tree.accelerate_distance_queries();
   }
 
   bool IsOccluded(const Eigen::Vector3f& camera_center,
@@ -774,10 +784,7 @@ void ApplyGlobalColorCorrection(
   if (seam_edges.empty()) return;
 
   // Build per-region vertex-to-variable mapping.
-  struct RegionVertexMap {
-    NodeHashMap<size_t, size_t> vert_to_var;
-  };
-  std::vector<RegionVertexMap> region_vert_maps(regions.size());
+  std::vector<NodeHashMap<size_t, size_t>> region_vars(regions.size());
 
   std::vector<int> face_to_region(num_faces, -1);
   for (size_t ri = 0; ri < regions.size(); ++ri) {
@@ -793,15 +800,15 @@ void ApplyGlobalColorCorrection(
     const int right = face_to_region[seam.face_r];
     if (left < 0 || right < 0) continue;
     for (const size_t vertex : {seam.vert_a, seam.vert_b}) {
-      region_vert_maps[left].vert_to_var.try_emplace(vertex, kUnassigned);
-      region_vert_maps[right].vert_to_var.try_emplace(vertex, kUnassigned);
+      region_vars[left].try_emplace(vertex, kUnassigned);
+      region_vars[right].try_emplace(vertex, kUnassigned);
     }
   }
 
   // Retain the stock relative order of the remaining variables.
   size_t total_vars = 0;
   for (size_t ri = 0; ri < regions.size(); ++ri) {
-    auto& variables = region_vert_maps[ri].vert_to_var;
+    auto& variables = region_vars[ri];
     if (variables.empty()) continue;
     for (const size_t fi : regions[ri].face_ids) {
       for (const size_t vertex : GetFaceIndices(mesh.faces[fi])) {
@@ -838,15 +845,8 @@ void ApplyGlobalColorCorrection(
       if (ri_l < 0 || ri_r < 0) continue;
 
       for (const size_t sv : {se.vert_a, se.vert_b}) {
-        const auto it_l = region_vert_maps[ri_l].vert_to_var.find(sv);
-        const auto it_r = region_vert_maps[ri_r].vert_to_var.find(sv);
-        if (it_l == region_vert_maps[ri_l].vert_to_var.end() ||
-            it_r == region_vert_maps[ri_r].vert_to_var.end()) {
-          continue;
-        }
-
-        const size_t var_l = it_l->second;
-        const size_t var_r = it_r->second;
+        const size_t var_l = region_vars[ri_l].at(sv);
+        const size_t var_r = region_vars[ri_r].at(sv);
 
         const Eigen::Vector3f vert = GetVertex(mesh, sv);
         const Image& img_l = images[regions[ri_l].view_id];
@@ -908,7 +908,7 @@ void ApplyGlobalColorCorrection(
     const FaceRegion& region = regions[ri];
     const RegionProjection& rp = projections[ri];
     const PackRect& placement = layout.placements[ri];
-    const auto& variables = region_vert_maps[ri].vert_to_var;
+    const auto& variables = region_vars[ri];
     if (variables.empty()) continue;
 
     for (size_t i = 0; i < region.face_ids.size(); ++i) {
