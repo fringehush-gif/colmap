@@ -98,7 +98,7 @@ class CachedWorkspace : public Workspace {
   const DepthMap& GetDepthMap(int image_idx) override;
   const NormalMap& GetNormalMap(int image_idx) override;
 
-  // These handles retain their cached image even after eviction.
+  // These handles retain the requested component even after eviction.
   std::shared_ptr<const Bitmap> GetBitmapLease(int image_idx);
   std::shared_ptr<const DepthMap> GetDepthMapLease(int image_idx);
   std::shared_ptr<const NormalMap> GetNormalMapLease(int image_idx);
@@ -111,7 +111,7 @@ class CachedWorkspace : public Workspace {
     size_t num_bytes = 0;
     std::mutex mutex;
     std::unique_ptr<Bitmap> bitmap;
-    std::unique_ptr<DepthMap> depth_map;
+    std::shared_ptr<const DepthMap> depth_map;
     std::unique_ptr<NormalMap> normal_map;
 
    private:
