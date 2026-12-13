@@ -41,12 +41,12 @@ void WarnInsufficientPriorFocalLengths() {
                   "manually.";
 }
 
-size_t NumFramesForImages(const Reconstruction& reconstruction,
+size_t NumFramesForImages(const DatabaseCache& database_cache,
                           const FlatHashSet<image_t>& image_ids) {
   FlatHashSet<frame_t> frame_ids;
   frame_ids.reserve(image_ids.size());
   for (const image_t image_id : image_ids) {
-    frame_ids.insert(reconstruction.Image(image_id).FrameId());
+    frame_ids.insert(database_cache.Image(image_id).FrameId());
   }
   return frame_ids.size();
 }
@@ -63,16 +63,17 @@ struct ComponentDecomposition {
 ComponentDecomposition ComputeComponentsByRotationAveraging(
     const RotationEstimatorOptions& options,
     const PoseGraph& pose_graph,
-    const Reconstruction& base,
-    const std::vector<PosePrior>& pose_priors,
+    const DatabaseCache& database_cache,
     int min_model_size) {
+  Reconstruction base;
+  base.Load(database_cache);
   ComponentDecomposition result;
   const std::vector<FlatHashSet<image_t>> input_components =
       pose_graph.ConnectedImageIdsForFrameComponents(
           base, /*filter_unregistered=*/false);
 
   for (const auto& input_component : input_components) {
-    if (static_cast<int>(NumFramesForImages(base, input_component)) <
+    if (static_cast<int>(NumFramesForImages(database_cache, input_component)) <
         min_model_size) {
       ++result.num_too_small;
       continue;
@@ -88,7 +89,7 @@ ComponentDecomposition ComputeComponentsByRotationAveraging(
                                          component_pose_graph,
                                          input_component,
                                          reconstruction,
-                                         pose_priors)) {
+                                         database_cache.PosePriors())) {
       ++result.num_failed;
       continue;
     }
@@ -249,18 +250,8 @@ GlobalPipeline::ReconstructionStats GlobalPipeline::ReconstructMultiComponents(
     const GlobalMapperOptions& mapper_options) {
   ReconstructionStats stats;
 
-  // Build the base reconstruction, pose graph, and pose priors from the cache.
-  Reconstruction base;
-  base.Load(*database_cache_);
-  // Rotation decomposition does not use image observations. Release their
-  // buffers before copying the base for each component.
-  base.DeleteAllPoints2DAndPoints3D();
-  for (const auto& [image_id, _] : base.Images()) {
-    base.Image(image_id).SetPoints2D(std::vector<Point2D>());
-  }
   PoseGraph pose_graph;
   pose_graph.Load(*database_cache_->CorrespondenceGraph());
-  const std::vector<PosePrior>& pose_priors = database_cache_->PosePriors();
   if (pose_graph.Empty()) {
     LOG(ERROR) << "Cannot continue with empty pose graph";
     return stats;
@@ -274,8 +265,7 @@ GlobalPipeline::ReconstructionStats GlobalPipeline::ReconstructMultiComponents(
   ComponentDecomposition decomposition =
       ComputeComponentsByRotationAveraging(mapper_options.RotationAveraging(),
                                            pose_graph,
-                                           base,
-                                           pose_priors,
+                                           *database_cache_,
                                            options_.min_model_size);
   stats.num_failed += decomposition.num_failed;
   stats.num_too_small += decomposition.num_too_small;
@@ -292,7 +282,7 @@ GlobalPipeline::ReconstructionStats GlobalPipeline::ReconstructMultiComponents(
 
     const FlatHashSet<image_t>& image_ids = components[component_idx];
 
-    if (static_cast<int>(NumFramesForImages(base, image_ids)) <
+    if (static_cast<int>(NumFramesForImages(*database_cache_, image_ids)) <
         options_.min_model_size) {
       ++stats.num_too_small;
       continue;
@@ -306,7 +296,7 @@ GlobalPipeline::ReconstructionStats GlobalPipeline::ReconstructMultiComponents(
     DatabaseCache::Options cache_options;
     cache_options.image_names.reserve(image_ids.size());
     for (const image_t image_id : image_ids) {
-      cache_options.image_names.insert(base.Image(image_id).Name());
+      cache_options.image_names.insert(database_cache_->Image(image_id).Name());
     }
     const std::shared_ptr<DatabaseCache> component_cache =
         DatabaseCache::CreateFromCache(*database_cache_, cache_options);
