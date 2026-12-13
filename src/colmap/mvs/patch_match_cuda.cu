@@ -10,6 +10,10 @@
 #define _USE_MATH_DEFINES
 
 #include "colmap/mvs/patch_match_cuda.h"
+
+#ifndef COLMAP_HIP_ENABLED
+#include "colmap/mvs/unorm16.h"
+#endif
 #include "colmap/util/cuda.h"
 #include "colmap/util/cudacc.h"
 #include "colmap/util/logging.h"
@@ -20,6 +24,7 @@
 #include <cstdint>
 #include <limits>
 #include <sstream>
+#include <type_traits>
 
 // The number of threads per Cuda thread block. Warning: Do not change this
 // value, since the templated window sizes rely on this value.
@@ -1386,7 +1391,7 @@ __host__ __device__ size_t CheckpointRowCount(const size_t height) {
 
 size_t CheckpointScratchHeight(const PatchMatchOptions& options,
                                const GpuMat<float>& cost_map,
-                               const GpuMat<float>& previous_probabilities) {
+                               const GpuMat<float>* previous_probabilities) {
 #ifdef COLMAP_HIP_ENABLED
   return 0;
 #else
@@ -1403,7 +1408,8 @@ size_t CheckpointScratchHeight(const PatchMatchOptions& options,
   }
   const size_t dense_pitch = width * sizeof(float);
   if (cost_map.GetPitch() != dense_pitch ||
-      previous_probabilities.GetPitch() != dense_pitch) {
+      (previous_probabilities &&
+       previous_probabilities->GetPitch() != dense_pitch)) {
     return 0;
   }
   // Allow at most one eighth of a plane extra to avoid a full source volume.
@@ -1433,48 +1439,84 @@ bool UsesCheckpointScratch(const GpuMat<float>& scratch, const size_t sources) {
   return sources > 1 && scratch.GetDepth() == 1;
 }
 
-// Both admitted orientations have the same dense FP32 bytes per source.
-GpuMatView<float> CheckpointVolumeView(GpuMat<float>& storage,
-                                       const size_t width,
-                                       const size_t height) {
-  return {storage.GetPtr(),
-          width * sizeof(float),
-          width,
-          height,
-          storage.GetDepth()};
+// Both orientations have the same dense number of elements per source.
+template <typename T>
+GpuMatView<T> CheckpointVolumeView(GpuMat<T>& storage,
+                                   const size_t width,
+                                   const size_t height) {
+  return {
+      storage.GetPtr(), width * sizeof(T), width, height, storage.GetDepth()};
 }
 
-void RotateCheckpointVolume(GpuMat<float>& storage,
+template <typename T>
+void RotateCheckpointVolume(GpuMat<T>& storage,
                             GpuMat<float>& scratch,
                             const size_t width,
                             const size_t height) {
-  const size_t src_pitch = width * sizeof(float);
-  const size_t dst_pitch = height * sizeof(float);
+  const size_t src_pitch = width * sizeof(T);
+  const size_t dst_pitch = height * sizeof(T);
   const size_t plane_elements = width * height;
   THROW_CHECK_EQ(plane_elements, storage.GetWidth() * storage.GetHeight());
   for (size_t source = 0; source < storage.GetDepth(); ++source) {
-    float* const plane = storage.GetPtr() + source * plane_elements;
+    T* const plane = storage.GetPtr() + source * plane_elements;
+    T* const scratch_plane = reinterpret_cast<T*>(scratch.GetPtr());
     CudaRotate(plane,
-               scratch.GetPtr(),
+               scratch_plane,
                static_cast<int>(width),
                static_cast<int>(height),
                static_cast<int>(src_pitch),
                static_cast<int>(dst_pitch));
     CUDA_SAFE_CALL(cudaGetLastError());
     CUDA_SAFE_CALL(cudaMemcpy(plane,
-                              scratch.GetPtr(),
-                              plane_elements * sizeof(float),
+                              scratch_plane,
+                              plane_elements * sizeof(T),
                               cudaMemcpyDeviceToDevice));
   }
   CUDA_SYNC_AND_CHECK();
 }
+
+GpuMatView<float> MakeProbabilityView(GpuMatView<float> values, uint32_t*) {
+  return values;
+}
+
+#ifndef COLMAP_HIP_ENABLED
+constexpr float kProbabilityCodeStep = 0x1.0001p-16f;
+
+struct ProbabilityUnorm16View {
+  GpuMatView<uint16_t> codes;
+  uint32_t* invalid;
+
+  __device__ float Get(size_t row, size_t col, size_t source) const {
+    return __fmul_rn(static_cast<float>(codes.Get(row, col, source)),
+                     kProbabilityCodeStep);
+  }
+
+  __device__ void Set(size_t row, size_t col, size_t source, float value) {
+    // Same unit-scale endpoint roundoff budget as the original codec.
+    constexpr float kEndpointRoundoff = 0x1p-21f;
+    if (!(value >= -kEndpointRoundoff && value <= 1.0f + kEndpointRoundoff)) {
+      atomicOr(invalid, 1u);
+      codes.Set(row, col, source, uint16_t{0});
+      return;
+    }
+    const float bounded = value < 0.0f ? 0.0f : (value > 1.0f ? 1.0f : value);
+    codes.Set(row, col, source, unorm16::RoundScaled(bounded, 65535.0f));
+  }
+};
+
+ProbabilityUnorm16View MakeProbabilityView(GpuMatView<uint16_t> codes,
+                                           uint32_t* invalid) {
+  return {codes, invalid};
+}
+#endif
 
 template <int kWindowSize,
           int kWindowStep,
           bool kGeomConsistencyTerm = false,
           bool kFilterPhotoConsistency = false,
           bool kFilterGeomConsistency = false,
-          bool kCheckpoint = false>
+          bool kCheckpoint = false,
+          typename ProbabilityView>
 __global__ void SweepFromTopToBottomCooperative(
     const RefCamera ref_camera,
     GpuMatView<float> global_workspace,
@@ -1484,7 +1526,7 @@ __global__ void SweepFromTopToBottomCooperative(
     GpuMatView<float> normal_map,
     GpuMatView<uint8_t> consistency_mask,
     GpuMatView<float> sel_prob_map,
-    const GpuMatView<float> prev_sel_prob_map,
+    const ProbabilityView prev_sel_prob_map,
     const cudaTextureObject_t ref_image_texture,
     const GpuMatView<float> ref_sum_image,
     const GpuMatView<float> ref_squared_sum_image,
@@ -1513,8 +1555,13 @@ __global__ void SweepFromTopToBottomCooperative(
       kCheckpointStripeRows,
       cost_map.GetDepth()};
   const GpuMatView<float> betas = kCheckpoint ? stripe : sel_prob_map;
-  GpuMatView<float> probabilities =
-      kCheckpoint ? prev_sel_prob_map : sel_prob_map;
+  auto probabilities = [&]() {
+    if constexpr (kCheckpoint) {
+      return prev_sel_prob_map;
+    } else {
+      return sel_prob_map;
+    }
+  }();
   LikelihoodComputer likelihood_computer(options.ncc_sigma,
                                          options.min_triangulation_angle,
                                          options.incident_angle_sigma);
@@ -1797,6 +1844,9 @@ PatchMatchCuda::PatchMatchCuda(const PatchMatchOptions& options,
       ref_width_(0),
       ref_height_(0),
       rotation_in_half_pi_(0) {
+  if (options_.probability_unorm16) {
+    THROW_CHECK(options_.Check());
+  }
   SetBestCudaDevice(std::stoi(options_.gpu_index));
   InitRefImage();
   InitSourceImages();
@@ -1805,23 +1855,41 @@ PatchMatchCuda::PatchMatchCuda(const PatchMatchOptions& options,
 }
 
 void PatchMatchCuda::Run() {
-  THROW_CHECK(sel_prob_map_ != nullptr && prev_sel_prob_map_ != nullptr);
-  if (UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size())) {
+  THROW_CHECK(sel_prob_map_ != nullptr);
+  const auto run_checkpoint = [this](auto& previous) {
     THROW_CHECK_EQ(rotation_in_half_pi_, 0);
     try {
-      RunWithWindowSizeAndStep<11, 1>();
+      RunWithWindowSizeAndStep<11, 1>(previous);
+#ifndef COLMAP_HIP_ENABLED
+      if (compact_sel_prob_map_) {
+        uint32_t invalid = 0;
+        probability_domain_error_->CopyToHost(&invalid, sizeof(invalid));
+        THROW_CHECK_EQ(invalid, 0u)
+            << "UNORM16 probability saw nonfinite/out-of-range state";
+      }
+#endif
     } catch (...) {
-      // Reject retries and probability export after a partial checkpoint sweep.
-      prev_sel_prob_map_.reset();
+      previous.reset();
       sel_prob_map_.reset();
       throw;
     }
+  };
+#ifndef COLMAP_HIP_ENABLED
+  if (compact_sel_prob_map_) {
+    run_checkpoint(compact_sel_prob_map_);
+    return;
+  }
+#endif
+  THROW_CHECK(prev_sel_prob_map_ != nullptr);
+  if (UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size())) {
+    run_checkpoint(prev_sel_prob_map_);
     return;
   }
 
-#define CASE_WINDOW_RADIUS(window_radius, window_step)              \
-  case window_radius:                                               \
-    RunWithWindowSizeAndStep<2 * window_radius + 1, window_step>(); \
+#define CASE_WINDOW_RADIUS(window_radius, window_step)            \
+  case window_radius:                                             \
+    RunWithWindowSizeAndStep<2 * window_radius + 1, window_step>( \
+        prev_sel_prob_map_);                                      \
     break;
 
 #define CASE_WINDOW_STEP(window_step)                          \
@@ -1869,20 +1937,39 @@ void PatchMatchCuda::Run() {
 }
 
 DepthMap PatchMatchCuda::GetDepthMap() const {
+  THROW_CHECK(!options_.probability_unorm16 || sel_prob_map_ != nullptr);
   return DepthMap(
       depth_map_->CopyToMat(), options_.depth_min, options_.depth_max);
 }
 
 NormalMap PatchMatchCuda::GetNormalMap() const {
+  THROW_CHECK(!options_.probability_unorm16 || sel_prob_map_ != nullptr);
   return NormalMap(normal_map_->CopyToMat());
 }
 
 Mat<float> PatchMatchCuda::GetSelProbMap() const {
+#ifndef COLMAP_HIP_ENABLED
+  if (compact_sel_prob_map_) {
+    Mat<float> result(
+        ref_width_, ref_height_, compact_sel_prob_map_->GetDepth());
+    std::vector<uint16_t> codes(result.GetData().size());
+    CUDA_SAFE_CALL(cudaMemcpy(codes.data(),
+                              compact_sel_prob_map_->GetPtr(),
+                              codes.size() * sizeof(uint16_t),
+                              cudaMemcpyDeviceToHost));
+    std::transform(
+        codes.begin(), codes.end(), result.GetPtr(), [](uint16_t code) {
+          return static_cast<float>(code) * kProbabilityCodeStep;
+        });
+    return result;
+  }
+#endif
   THROW_CHECK(prev_sel_prob_map_ != nullptr);
   return prev_sel_prob_map_->CopyToMat();
 }
 
 std::vector<int> PatchMatchCuda::GetConsistentImageIdxs() const {
+  THROW_CHECK(!options_.probability_unorm16 || sel_prob_map_ != nullptr);
   const Mat<uint8_t> mask = consistency_mask_->CopyToMat();
   std::vector<int> consistent_image_idxs;
   std::vector<int> pixel_consistent_image_idxs;
@@ -1908,8 +1995,9 @@ std::vector<int> PatchMatchCuda::GetConsistentImageIdxs() const {
   return consistent_image_idxs;
 }
 
-template <int kWindowSize, int kWindowStep>
-void PatchMatchCuda::RunWithWindowSizeAndStep() {
+template <int kWindowSize, int kWindowStep, typename Probability>
+void PatchMatchCuda::RunWithWindowSizeAndStep(
+    const std::unique_ptr<GpuMat<Probability>>& previous) {
   // Wait for all initializations to finish.
   CUDA_SYNC_AND_CHECK();
 
@@ -1965,6 +2053,14 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
   const bool checkpoint =
       kCooperative &&
       UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size());
+  constexpr bool kPacked = std::is_same_v<Probability, uint16_t>;
+  uint32_t* domain_error = nullptr;
+#ifndef COLMAP_HIP_ENABLED
+  if constexpr (kPacked) {
+    THROW_CHECK(checkpoint);
+    domain_error = probability_domain_error_->GetPtr();
+  }
+#endif
 
   for (int iter = 0; iter < options_.num_iterations; ++iter) {
     CudaTimer iter_timer;
@@ -1986,9 +2082,10 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
       const auto cost_view =
           checkpoint ? CheckpointVolumeView(*cost_map_, width, height)
                      : cost_map_->View();
-      const auto previous_view =
-          checkpoint ? CheckpointVolumeView(*prev_sel_prob_map_, width, height)
-                     : prev_sel_prob_map_->View();
+      const auto previous_view = MakeProbabilityView(
+          checkpoint ? CheckpointVolumeView(*previous, width, height)
+                     : previous->View(),
+          domain_error);
 
 #define CALL_SWEEP_FUNC_IMPL(kernel, grid, block, ...)                        \
   kernel<kWindowSize,                                                         \
@@ -2019,7 +2116,13 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
   if constexpr (kCooperative) {                                            \
     const dim3 block(kCooperativeBlockWidth, kCooperativeSampleBatchSize); \
     const dim3 grid(static_cast<unsigned int>((width - 1) / block.x + 1)); \
-    if (checkpoint) {                                                      \
+    if constexpr (kPacked) {                                               \
+      CALL_SWEEP_FUNC_IMPL(SweepFromTopToBottomCooperative,                \
+                           grid,                                           \
+                           block,                                          \
+                           kFilterGeomConsistency,                         \
+                           true);                                          \
+    } else if (checkpoint) {                                               \
       CALL_SWEEP_FUNC_IMPL(SweepFromTopToBottomCooperative,                \
                            grid,                                           \
                            block,                                          \
@@ -2390,15 +2493,44 @@ void PatchMatchCuda::InitWorkspaceMemory() {
   normal_map_ = std::make_unique<GpuMat<float>>(ref_width_, ref_height_, 3);
 
   const size_t sources = problem_.src_image_idxs.size();
-  prev_sel_prob_map_ =
-      std::make_unique<GpuMat<float>>(ref_width_, ref_height_, sources);
-  prev_sel_prob_map_->FillWithScalar(0.5f);
-  cost_map_ = std::make_unique<GpuMat<float>>(ref_width_, ref_height_, sources);
+  size_t scratch_height = 0;
+#ifndef COLMAP_HIP_ENABLED
+  if (options_.probability_unorm16) {
+    cost_map_ =
+        std::make_unique<GpuMat<float>>(ref_width_, ref_height_, sources);
+    // Compact probabilities use a dense logical view even with a padded pitch.
+    scratch_height = CheckpointScratchHeight(options_, *cost_map_, nullptr);
+    if (scratch_height != 0) {
+      compact_sel_prob_map_ =
+          std::make_unique<GpuMat<uint16_t>>(ref_width_, ref_height_, sources);
+      probability_domain_error_ = std::make_unique<GpuMat<uint32_t>>(1, 1);
+      CUDA_SAFE_CALL(
+          cudaMemset(probability_domain_error_->GetPtr(), 0, sizeof(uint32_t)));
+      const dim3 block(32, 8);
+      const dim3 grid((ref_width_ - 1) / block.x + 1,
+                      (ref_height_ - 1) / block.y + 1);
+      // The dense logical view can reuse the same capacity after rotation.
+      internal::FillWithScalarKernel<uint16_t><<<grid, block>>>(
+          CheckpointVolumeView(*compact_sel_prob_map_, ref_width_, ref_height_),
+          uint16_t{32768});
+      CUDA_SYNC_AND_CHECK();
+    }
+  }
+#endif
+  if (scratch_height == 0) {
+    prev_sel_prob_map_ =
+        std::make_unique<GpuMat<float>>(ref_width_, ref_height_, sources);
+    prev_sel_prob_map_->FillWithScalar(0.5f);
+    if (!cost_map_) {
+      cost_map_ =
+          std::make_unique<GpuMat<float>>(ref_width_, ref_height_, sources);
+    }
+    scratch_height =
+        CheckpointScratchHeight(options_, *cost_map_, prev_sel_prob_map_.get());
+  }
 
   // The checkpoint path uses the raw scratch allocation as a dense plane.
   // Its allocated pitch can only increase the available byte capacity.
-  const size_t scratch_height =
-      CheckpointScratchHeight(options_, *cost_map_, *prev_sel_prob_map_);
   sel_prob_map_ = std::make_unique<GpuMat<float>>(
       ref_width_,
       scratch_height == 0 ? ref_height_ : scratch_height,
@@ -2481,7 +2613,16 @@ void PatchMatchCuda::Rotate() {
 
   if (checkpoint) {
     // The checkpoint/stripe storage is dead after the completed sweep.
-    RotateCheckpointVolume(*prev_sel_prob_map_, *sel_prob_map_, height, width);
+#ifndef COLMAP_HIP_ENABLED
+    if (compact_sel_prob_map_) {
+      RotateCheckpointVolume(
+          *compact_sel_prob_map_, *sel_prob_map_, height, width);
+    } else
+#endif
+    {
+      RotateCheckpointVolume(
+          *prev_sel_prob_map_, *sel_prob_map_, height, width);
+    }
     RotateCheckpointVolume(*cost_map_, *sel_prob_map_, height, width);
     ComputeCudaConfig();
     return;

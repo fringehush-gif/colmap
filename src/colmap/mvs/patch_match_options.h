@@ -94,6 +94,10 @@ struct PatchMatchOptions {
   // Whether to write the consistency graph.
   bool write_consistency_graph = false;
 
+  // Store committed selection probabilities as UNORM16 when the CUDA
+  // checkpoint path is admitted. Non-admitted views use existing FP32 storage.
+  bool probability_unorm16 = false;
+
   void Print() const;
   bool Check() const;
 };
