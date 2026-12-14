@@ -83,6 +83,25 @@ std::string PathToUtf8(const std::filesystem::path& path) {
   return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
 
+void SetChannelCount(OIIO::ImageSpec& spec, const int channels) {
+  spec.nchannels = channels;
+  spec.default_channel_names();
+  spec.channelformats.clear();
+}
+
+void ConvertRGBToGray(const uint8_t* rgb,
+                      const size_t num_pixels,
+                      uint8_t* gray) {
+  for (size_t i = 0; i < num_pixels; ++i) {
+    // The weighted sum is non-negative, so adding 0.5 before truncating
+    // implements rounding and allows the loop to be vectorized.
+    gray[i] =
+        // NOLINTNEXTLINE(bugprone-incorrect-roundings)
+        static_cast<uint8_t>(.2126f * rgb[3 * i + 0] + .7152f * rgb[3 * i + 1] +
+                             .0722f * rgb[3 * i + 2] + .5f);
+  }
+}
+
 std::vector<uint8_t> ConvertColorSpace(const uint8_t* src_data,
                                        int width,
                                        int height,
@@ -446,11 +465,43 @@ bool Bitmap::Read(const std::filesystem::path& path,
   }
 
   // Decode into locals so that failures leave the bitmap unchanged.
-  std::vector<uint8_t> data(static_cast<size_t>(image_spec.width) *
-                            image_spec.height * channels);
-  // Note that OIIO supports reading a subset of channels.
-  const bool read_success =
-      input->read_image(0, 0, 0, channels, OIIO::TypeDesc::UINT8, data.data());
+  const int width = image_spec.width;
+  const int height = image_spec.height;
+  // The JPEG input plugin exposes zero-origin, untiled UINT8 scanlines.
+  const bool read_gray_jpeg = !as_rgb && !linearize_colorspace &&
+                              file_channels == 3 &&
+                              std::string_view(input->format_name()) == "jpeg";
+  const size_t row_pixels = width;
+  std::vector<uint8_t> data(row_pixels * height *
+                            (read_gray_jpeg ? 1 : channels));
+  bool read_success = true;
+  if (read_gray_jpeg) {
+    constexpr int kBatchRows = 64;
+    std::vector<uint8_t> rgb_rows(3 * row_pixels *
+                                  std::min(kBatchRows, height));
+    for (int begin = 0; begin < height;) {
+      const int end = begin + std::min(kBatchRows, height - begin);
+      read_success = input->read_scanlines(0,
+                                           0,
+                                           begin,
+                                           end,
+                                           0,
+                                           0,
+                                           channels,
+                                           OIIO::TypeDesc::UINT8,
+                                           rgb_rows.data());
+      if (!read_success) {
+        break;
+      }
+      ConvertRGBToGray(rgb_rows.data(),
+                       row_pixels * (end - begin),
+                       data.data() + row_pixels * begin);
+      begin = end;
+    }
+  } else {
+    read_success = input->read_image(
+        0, 0, 0, channels, OIIO::TypeDesc::UINT8, data.data());
+  }
   if (!read_success) {
     VLOG(3) << "Could not read pixels from " << path
             << ", error = " << input->geterror();
@@ -460,6 +511,10 @@ bool Bitmap::Read(const std::filesystem::path& path,
   auto meta_data = std::make_unique<OIIOMetaData>();
   meta_data->image_spec = image_spec;
   meta_data->image_spec.nchannels = channels;
+  if (read_gray_jpeg) {
+    channels = 1;
+    SetChannelCount(meta_data->image_spec, channels);
+  }
 
   const bool close_success = input->close();
   if (!close_success) {
@@ -698,14 +753,7 @@ Bitmap Bitmap::CloneAsGrey() const {
     cloned.channels_ = 1;
     cloned.linear_colorspace_ = linear_colorspace_;
     cloned.data_.resize(width_ * height_);
-    for (size_t i = 0; i < cloned.data_.size(); ++i) {
-      // The weighted sum is non-negative, so adding 0.5 before truncating is
-      // equivalent to std::round and allows the loop to be vectorized.
-      // NOLINTNEXTLINE(bugprone-incorrect-roundings)
-      cloned.data_[i] = static_cast<uint8_t>(.2126f * data_[3 * i + 0] +
-                                             .7152f * data_[3 * i + 1] +
-                                             .0722f * data_[3 * i + 2] + .5f);
-    }
+    ConvertRGBToGray(data_.data(), cloned.data_.size(), cloned.data_.data());
     CloneMetadata(&cloned);
     return cloned;
   }
@@ -787,9 +835,7 @@ void Bitmap::CloneMetadata(Bitmap* target) const {
   target_meta_data->image_spec.width = target->Width();
   target_meta_data->image_spec.height = target->Height();
   if (target_meta_data->image_spec.nchannels != target->Channels()) {
-    target_meta_data->image_spec.nchannels = target->Channels();
-    target_meta_data->image_spec.default_channel_names();
-    target_meta_data->image_spec.channelformats.clear();
+    SetChannelCount(target_meta_data->image_spec, target->Channels());
   }
 }
 
