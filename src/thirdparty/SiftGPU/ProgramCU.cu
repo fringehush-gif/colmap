@@ -1439,20 +1439,12 @@ void __global__ MultiplyDescriptor_Kernel(cudaTextureObject_t texDes1, cudaTextu
 	///////////////////////////////////////////////////////////////
 	//Load feature descriptors
 	///////////////////////////////////////////////////////////////
-#if MULT_BLOCK_DIMY == 16
-	uint4 v = tex1Dfetch<uint4>(texDes1, read_idx1);
-	data1[cache_idx1]   = v.x;	data1[cache_idx1+1] = v.y;
-	data1[cache_idx1+2] = v.z;	data1[cache_idx1+3] = v.w;
-#elif MULT_BLOCK_DIMY == 8
-	if(threadIdx.x < 64)
+	if(threadIdx.x < 8 * MULT_BLOCK_DIMY)
 	{
 		uint4 v = tex1Dfetch<uint4>(texDes1, read_idx1);
 		data1[cache_idx1]   = v.x;		data1[cache_idx1+1] = v.y;
 		data1[cache_idx1+2] = v.z;		data1[cache_idx1+3] = v.w;
 	}
-#else
-#error
-#endif
 	__syncthreads();
 
 	///
@@ -1553,14 +1545,7 @@ void __global__ MultiplyDescriptorG_Kernel(cudaTextureObject_t texDes1, cudaText
 	int read_idx2 = idx2 * 8;
 	int col4 = threadIdx.x & 0x3, row4 = threadIdx.x >> 2;
 	int cache_idx1 = IMUL(row4, 17) + (col4 << 2);
-#if MULT_BLOCK_DIMY == 16
-	uint4 v = tex1Dfetch<uint4>(texDes1, read_idx1);
-	data1[cache_idx1]   = v.x;
-	data1[cache_idx1+1] = v.y;
-	data1[cache_idx1+2] = v.z;
-	data1[cache_idx1+3] = v.w;
-#elif MULT_BLOCK_DIMY == 8
-	if(threadIdx.x < 64)
+	if(threadIdx.x < 8 * MULT_BLOCK_DIMY)
 	{
 		uint4 v = tex1Dfetch<uint4>(texDes1, read_idx1);
 		data1[cache_idx1]   = v.x;
@@ -1568,9 +1553,6 @@ void __global__ MultiplyDescriptorG_Kernel(cudaTextureObject_t texDes1, cudaText
 		data1[cache_idx1+2] = v.z;
 		data1[cache_idx1+3] = v.w;
 	}
-#else
-#error
-#endif
 	__syncthreads();
 	if(threadIdx.x < MULT_BLOCK_DIMY * 2)
 	{
@@ -1737,14 +1719,7 @@ void __global__ MultiplyDescriptorGRay_Kernel(cudaTextureObject_t texDes1, cudaT
 	int read_idx2 = idx2 * 8;
 	int col4 = threadIdx.x & 0x3, row4 = threadIdx.x >> 2;
 	int cache_idx1 = IMUL(row4, 17) + (col4 << 2);
-#if MULT_BLOCK_DIMY == 16
-	uint4 v = tex1Dfetch<uint4>(texDes1, read_idx1);
-	data1[cache_idx1]   = v.x;
-	data1[cache_idx1+1] = v.y;
-	data1[cache_idx1+2] = v.z;
-	data1[cache_idx1+3] = v.w;
-#elif MULT_BLOCK_DIMY == 8
-	if(threadIdx.x < 64)
+	if(threadIdx.x < 8 * MULT_BLOCK_DIMY)
 	{
 		uint4 v = tex1Dfetch<uint4>(texDes1, read_idx1);
 		data1[cache_idx1]   = v.x;
@@ -1752,12 +1727,8 @@ void __global__ MultiplyDescriptorGRay_Kernel(cudaTextureObject_t texDes1, cudaT
 		data1[cache_idx1+2] = v.z;
 		data1[cache_idx1+3] = v.w;
 	}
-#else
-#error
-#endif
 	__syncthreads();
-	// Strided fill: a single pass leaves a garbage tail once the tile exceeds the
-	// block width (MULT_BLOCK_DIMY == 16 gives 192 > 128).
+	// Fill the location tile.
 	for(int j = threadIdx.x; j < MULT_BLOCK_DIMY * 12; j += MULT_TBLOCK_DIMX)
 	{
 		loc1[j] = tex1Dfetch<float>(texLoc1, 12 * idx01 + j);
@@ -1888,24 +1859,13 @@ void ProgramCU::MultiplyDescriptorGRay(CuTexImage* des1, CuTexImage* des2,
 }
 
 #define ROWMATCH_BLOCK_WIDTH 32
-#define ROWMATCH_BLOCK_HEIGHT 1
 
 void __global__  RowMatch_Kernel(int*d_dot, int* d_result, int num2, float distmax, float ratiomax)
 {
-#if ROWMATCH_BLOCK_HEIGHT == 1
 	__shared__ int dotmax[ROWMATCH_BLOCK_WIDTH];
 	__shared__ int dotnxt[ROWMATCH_BLOCK_WIDTH];
 	__shared__ int dotidx[ROWMATCH_BLOCK_WIDTH];
 	int	row = blockIdx.y;
-#else
-	__shared__ int x_dotmax[ROWMATCH_BLOCK_HEIGHT][ROWMATCH_BLOCK_WIDTH];
-	__shared__ int x_dotnxt[ROWMATCH_BLOCK_HEIGHT][ROWMATCH_BLOCK_WIDTH];
-	__shared__ int x_dotidx[ROWMATCH_BLOCK_HEIGHT][ROWMATCH_BLOCK_WIDTH];
-	int*	dotmax = x_dotmax[threadIdx.y];
-	int*	dotnxt = x_dotnxt[threadIdx.y];
-	int*	dotidx = x_dotidx[threadIdx.y];
-	int row = IMUL(blockIdx.y, ROWMATCH_BLOCK_HEIGHT) + threadIdx.y;
-#endif
 
 	int base_address = IMUL(row , num2);
 	int t_dotmax = 0, t_dotnxt = 0, t_dotidx = -1;
@@ -1954,8 +1914,8 @@ void ProgramCU::GetRowMatch(CuTexImage* texDot, CuTexImage* texMatch, float dist
 {
 	int num1 = texDot->GetImgHeight();
 	int num2 = texDot->GetImgWidth();
-	dim3 grid(1, num1/ROWMATCH_BLOCK_HEIGHT);
-	dim3 block(ROWMATCH_BLOCK_WIDTH, ROWMATCH_BLOCK_HEIGHT);
+	dim3 grid(1, num1);
+	dim3 block(ROWMATCH_BLOCK_WIDTH);
 	RowMatch_Kernel<<<grid, block>>>((int*)texDot->_cuData,
 		(int*)texMatch->_cuData, num2, distmax, ratiomax);
 }

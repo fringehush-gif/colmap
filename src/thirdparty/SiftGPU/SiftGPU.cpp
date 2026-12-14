@@ -143,16 +143,6 @@ inline void SiftGPU::InitSiftGPU()
 					<< "----------------------------------------------------------------------------\n";
 	}
 #else
-	if(GlobalUtil::_UseCUDA == 0  && GlobalUtil::_UseOpenCL == 0)
-	{
-		// GlobalUtil::InitGLParam(0);
-	}
-    if(GlobalUtil::_GoodOpenGL == 0)
-    {
-        GlobalUtil::_UseCUDA = 1;
-        std::cerr << "Switch from OpenGL to CUDA\n";
-    }
-
     if(GlobalUtil::_UseCUDA && !PyramidCU::CheckCudaDevice(GlobalUtil::_DeviceIndex))
     {
         std::cerr << "Switch from CUDA to OpenGL\n";
