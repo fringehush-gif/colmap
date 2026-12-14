@@ -329,6 +329,51 @@ TEST(ApplyRigConfig, WithDifferingDatabaseAndReconstructionIds) {
   EXPECT_EQ(database->ReadCamera(2, CameraSource::EXIF), exif_camera);
 }
 
+void ExpectCrossRigInferredIntrinsics(bool explicit_first) {
+  auto database = Database::Open(kInMemorySqliteDatabasePath);
+  Reconstruction reconstruction;
+  const auto camera = [](camera_t id, double focal) {
+    return Camera::CreateFromModelId(
+        id, CameraModelId::kSimplePinhole, focal, 64, 48);
+  };
+  reconstruction.AddCameraWithTrivialRig(camera(20, 100));
+  const auto add_sensor = [&](camera_t db_id, const char* prefix) {
+    database->WriteCamera(camera(db_id, 80), /*use_camera_id=*/true);
+    Image image;
+    image.SetImageId(db_id);
+    image.SetName(std::string(prefix) + "1");
+    image.SetCameraId(db_id);
+    database->WriteImage(image, /*use_image_id=*/true);
+    image.SetCameraId(20);
+    reconstruction.AddImageWithTrivialFrame(std::move(image), Rigid3d());
+    RigConfig config;
+    config.cameras.resize(1);
+    config.cameras.front().image_prefix = prefix;
+    config.cameras.front().ref_sensor = true;
+    return config;
+  };
+  const RigConfig inferred = add_sensor(2, "left_");
+  RigConfig explicit_config = add_sensor(3, "right_");
+  explicit_config.cameras.front().camera = camera(3, 300);
+  const std::vector<RigConfig> configs =
+      explicit_first ? std::vector<RigConfig>{explicit_config, inferred}
+                     : std::vector<RigConfig>{inferred, explicit_config};
+  ApplyRigConfig(configs, *database, &reconstruction);
+  EXPECT_DOUBLE_EQ(database->ReadCamera(2).FocalLength(), 100);
+  EXPECT_DOUBLE_EQ(database->ReadCamera(3).FocalLength(), 300);
+  EXPECT_DOUBLE_EQ(reconstruction.Camera(20).FocalLength(), 300);
+  EXPECT_EQ(reconstruction.NumRegFrames(), 2);
+  EXPECT_EQ(database->NumRigs(), 2);
+}
+
+TEST(ApplyRigConfig, PreservesInferredIntrinsicsWhenExplicitConfigRunsFirst) {
+  ExpectCrossRigInferredIntrinsics(/*explicit_first=*/true);
+}
+
+TEST(ApplyRigConfig, PreservesInferredIntrinsicsWhenExplicitConfigRunsLast) {
+  ExpectCrossRigInferredIntrinsics(/*explicit_first=*/false);
+}
+
 TEST(ApplyRigConfig, WithPartialReconstruction) {
   auto database = Database::Open(kInMemorySqliteDatabasePath);
   Reconstruction reconstruction;
