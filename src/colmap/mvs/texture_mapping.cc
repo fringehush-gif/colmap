@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <queue>
+#include <type_traits>
 #include <variant>
 
 #include <Eigen/Core>
@@ -26,13 +27,13 @@
 #include <boost/next_prior.hpp>
 #if CGAL_VERSION_MAJOR >= 6
 #include <CGAL/AABB_traits_3.h>
-#include <CGAL/AABB_triangle_primitive_3.h>
 #else
 #include <CGAL/AABB_traits.h>
-#include <CGAL/AABB_triangle_primitive.h>
 #endif
+#include <CGAL/AABB_primitive.h>
 #include <CGAL/AABB_tree.h>
 #include <CGAL/Simple_cartesian.h>
+#include <boost/property_map/property_map.hpp>
 #endif  // COLMAP_CGAL_ENABLED
 
 #ifdef _OPENMP
@@ -170,29 +171,48 @@ using CGALKernel = CGAL::Simple_cartesian<float>;
 using CGALPoint = CGALKernel::Point_3;
 using CGALTriangle = CGALKernel::Triangle_3;
 using CGALSegment = CGALKernel::Segment_3;
+template <typename Geometry>
+struct FaceGeometryMap {
+  using key_type = size_t;
+  using value_type = Geometry;
+  using reference = Geometry;
+  using category = boost::readable_property_map_tag;
+
+  const PlyMesh* mesh;
+
+  friend Geometry get(const FaceGeometryMap& map, size_t face_id) {
+    const auto [v0, v1, v2] = GetFaceIndices(map.mesh->faces[face_id]);
+    const auto point = [&](size_t vertex_id) {
+      const auto vertex = GetVertex(*map.mesh, vertex_id);
+      return CGALPoint(vertex.x(), vertex.y(), vertex.z());
+    };
+    if constexpr (std::is_same_v<Geometry, CGALPoint>) {
+      return point(v0);
+    } else {
+      return CGALTriangle(point(v0), point(v1), point(v2));
+    }
+  }
+};
+
+using CGALPrimitive = CGAL::AABB_primitive<size_t,
+                                           FaceGeometryMap<CGALTriangle>,
+                                           FaceGeometryMap<CGALPoint>,
+                                           CGAL::Tag_true,
+                                           CGAL::Tag_false>;
 #if CGAL_VERSION_MAJOR >= 6
-using CGALPrimitiveId =
-    CGAL::AABB_triangle_primitive_3<CGALKernel,
-                                    std::vector<CGALTriangle>::const_iterator>;
-using CGALTraits = CGAL::AABB_traits_3<CGALKernel, CGALPrimitiveId>;
+using CGALTraits = CGAL::AABB_traits_3<CGALKernel, CGALPrimitive>;
 #else
-using CGALPrimitiveId =
-    CGAL::AABB_triangle_primitive<CGALKernel,
-                                  std::vector<CGALTriangle>::const_iterator>;
-using CGALTraits = CGAL::AABB_traits<CGALKernel, CGALPrimitiveId>;
+using CGALTraits = CGAL::AABB_traits<CGALKernel, CGALPrimitive>;
 #endif
 using CGALAABBTree = CGAL::AABB_tree<CGALTraits>;
 
 struct OcclusionTester {
-  std::vector<CGALTriangle> triangles;
-  // Maps from index in `triangles` back to the original face index.
-  std::vector<size_t> triangle_to_face;
   CGALAABBTree tree;
 
   void Build(const PlyMesh& mesh) {
     const size_t num_faces = mesh.faces.size();
-    triangles.reserve(num_faces);
-    triangle_to_face.reserve(num_faces);
+    std::vector<size_t> face_ids;
+    face_ids.reserve(num_faces);
     for (size_t i = 0; i < num_faces; ++i) {
       const std::array<size_t, 3> idx = GetFaceIndices(mesh.faces[i]);
       const Eigen::Vector3f v0 = GetVertex(mesh, idx[0]);
@@ -202,12 +222,12 @@ struct OcclusionTester {
       // failures in intersection tests.
       const Eigen::Vector3f cross = (v1 - v0).cross(v2 - v0);
       if (cross.squaredNorm() < 1e-20f) continue;
-      triangles.emplace_back(CGALPoint(v0.x(), v0.y(), v0.z()),
-                             CGALPoint(v1.x(), v1.y(), v1.z()),
-                             CGALPoint(v2.x(), v2.y(), v2.z()));
-      triangle_to_face.push_back(i);
+      face_ids.push_back(i);
     }
-    tree.rebuild(triangles.begin(), triangles.end());
+    tree.rebuild(face_ids.begin(),
+                 face_ids.end(),
+                 FaceGeometryMap<CGALTriangle>{&mesh},
+                 FaceGeometryMap<CGALPoint>{&mesh});
   }
 
   bool IsOccluded(const Eigen::Vector3f& camera_center,
@@ -228,10 +248,7 @@ struct OcclusionTester {
     const auto intersection = tree.any_intersection(segment);
     if (!intersection) return false;
 
-    const auto& primitive_id = intersection->second;
-    const size_t tri_idx =
-        static_cast<size_t>(primitive_id - triangles.begin());
-    const size_t hit_face = triangle_to_face[tri_idx];
+    const size_t hit_face = intersection->second;
     if (hit_face == face_idx) return false;
 
 #if CGAL_VERSION_MAJOR >= 6
