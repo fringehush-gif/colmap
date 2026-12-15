@@ -1913,13 +1913,9 @@ _vl_sift_calc_raw_descriptor (VlSiftFilt const *f,
  ** @param sigma    keypoint scale.
  ** @param angle0   keypoint orientation.
  **
- ** The function runs the SIFT descriptor on raw data. Here @a image
- ** is a 2 x @a width x @a height array (by convention, the memory
- ** layout is a s such the first index is the fastest varying
- ** one). The first @a width x @a height layer of the array contains
- ** the gradient magnitude and the second the gradient angle (in
- ** radians, between 0 and @f$ 2\pi @f$). @a x, @a y and @a sigma give
- ** the keypoint center and scale respectively.
+ ** @a grad stores an interleaved magnitude and angle in radians per pixel.
+ ** For pixel coordinates (i, j), the pair starts at grad[2*(j*width+i)].
+ ** @a x and @a y give the keypoint center, and @a sigma gives its scale.
  **
  ** In order to be equivalent to a standard SIFT descriptor the image
  ** gradient must be computed at a smoothing level equal to the scale
