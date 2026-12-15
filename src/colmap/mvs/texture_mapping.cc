@@ -1118,10 +1118,6 @@ MeshTextureMappingResult MeshTextureMapping(
   LOG(INFO) << "Atlas size: " << layout.atlas_width << " x "
             << layout.atlas_height;
 
-  LOG(INFO) << "Computing face UVs...";
-  result.face_uvs =
-      ComputeFaceUVs(regions, projections, layout, mesh.faces.size());
-
   LOG(INFO) << "Baking texture...";
   result.texture_atlas =
       Bitmap(layout.atlas_width, layout.atlas_height, /*as_rgb=*/true);
@@ -1154,6 +1150,10 @@ MeshTextureMappingResult MeshTextureMapping(
     LOG(INFO) << "Inpainting atlas...";
     InpaintAtlas(&result.texture_atlas, baked_mask, options.inpaint_radius);
   }
+
+  LOG(INFO) << "Computing face UVs...";
+  result.face_uvs =
+      ComputeFaceUVs(regions, projections, layout, mesh.faces.size());
 
   LOG(INFO) << "Surface texture mapping complete";
   return result;
