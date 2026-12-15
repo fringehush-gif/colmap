@@ -10,7 +10,9 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <queue>
+#include <utility>
 #include <variant>
 
 #include <Eigen/Core>
@@ -124,35 +126,33 @@ std::vector<Eigen::Vector3f> ComputeFaceNormals(const PlyMesh& mesh) {
 }
 
 FaceAdjacencyMap BuildFaceAdjacency(const PlyMesh& mesh) {
-  struct EdgeFaces {
-    std::array<size_t, 2> face_ids;
-    int num_faces = 0;
-  };
-
   const size_t num_faces = mesh.faces.size();
-  FlatHashMap<uint64_t, EdgeFaces> edge_to_faces;
-  edge_to_faces.reserve(num_faces * 3);
-
+  std::vector<std::pair<uint64_t, size_t>> edges;
+  edges.reserve(num_faces * 3);
   for (size_t fi = 0; fi < num_faces; ++fi) {
     const std::array<size_t, 3> idx = GetFaceIndices(mesh.faces[fi]);
     for (int e = 0; e < 3; ++e) {
-      const uint64_t key = EdgeKey(idx[e], idx[(e + 1) % 3]);
-      EdgeFaces& faces = edge_to_faces[key];
-      if (faces.num_faces < 2) {
-        faces.face_ids[faces.num_faces++] = fi;
-      } else {
-        // Edges with more than two occurrences do not connect any faces.
-        faces.num_faces = 3;
-      }
+      edges.emplace_back(EdgeKey(idx[e], idx[(e + 1) % 3]), fi);
     }
   }
+  std::sort(edges.begin(), edges.end(), [](const auto& a, const auto& b) {
+    return a.first < b.first;
+  });
 
   FaceAdjacencyMap adjacency(num_faces);
-  for (const auto& [edge_key, faces] : edge_to_faces) {
-    if (faces.num_faces == 2) {
-      adjacency[faces.face_ids[0]].push_back(faces.face_ids[1]);
-      adjacency[faces.face_ids[1]].push_back(faces.face_ids[0]);
+  for (size_t begin = 0; begin < edges.size();) {
+    size_t end = begin + 1;
+    while (end < edges.size() && edges[end].first == edges[begin].first) {
+      ++end;
     }
+    // An edge connects faces only if it occurs exactly twice.
+    if (end - begin == 2) {
+      const size_t first = edges[begin].second;
+      const size_t second = edges[begin + 1].second;
+      adjacency[first].push_back(second);
+      adjacency[second].push_back(first);
+    }
+    begin = end;
   }
 
   for (auto& neighbors : adjacency) {
