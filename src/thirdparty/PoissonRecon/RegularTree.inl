@@ -858,49 +858,41 @@ namespace StaticOneRingBroods
 		}
 	}
 
-	template< unsigned int Corner , unsigned int Group , typename ParentSlice , typename ChildSlice >
-	void FillGroup( ParentSlice& parents , ChildSlice& children )
+	template< typename Indices > struct BroodGather;
+	template< unsigned int ... Indices >
+	struct BroodGather< ParameterPack::UIntPack< Indices ... > >
 	{
-		static constexpr unsigned int cx = Corner&1u , cy = (Corner>>1u)&1u , cz = (Corner>>2u)&1u;
-		static constexpr unsigned int gx = Group&1u , gy = (Group>>1u)&1u , gz = (Group>>2u)&1u;
-		const auto* parent = parents[gx+cx][gy+cy][gz+cz];
-		const auto* brood = parent ? parent->children : NULL;
-		FillSlot< Corner , Group , 0 >( brood , children );
-		FillSlot< Corner , Group , 1 >( brood , children );
-		FillSlot< Corner , Group , 2 >( brood , children );
-		FillSlot< Corner , Group , 3 >( brood , children );
-		FillSlot< Corner , Group , 4 >( brood , children );
-		FillSlot< Corner , Group , 5 >( brood , children );
-		FillSlot< Corner , Group , 6 >( brood , children );
-		FillSlot< Corner , Group , 7 >( brood , children );
-	}
+		template< unsigned int Corner , unsigned int Group , typename ParentSlice , typename ChildSlice >
+		static void FillGroup( ParentSlice& parents , ChildSlice& children )
+		{
+			static constexpr unsigned int cx = Corner&1u , cy = (Corner>>1u)&1u , cz = (Corner>>2u)&1u;
+			static constexpr unsigned int gx = Group&1u , gy = (Group>>1u)&1u , gz = (Group>>2u)&1u;
+			const auto* parent = parents[gx+cx][gy+cy][gz+cz];
+			const auto* brood = parent ? parent->children : NULL;
+			( FillSlot< Corner , Group , Indices >( brood , children ) , ... );
+		}
 
-	template< unsigned int Corner , typename ParentSlice , typename ChildSlice >
-	void FillCorner( ParentSlice& parents , ChildSlice& children )
-	{
-		FillGroup< Corner , 0 >( parents , children );
-		FillGroup< Corner , 1 >( parents , children );
-		FillGroup< Corner , 2 >( parents , children );
-		FillGroup< Corner , 3 >( parents , children );
-		FillGroup< Corner , 4 >( parents , children );
-		FillGroup< Corner , 5 >( parents , children );
-		FillGroup< Corner , 6 >( parents , children );
-		FillGroup< Corner , 7 >( parents , children );
-	}
+		template< unsigned int Corner , typename ParentSlice , typename ChildSlice >
+		static void FillCorner( ParentSlice& parents , ChildSlice& children )
+		{
+			( FillGroup< Corner , Indices >( parents , children ) , ... );
+		}
+	};
+	using OneRingGather = BroodGather< ParameterPack::SequentialPack< unsigned int , 8 > >;
 
 	template< typename ParentSlice , typename ChildSlice >
 	void Fill( int corner , ParentSlice& parents , ChildSlice& children )
 	{
 		switch( corner )
 		{
-			case 0: FillCorner< 0 >( parents , children ); break;
-			case 1: FillCorner< 1 >( parents , children ); break;
-			case 2: FillCorner< 2 >( parents , children ); break;
-			case 3: FillCorner< 3 >( parents , children ); break;
-			case 4: FillCorner< 4 >( parents , children ); break;
-			case 5: FillCorner< 5 >( parents , children ); break;
-			case 6: FillCorner< 6 >( parents , children ); break;
-			case 7: FillCorner< 7 >( parents , children ); break;
+			case 0: OneRingGather::FillCorner< 0 >( parents , children ); break;
+			case 1: OneRingGather::FillCorner< 1 >( parents , children ); break;
+			case 2: OneRingGather::FillCorner< 2 >( parents , children ); break;
+			case 3: OneRingGather::FillCorner< 3 >( parents , children ); break;
+			case 4: OneRingGather::FillCorner< 4 >( parents , children ); break;
+			case 5: OneRingGather::FillCorner< 5 >( parents , children ); break;
+			case 6: OneRingGather::FillCorner< 6 >( parents , children ); break;
+			case 7: OneRingGather::FillCorner< 7 >( parents , children ); break;
 			default: MK_THROW( "Invalid child corner: " , corner );
 		}
 	}
