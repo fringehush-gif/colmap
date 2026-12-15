@@ -816,8 +816,8 @@ void ApplyGlobalColorCorrection(
   // Assemble and factor the shared system once. Retain only the offsets
   // for rasterization.
   {
-    // Estimate triplet count: 4 per seam vertex pair + 1 per variable.
-    const size_t estimated_triplets = seam_edges.size() * 8 + total_vars;
+    // Two diagonal entries and one lower-triangle entry per seam vertex pair.
+    const size_t estimated_triplets = seam_edges.size() * 6 + total_vars;
     std::vector<Eigen::Triplet<double>> triplets;
     triplets.reserve(estimated_triplets);
 
@@ -857,8 +857,8 @@ void ApplyGlobalColorCorrection(
 
         triplets.emplace_back(var_l, var_l, 1.0);
         triplets.emplace_back(var_r, var_r, 1.0);
-        triplets.emplace_back(var_l, var_r, -1.0);
-        triplets.emplace_back(var_r, var_l, -1.0);
+        triplets.emplace_back(
+            std::max(var_l, var_r), std::min(var_l, var_r), -1.0);
         const std::array<double, 3> left = {color_l->r, color_l->g, color_l->b};
         const std::array<double, 3> right = {
             color_r->r, color_r->g, color_r->b};
@@ -876,7 +876,7 @@ void ApplyGlobalColorCorrection(
     Eigen::SparseMatrix<double> A(total_vars, total_vars);
     A.setFromTriplets(triplets.begin(), triplets.end());
 
-    Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
+    Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>, Eigen::Lower> solver;
     solver.compute(A);
     if (solver.info() != Eigen::Success) {
       LOG(WARNING) << "Color correction: failed to factorize system";
