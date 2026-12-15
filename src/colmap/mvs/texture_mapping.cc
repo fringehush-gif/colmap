@@ -124,9 +124,10 @@ std::vector<Eigen::Vector3f> ComputeFaceNormals(const PlyMesh& mesh) {
 }
 
 FaceAdjacencyMap BuildFaceAdjacency(const PlyMesh& mesh) {
+  constexpr size_t kMissing = std::numeric_limits<size_t>::max();
   struct EdgeFaces {
-    std::array<size_t, 2> face_ids;
-    int num_faces = 0;
+    size_t first;
+    size_t second;
   };
 
   const size_t num_faces = mesh.faces.size();
@@ -137,21 +138,25 @@ FaceAdjacencyMap BuildFaceAdjacency(const PlyMesh& mesh) {
     const std::array<size_t, 3> idx = GetFaceIndices(mesh.faces[fi]);
     for (int e = 0; e < 3; ++e) {
       const uint64_t key = EdgeKey(idx[e], idx[(e + 1) % 3]);
-      EdgeFaces& faces = edge_to_faces[key];
-      if (faces.num_faces < 2) {
-        faces.face_ids[faces.num_faces++] = fi;
-      } else {
-        // Edges with more than two occurrences do not connect any faces.
-        faces.num_faces = 3;
+      auto [it, inserted] =
+          edge_to_faces.try_emplace(key, EdgeFaces{fi, kMissing});
+      if (!inserted) {
+        auto& [first, second] = it->second;
+        if (second == kMissing) {
+          second = fi;
+        } else {
+          // A third occurrence invalidates the pair permanently.
+          first = kMissing;
+        }
       }
     }
   }
 
   FaceAdjacencyMap adjacency(num_faces);
   for (const auto& [edge_key, faces] : edge_to_faces) {
-    if (faces.num_faces == 2) {
-      adjacency[faces.face_ids[0]].push_back(faces.face_ids[1]);
-      adjacency[faces.face_ids[1]].push_back(faces.face_ids[0]);
+    if (faces.first != kMissing && faces.second != kMissing) {
+      adjacency[faces.first].push_back(faces.second);
+      adjacency[faces.second].push_back(faces.first);
     }
   }
 
