@@ -36,7 +36,7 @@ jobs:
     strategy:
       matrix:
         config: [
-          {os: ubuntu-24.04, cudaEnabled: false, ccacheMaxSize: 800M},
+          {os: ubuntu-24.04, arch: "", deploymentTarget: "", cudaEnabled: false, ccacheMaxSize: 800M},
         ]
     env: &build-env
       COMPILER_CACHE_DIR: ${{ github.workspace }}/compiler-cache
