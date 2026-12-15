@@ -97,6 +97,7 @@ VlSiftFilt*  vl_sift_new    (int width, int height,
                              int o_min) ;
 /** Create a filter whose DoG and gradients share storage.
  ** Computing either invalidates the previously computed values of the other.
+ ** Building an octave also reuses this workspace for Gaussian scratch.
  **/
 VL_EXPORT
 VlSiftFilt*  vl_sift_new_with_shared_workspace

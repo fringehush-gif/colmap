@@ -906,7 +906,7 @@ vl_sift_new_impl (int width, int height, int noctaves, int nlevels,
   f-> s_max   = nlevels + 1 ;
   f-> o_cur   = o_min ;
 
-  f-> temp    = vl_malloc (sizeof(vl_sift_pix) * nel    ) ;
+  f-> temp    = share_workspace ? NULL : vl_malloc (sizeof(vl_sift_pix) * nel) ;
   f-> octave  = vl_malloc (sizeof(vl_sift_pix) * nel
                         * (f->s_max - f->s_min + 1)  ) ;
   vl_size dog_planes = f->s_max - f->s_min ;
@@ -916,6 +916,8 @@ vl_sift_new_impl (int width, int height, int noctaves, int nlevels,
     f-> dog = vl_malloc (sizeof(vl_sift_pix) * nel
                          * VL_MAX (dog_planes, grad_planes)) ;
     f-> grad = f-> dog ;
+    /* Gaussian smoothing uses scratch before DoG or gradients. */
+    f-> temp = f-> dog ;
   } else {
     f-> dog = vl_malloc (sizeof(vl_sift_pix) * nel * dog_planes) ;
     f-> grad = vl_malloc (sizeof(vl_sift_pix) * nel * grad_planes) ;
@@ -973,11 +975,12 @@ vl_sift_delete (VlSiftFilt* f)
 {
   if (f) {
     vl_sift_pix *dog = f->dog == f->grad ? NULL : f->dog ;
+    vl_sift_pix *temp = f->temp == f->grad ? NULL : f->temp ;
     if (f->keys) vl_free (f->keys) ;
     if (f->grad) vl_free (f->grad) ;
     if (dog) vl_free (dog) ;
     if (f->octave) vl_free (f->octave) ;
-    if (f->temp) vl_free (f->temp) ;
+    if (temp) vl_free (temp) ;
     if (f->gaussFilter) vl_free (f->gaussFilter) ;
     vl_free (f) ;
   }
