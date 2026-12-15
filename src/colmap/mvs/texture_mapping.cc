@@ -873,8 +873,11 @@ void ApplyGlobalColorCorrection(
       triplets.emplace_back(i, i, beta);
     }
 
+    std::vector<SeamEdge>().swap(seam_edges);
+    std::vector<int>().swap(face_to_region);
     Eigen::SparseMatrix<double> A(total_vars, total_vars);
     A.setFromTriplets(triplets.begin(), triplets.end());
+    std::vector<Eigen::Triplet<double>>().swap(triplets);
 
     Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
     solver.compute(A);
