@@ -210,6 +210,14 @@ struct OcclusionTester {
     tree.rebuild(triangles.begin(), triangles.end());
   }
 
+  bool IsFaceOccluded(const Eigen::Vector3f& camera_center,
+                      const std::array<Eigen::Vector3f, 3>& vertices,
+                      const size_t face_idx) const {
+    return std::any_of(vertices.begin(), vertices.end(), [&](const auto& v) {
+      return IsOccluded(camera_center, v, face_idx);
+    });
+  }
+
   bool IsOccluded(const Eigen::Vector3f& camera_center,
                   const Eigen::Vector3f& vertex,
                   const size_t face_idx) const {
@@ -263,6 +271,7 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
   }
 
 #if defined(COLMAP_CGAL_ENABLED)
+  constexpr uint8_t kVisibilityPending = 2;
   OcclusionTester occlusion_tester;
   occlusion_tester.Build(mesh);
 #endif
@@ -329,22 +338,21 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
       if (behind_camera) continue;
       if (visible_count < options.min_visible_vertices) continue;
 
-#if defined(COLMAP_CGAL_ENABLED)
-      bool occluded = false;
-      for (int vi = 0; vi < 3; ++vi) {
-        if (occlusion_tester.IsOccluded(cam_center, verts[vi], fi)) {
-          occluded = true;
-          break;
-        }
-      }
-      if (occluded) continue;
-#endif
-
       const Eigen::Vector2f e1 = proj[1] - proj[0];
       const Eigen::Vector2f e2 = proj[2] - proj[0];
       const double area =
           std::abs(static_cast<double>(e1.x()) * static_cast<double>(e2.y()) -
                    static_cast<double>(e1.y()) * static_cast<double>(e2.x()));
+#if defined(COLMAP_CGAL_ENABLED)
+      if (!(area > best_score)) {
+        // Smoothing can still use a positive-area view that loses here.
+        if (area > 0 && !eligible_views.empty()) {
+          eligible_views[fi * num_images + ii] = kVisibilityPending;
+        }
+        continue;
+      }
+      if (occlusion_tester.IsFaceOccluded(cam_center, verts, fi)) continue;
+#endif
       if (!eligible_views.empty()) {
         eligible_views[fi * num_images + ii] = area > 0;
       }
@@ -372,10 +380,20 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
       int best_count =
           label_counts.count(best_label) ? label_counts[best_label] : 0;
       for (const auto& [label, count] : label_counts) {
-        if (count > best_count && eligible_views[fi * num_images + label]) {
-          best_count = count;
-          best_label = label;
+        if (count <= best_count) continue;
+        uint8_t& eligible = eligible_views[fi * num_images + label];
+#if defined(COLMAP_CGAL_ENABLED)
+        if (eligible == kVisibilityPending) {
+          const auto [v0, v1, v2] = GetFaceIndices(mesh.faces[fi]);
+          eligible = !occlusion_tester.IsFaceOccluded(
+              camera_centers[label],
+              {GetVertex(mesh, v0), GetVertex(mesh, v1), GetVertex(mesh, v2)},
+              fi);
         }
+#endif
+        if (!eligible) continue;
+        best_count = count;
+        best_label = label;
       }
       new_views[fi] = best_label;
     }
