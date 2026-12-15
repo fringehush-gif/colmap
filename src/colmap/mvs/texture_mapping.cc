@@ -10,7 +10,9 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <queue>
+#include <utility>
 #include <variant>
 
 #include <Eigen/Core>
@@ -124,40 +126,33 @@ std::vector<Eigen::Vector3f> ComputeFaceNormals(const PlyMesh& mesh) {
 }
 
 FaceAdjacencyMap BuildFaceAdjacency(const PlyMesh& mesh) {
-  constexpr size_t kMissing = std::numeric_limits<size_t>::max();
-  struct EdgeFaces {
-    size_t first;
-    size_t second;
-  };
-
   const size_t num_faces = mesh.faces.size();
-  FlatHashMap<uint64_t, EdgeFaces> edge_to_faces;
-  edge_to_faces.reserve(num_faces * 3);
-
+  std::vector<std::pair<uint64_t, size_t>> edges;
+  edges.reserve(num_faces * 3);
   for (size_t fi = 0; fi < num_faces; ++fi) {
     const std::array<size_t, 3> idx = GetFaceIndices(mesh.faces[fi]);
     for (int e = 0; e < 3; ++e) {
-      const uint64_t key = EdgeKey(idx[e], idx[(e + 1) % 3]);
-      auto [it, inserted] =
-          edge_to_faces.try_emplace(key, EdgeFaces{fi, kMissing});
-      if (!inserted) {
-        auto& [first, second] = it->second;
-        if (second == kMissing) {
-          second = fi;
-        } else {
-          // A third occurrence invalidates the pair permanently.
-          first = kMissing;
-        }
-      }
+      edges.emplace_back(EdgeKey(idx[e], idx[(e + 1) % 3]), fi);
     }
   }
+  std::sort(edges.begin(), edges.end(), [](const auto& a, const auto& b) {
+    return a.first < b.first;
+  });
 
   FaceAdjacencyMap adjacency(num_faces);
-  for (const auto& [edge_key, faces] : edge_to_faces) {
-    if (faces.first != kMissing && faces.second != kMissing) {
-      adjacency[faces.first].push_back(faces.second);
-      adjacency[faces.second].push_back(faces.first);
+  for (size_t begin = 0; begin < edges.size();) {
+    size_t end = begin + 1;
+    while (end < edges.size() && edges[end].first == edges[begin].first) {
+      ++end;
     }
+    // An edge connects faces only if it occurs exactly twice.
+    if (end - begin == 2) {
+      const size_t first = edges[begin].second;
+      const size_t second = edges[begin + 1].second;
+      adjacency[first].push_back(second);
+      adjacency[second].push_back(first);
+    }
+    begin = end;
   }
 
   for (auto& neighbors : adjacency) {
