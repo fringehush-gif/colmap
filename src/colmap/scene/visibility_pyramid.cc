@@ -5,6 +5,7 @@
 #include "colmap/util/logging.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace colmap {
 
@@ -25,6 +26,9 @@ VisibilityPyramid::VisibilityPyramid(const size_t num_levels,
 
 void VisibilityPyramid::SetPoint(const double x, const double y) {
   THROW_CHECK_GT(pyramid_.size(), 0);
+  if (!std::isfinite(x) || !std::isfinite(y)) {
+    return;
+  }
 
   size_t cx = 0;
   size_t cy = 0;
@@ -47,6 +51,9 @@ void VisibilityPyramid::SetPoint(const double x, const double y) {
 
 void VisibilityPyramid::ResetPoint(const double x, const double y) {
   THROW_CHECK_GT(pyramid_.size(), 0);
+  if (!std::isfinite(x) || !std::isfinite(y)) {
+    return;
+  }
 
   size_t cx = 0;
   size_t cy = 0;

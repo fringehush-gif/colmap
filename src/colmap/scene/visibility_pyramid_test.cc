@@ -3,6 +3,7 @@
 #include "colmap/scene/visibility_pyramid.h"
 
 #include <algorithm>
+#include <limits>
 
 #include <gtest/gtest.h>
 
@@ -78,6 +79,24 @@ TEST(VisibilityPyramid, ClampOutsideImage) {
     pyramid.ResetPoint(x, y);
     EXPECT_EQ(pyramid.Score(), 0);
   }
+}
+
+TEST(VisibilityPyramid, IgnoreNonFiniteCoordinates) {
+  VisibilityPyramid pyramid(6, 640, 480);
+  pyramid.SetPoint(0, 0);
+  const size_t score = pyramid.Score();
+  for (const double value : {std::numeric_limits<double>::quiet_NaN(),
+                             std::numeric_limits<double>::infinity(),
+                             -std::numeric_limits<double>::infinity()}) {
+    pyramid.SetPoint(value, 200);
+    pyramid.SetPoint(320, value);
+    EXPECT_EQ(pyramid.Score(), score);
+    pyramid.ResetPoint(value, 200);
+    pyramid.ResetPoint(320, value);
+    EXPECT_EQ(pyramid.Score(), score);
+  }
+  pyramid.ResetPoint(0, 0);
+  EXPECT_EQ(pyramid.Score(), 0);
 }
 
 }  // namespace
