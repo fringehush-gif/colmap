@@ -750,7 +750,6 @@ void ApplyGlobalColorCorrection(
 
   const size_t num_faces = mesh.faces.size();
   std::vector<SeamEdge> seam_edges;
-  seam_edges.reserve(num_faces);
 
   for (size_t fi = 0; fi < num_faces; ++fi) {
     if (view_per_face[fi] < 0) continue;
