@@ -35,15 +35,6 @@
 namespace colmap {
 namespace {
 
-class ScopedSiftRoundingMode {
- public:
-  ScopedSiftRoundingMode() : original_(std::fegetround()) {}
-  ~ScopedSiftRoundingMode() { std::fesetround(original_); }
-
- private:
-  const int original_;
-};
-
 struct RawSiftGeometryCase {
   int width;
   int height;
@@ -57,10 +48,9 @@ using RawSiftGeometryPtr =
     std::unique_ptr<VlSiftRawDescriptorGeometry,
                     decltype(&vl_sift_delete_raw_descriptor_geometry)>;
 
-std::vector<vl_sift_pix> CreateRawSiftGradient(int width,
-                                               int height,
-                                               int phase = 0) {
-  std::vector<vl_sift_pix> gradient(2 * width * height);
+std::vector<vl_sift_pix> CreateRawSiftGradient(
+    const RawSiftGeometryCase& geometry, int phase = 0) {
+  std::vector<vl_sift_pix> gradient(2 * geometry.width * geometry.height);
   for (size_t i = 0; i < gradient.size() / 2; ++i) {
     gradient[2 * i] =
         0.1f + static_cast<float>((17 * i + 13 * phase) % 101) / 101;
@@ -79,6 +69,11 @@ class SiftCPUPreparedRawDescriptor : public ::testing::Test {
     ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
     filter_.reset(vl_sift_new(16, 16, 1, 3, 0));
     ASSERT_NE(filter_, nullptr);
+  }
+
+  void TearDown() override {
+    filter_.reset();
+    std::fesetround(original_rounding_);
   }
 
   RawSiftGeometryPtr Prepare(const RawSiftGeometryCase& g) {
@@ -111,7 +106,7 @@ class SiftCPUPreparedRawDescriptor : public ::testing::Test {
     return ordinary;
   }
 
-  ScopedSiftRoundingMode restore_rounding_;
+  const int original_rounding_ = std::fegetround();
   std::unique_ptr<VlSiftFilt, decltype(&vl_sift_delete)> filter_{
       nullptr, &vl_sift_delete};
 };
@@ -144,15 +139,11 @@ TEST_F(SiftCPUPreparedRawDescriptor, ReusesGeometryAcrossGradientBatches) {
     const auto prepared = Prepare(geometry);
     ASSERT_NE(prepared, nullptr);
     const auto first =
-        ExpectParity(geometry,
-                     prepared.get(),
-                     CreateRawSiftGradient(geometry.width, geometry.height));
+        ExpectParity(geometry, prepared.get(), CreateRawSiftGradient(geometry));
     EXPECT_GT(*std::max_element(first.begin(), first.end()), 0);
-    EXPECT_NE(
-        ExpectParity(geometry,
-                     prepared.get(),
-                     CreateRawSiftGradient(geometry.width, geometry.height, 1)),
-        first);
+    EXPECT_NE(ExpectParity(geometry, prepared.get(),
+                           CreateRawSiftGradient(geometry, 1)),
+              first);
   }
 }
 
@@ -160,7 +151,7 @@ TEST_F(SiftCPUPreparedRawDescriptor,
        FilterChangesFallBackAndThresholdRemainsLive) {
   const auto prepared = Prepare(kCenter);
   ASSERT_NE(prepared, nullptr);
-  const auto gradient = CreateRawSiftGradient(31, 31);
+  const auto gradient = CreateRawSiftGradient(kCenter);
   const auto evaluate = [this, &prepared, &gradient] {
     return ExpectParity(kCenter, prepared.get(), gradient);
   };
@@ -181,7 +172,7 @@ TEST_F(SiftCPUPreparedRawDescriptor, RoundingChangesMatchOrdinary) {
   const auto& geometry = kCenter;
   const auto prepared = Prepare(geometry);
   ASSERT_NE(prepared, nullptr);
-  const auto gradient = CreateRawSiftGradient(31, 31);
+  const auto gradient = CreateRawSiftGradient(kCenter);
   int supported_modes = 0;
   for (const int mode : {FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO}) {
     if (std::fesetround(mode) == 0) {
@@ -200,7 +191,6 @@ TEST_F(SiftCPUPreparedRawDescriptor, ExponentialTableEndpointMatchesOrdinary) {
     SCOPED_TRACE(mode);
     filter_.reset(vl_sift_new(16, 16, 1, 3, 0));
     ASSERT_NE(filter_, nullptr);
-    vl_sift_set_magnif(filter_.get(), 3);
     vl_sift_set_window_size(filter_.get(), 0.5);
     // This interior geometry reaches the last exponential-table entry. Both
     // raw paths must use that entry without reading a nonexistent next one.
@@ -214,7 +204,7 @@ TEST_F(SiftCPUPreparedRawDescriptor, ExponentialTableEndpointMatchesOrdinary) {
     const auto prepared = Prepare(geometry);
     ASSERT_NE(prepared, nullptr);
     const auto descriptor =
-        ExpectParity(geometry, prepared.get(), CreateRawSiftGradient(31, 31));
+        ExpectParity(geometry, prepared.get(), CreateRawSiftGradient(geometry));
     EXPECT_GT(*std::max_element(descriptor.begin(), descriptor.end()), 0);
     for (const float value : descriptor) EXPECT_TRUE(std::isfinite(value));
   }
