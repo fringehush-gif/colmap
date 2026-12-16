@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <queue>
 #include <variant>
@@ -675,15 +676,20 @@ void BakeTexture(Bitmap* atlas,
     const Image& img = images[region.view_id];
     const Bitmap& src_bmp = img.GetBitmap();
 
+    const auto* variables =
+        correction ? &correction->region_vert_maps[ri] : nullptr;
     for (size_t i = 0; i < region.face_ids.size(); ++i) {
       std::array<std::array<double, 3>, 3> vertex_offsets;
-      if (correction) {
+      bool has_offset = false;
+      if (variables && !variables->empty()) {
+        vertex_offsets = {};
         const auto indices = GetFaceIndices(mesh.faces[region.face_ids[i]]);
         for (size_t v = 0; v < indices.size(); ++v) {
-          const size_t variable =
-              correction->region_vert_maps[ri].at(indices[v]);
+          const auto it = variables->find(indices[v]);
+          if (it == variables->end()) continue;
+          has_offset = true;
           for (size_t ch = 0; ch < correction->offsets.size(); ++ch) {
-            vertex_offsets[v][ch] = correction->offsets[ch](variable);
+            vertex_offsets[v][ch] = correction->offsets[ch](it->second);
           }
         }
       }
@@ -742,7 +748,7 @@ void BakeTexture(Bitmap* atlas,
 
           // Keep the bake's byte quantization before applying the offset.
           auto pixel_color = color->Cast<uint8_t>();
-          if (correction) {
+          if (has_offset) {
             std::array<double, 3> offset;
             for (size_t ch = 0; ch < offset.size(); ++ch) {
               offset[ch] = bary.x() * vertex_offsets[0][ch] +
@@ -819,14 +825,34 @@ std::optional<ColorCorrection> ComputeGlobalColorCorrection(
   auto& region_vert_maps = correction.region_vert_maps;
 
   std::vector<int> face_to_region(num_faces, -1);
-  size_t total_vars = 0;
   for (size_t ri = 0; ri < regions.size(); ++ri) {
     for (const size_t fi : regions[ri].face_ids) {
       face_to_region[fi] = static_cast<int>(ri);
-      const std::array<size_t, 3> idx = GetFaceIndices(mesh.faces[fi]);
-      for (int vi = 0; vi < 3; ++vi) {
-        if (region_vert_maps[ri].count(idx[vi]) == 0) {
-          region_vert_maps[ri][idx[vi]] = total_vars++;
+    }
+  }
+
+  // Vertices off the seams solve independent zero-target equations.
+  constexpr size_t kUnassigned = std::numeric_limits<size_t>::max();
+  for (const SeamEdge& seam : seam_edges) {
+    const int left = face_to_region[seam.face_l];
+    const int right = face_to_region[seam.face_r];
+    if (left < 0 || right < 0) continue;
+    for (const size_t vertex : {seam.vert_a, seam.vert_b}) {
+      region_vert_maps[left].try_emplace(vertex, kUnassigned);
+      region_vert_maps[right].try_emplace(vertex, kUnassigned);
+    }
+  }
+
+  // Retain the stock relative order of the remaining variables.
+  size_t total_vars = 0;
+  for (size_t ri = 0; ri < regions.size(); ++ri) {
+    auto& variables = region_vert_maps[ri];
+    if (variables.empty()) continue;
+    for (const size_t fi : regions[ri].face_ids) {
+      for (const size_t vertex : GetFaceIndices(mesh.faces[fi])) {
+        const auto it = variables.find(vertex);
+        if (it != variables.end() && it->second == kUnassigned) {
+          it->second = total_vars++;
         }
       }
     }
@@ -913,7 +939,7 @@ std::optional<ColorCorrection> ComputeGlobalColorCorrection(
 
     for (Eigen::VectorXd& channel : offsets) {
       channel = solver.solve(channel).eval();
-      if (solver.info() != Eigen::Success) {
+      if (solver.info() != Eigen::Success || !channel.allFinite()) {
         LOG(WARNING) << "Color correction: failed to solve system";
         return std::nullopt;
       }
