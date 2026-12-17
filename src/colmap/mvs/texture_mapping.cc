@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <queue>
+#include <utility>
 #include <variant>
 
 #include <Eigen/Core>
@@ -730,24 +731,16 @@ void BakeTexture(Bitmap* atlas,
   }
 }
 
-void ApplyGlobalColorCorrection(
-    Bitmap* atlas,
-    const PlyMesh& mesh,
-    const std::vector<FaceRegion>& regions,
-    const std::vector<RegionProjection>& projections,
-    const AtlasLayout& layout,
-    const std::vector<Image>& images,
-    const FaceAdjacencyMap& adjacency,
-    const std::vector<int>& view_per_face,
-    const std::vector<bool>& baked_mask,
-    const MeshTextureMappingOptions& options) {
-  struct SeamEdge {
-    size_t face_l;
-    size_t face_r;
-    size_t vert_a;
-    size_t vert_b;
-  };
+struct SeamEdge {
+  size_t face_l;
+  size_t face_r;
+  size_t vert_a;
+  size_t vert_b;
+};
 
+std::vector<SeamEdge> CollectSeamEdges(const PlyMesh& mesh,
+                                       const FaceAdjacencyMap& adjacency,
+                                       const std::vector<int>& view_per_face) {
   const size_t num_faces = mesh.faces.size();
   std::vector<SeamEdge> seam_edges;
   seam_edges.reserve(num_faces);
@@ -780,7 +773,22 @@ void ApplyGlobalColorCorrection(
     }
   }
 
+  return seam_edges;
+}
+
+void ApplyGlobalColorCorrection(
+    Bitmap* atlas,
+    const PlyMesh& mesh,
+    const std::vector<FaceRegion>& regions,
+    const std::vector<RegionProjection>& projections,
+    const AtlasLayout& layout,
+    const std::vector<Image>& images,
+    std::vector<SeamEdge>&& collected_seams,
+    const std::vector<bool>& baked_mask,
+    const MeshTextureMappingOptions& options) {
+  std::vector<SeamEdge> seam_edges = std::move(collected_seams);
   if (seam_edges.empty()) return;
+  const size_t num_faces = mesh.faces.size();
 
   // Build per-region vertex-to-variable mapping.
   struct RegionVertexMap {
@@ -1076,7 +1084,7 @@ MeshTextureMappingResult MeshTextureMapping(
   const std::vector<Eigen::Vector3f> face_normals = ComputeFaceNormals(mesh);
 
   LOG(INFO) << "Building face adjacency...";
-  const FaceAdjacencyMap adjacency = BuildFaceAdjacency(mesh);
+  FaceAdjacencyMap adjacency = BuildFaceAdjacency(mesh);
 
   LOG(INFO) << "Selecting views for " << mesh.faces.size() << " faces from "
             << images.size() << " images...";
@@ -1099,6 +1107,11 @@ MeshTextureMappingResult MeshTextureMapping(
   const std::vector<FaceRegion> regions =
       ExtractFaceRegions(view_per_face, adjacency, mesh.faces.size());
   LOG(INFO) << "Found " << regions.size() << " regions";
+  std::vector<SeamEdge> seam_edges;
+  if (options.apply_color_correction) {
+    seam_edges = CollectSeamEdges(mesh, adjacency, view_per_face);
+  }
+  FaceAdjacencyMap().swap(adjacency);
 
   LOG(INFO) << "Computing region projections...";
   std::vector<RegionProjection> projections =
@@ -1144,8 +1157,7 @@ MeshTextureMappingResult MeshTextureMapping(
                                projections,
                                layout,
                                images,
-                               adjacency,
-                               view_per_face,
+                               std::move(seam_edges),
                                baked_mask,
                                options);
   }
