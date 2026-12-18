@@ -464,6 +464,35 @@ TEST(MeshTextureMapping, SharedEdgeIncidence) {
   expect_shared_region(false, mesh.faces.size() - 2);
 }
 
+TEST(MeshTextureMapping, AdjacentFacesAtEndOfIndexRange) {
+  const std::vector<Image> images = {
+      MakeTestImage(64, 64, BitmapColor<uint8_t>(128))};
+  MeshTextureMappingOptions options;
+  options.apply_color_correction = false;
+  options.view_selection_smoothing_iterations = 1;
+  options.inpaint_radius = 0;
+  options.num_threads = 1;
+
+  // The only valid triangles are the last two. These counts also exercise
+  // the sentinel boundary when testing with an eight-bit compact row.
+  for (const size_t num_faces : {255, 256, 257}) {
+    SCOPED_TRACE(num_faces);
+    PlyMesh mesh = MakeTriangleMesh();
+    mesh.faces.insert(
+        mesh.faces.begin(), num_faces - 2, PlyMeshFace(0, 0, 0));
+    const auto result = MeshTextureMapping(mesh, images, options);
+
+    std::vector<int> expected(num_faces, -1);
+    expected[num_faces - 2] = 0;
+    expected[num_faces - 1] = 0;
+    ASSERT_EQ(result.face_view_ids, expected);
+    ASSERT_EQ(result.face_uvs.size(), num_faces * 6);
+    const size_t uv = (num_faces - 2) * 6;
+    EXPECT_EQ(result.face_uvs[uv], result.face_uvs[uv + 6]);
+    EXPECT_EQ(result.face_uvs[uv + 1], result.face_uvs[uv + 7]);
+  }
+}
+
 TEST(MeshTextureMapping, UVRange) {
   const PlyMesh mesh = MakeTriangleMesh();
   std::vector<Image> images;
