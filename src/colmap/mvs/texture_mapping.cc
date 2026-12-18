@@ -211,8 +211,7 @@ struct OcclusionTester {
 
   void Build(const PlyMesh& mesh) {
     const size_t num_faces = mesh.faces.size();
-    std::vector<size_t> face_ids;
-    face_ids.reserve(num_faces);
+    tree.clear();
     for (size_t i = 0; i < num_faces; ++i) {
       const std::array<size_t, 3> idx = GetFaceIndices(mesh.faces[i]);
       const Eigen::Vector3f v0 = GetVertex(mesh, idx[0]);
@@ -222,12 +221,10 @@ struct OcclusionTester {
       // failures in intersection tests.
       const Eigen::Vector3f cross = (v1 - v0).cross(v2 - v0);
       if (cross.squaredNorm() < 1e-20f) continue;
-      face_ids.push_back(i);
+      tree.insert(CGALPrimitive{i});
     }
-    tree.rebuild(face_ids.begin(),
-                 face_ids.end(),
-                 FaceGeometryMap<CGALTriangle>{&mesh},
-                 FaceGeometryMap<CGALPoint>{&mesh});
+    tree.build(FaceGeometryMap<CGALTriangle>{&mesh},
+               FaceGeometryMap<CGALPoint>{&mesh});
   }
 
   bool IsOccluded(const Eigen::Vector3f& camera_center,
