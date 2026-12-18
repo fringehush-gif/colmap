@@ -784,7 +784,7 @@ void ApplyGlobalColorCorrection(
 
   // Build per-region vertex-to-variable mapping.
   struct RegionVertexMap {
-    NodeHashMap<size_t, size_t> vert_to_var;
+    FlatHashMap<size_t, size_t> vert_to_var;
   };
   std::vector<RegionVertexMap> region_vert_maps(regions.size());
 
