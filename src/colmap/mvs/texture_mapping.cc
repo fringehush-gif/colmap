@@ -283,11 +283,22 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
   }
 
   std::vector<int> view_per_face(num_faces, -1);
-  // Smoothing only needs positive-score eligibility, not the scores themselves.
+  // Pack four two-bit states per byte. Separate face rows so parallel
+  // scoring never updates two faces in the same byte.
+  const size_t row_bytes = (num_images - 1) / 4 + 1;
   std::vector<uint8_t> eligible_views;
   if (options.view_selection_smoothing_iterations > 0) {
-    eligible_views.resize(num_faces * num_images, 0);
+    eligible_views.resize(num_faces * row_bytes, 0);
   }
+  const auto set_eligible = [&](size_t fi, size_t ii, uint8_t value) {
+    uint8_t& byte = eligible_views[fi * row_bytes + ii / 4];
+    const auto shift = 2 * (ii % 4);
+    byte = static_cast<uint8_t>((byte & ~(3u << shift)) | (value << shift));
+  };
+  const auto get_eligible = [&](size_t fi, size_t ii) {
+    return static_cast<uint8_t>(
+        (eligible_views[fi * row_bytes + ii / 4] >> (2 * (ii % 4))) & 3u);
+  };
 
 #ifdef _OPENMP
   [[maybe_unused]] const int num_threads =
@@ -347,14 +358,14 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
       if (!(area > best_score)) {
         // Smoothing can still use a positive-area view that loses here.
         if (area > 0 && !eligible_views.empty()) {
-          eligible_views[fi * num_images + ii] = kVisibilityPending;
+          set_eligible(fi, ii, kVisibilityPending);
         }
         continue;
       }
       if (occlusion_tester.IsFaceOccluded(cam_center, verts, fi)) continue;
 #endif
       if (!eligible_views.empty()) {
-        eligible_views[fi * num_images + ii] = area > 0;
+        set_eligible(fi, ii, area > 0);
       }
       if (area > best_score) {
         best_score = area;
@@ -381,7 +392,7 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
           label_counts.count(best_label) ? label_counts[best_label] : 0;
       for (const auto& [label, count] : label_counts) {
         if (count <= best_count) continue;
-        uint8_t& eligible = eligible_views[fi * num_images + label];
+        uint8_t eligible = get_eligible(fi, label);
 #if defined(COLMAP_CGAL_ENABLED)
         if (eligible == kVisibilityPending) {
           const auto [v0, v1, v2] = GetFaceIndices(mesh.faces[fi]);
@@ -389,6 +400,7 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
               camera_centers[label],
               {GetVertex(mesh, v0), GetVertex(mesh, v1), GetVertex(mesh, v2)},
               fi);
+          set_eligible(fi, label, eligible);
         }
 #endif
         if (!eligible) continue;
