@@ -415,29 +415,34 @@ TEST(MeshTextureMapping, NeighborSmoothingChecksLowerAreaViewVisibility) {
                    PlyMeshVertex(-1, 0, 1),
                    PlyMeshVertex(1, 0, 1)};
   mesh.faces = {PlyMeshFace(0, 1, 2), PlyMeshFace(1, 0, 3)};
-  const auto make_view = [](const float x) {
+  const auto make_view = [](const float x, const float z = 5) {
     const float K[9] = {32, 0, 32, 0, 32, 32, 0, 0, 1};
     const float R[9] = {1, 0, 0, 0, -1, 0, 0, 0, -1};
-    const float T[3] = {-x, 0, 5};
+    const float T[3] = {-x, 0, z};
     Image view("test_image.png", 64, 64, K, R, T);
     Bitmap bitmap(64, 64, /*as_rgb=*/true);
     bitmap.Fill(BitmapColor<uint8_t>(128));
     view.SetBitmap(std::move(bitmap));
     return view;
   };
-  const std::vector<Image> images = {make_view(1), make_view(-1)};
+  // Exercise eligibility across a byte boundary with only the first and last
+  // views visible. The three intervening views have negative depth.
+  const auto hidden = make_view(0, -5);
+  const std::vector<Image> images = {
+      make_view(1), hidden, hidden, hidden, make_view(-1)};
   MeshTextureMappingOptions options;
   options.apply_color_correction = false;
   options.inpaint_radius = 0;
+  options.num_threads = 1;
   options.view_selection_smoothing_iterations = 0;
   EXPECT_EQ(MeshTextureMapping(mesh, images, options).face_view_ids,
-            (std::vector<int>{0, 1}));
+            (std::vector<int>{0, 4}));
 
   options.view_selection_smoothing_iterations = 1;
   EXPECT_EQ(MeshTextureMapping(mesh, images, options).face_view_ids,
-            (std::vector<int>{1, 0}));
+            (std::vector<int>{4, 0}));
 
-  // This disconnected triangle blocks view 1's ray to the leftmost vertex.
+  // This disconnected triangle blocks view 4's ray to the leftmost vertex.
   mesh.vertices.emplace_back(-1.06f, -0.06f, 3);
   mesh.vertices.emplace_back(-0.94f, -0.06f, 3);
   mesh.vertices.emplace_back(-1.00f, 0.06f, 3);
