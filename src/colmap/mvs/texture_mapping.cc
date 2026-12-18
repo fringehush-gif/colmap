@@ -13,6 +13,7 @@
 #include <limits>
 #include <queue>
 #include <variant>
+#include <vector>
 
 #include <Eigen/Core>
 #include <Eigen/Dense>
@@ -45,14 +46,15 @@ namespace mvs {
 namespace {
 
 // Each triangle has at most one neighbor per edge occurrence.
+template <typename FaceId>
 struct FaceNeighbors {
-  static constexpr size_t kMissing = std::numeric_limits<size_t>::max();
-  std::array<size_t, 3> face_ids = {kMissing, kMissing, kMissing};
+  static constexpr FaceId kMissing = std::numeric_limits<FaceId>::max();
+  std::array<FaceId, 3> face_ids = {kMissing, kMissing, kMissing};
 
   void Add(const size_t face_id) {
     const auto empty = std::find(face_ids.begin(), face_ids.end(), kMissing);
     THROW_CHECK(empty != face_ids.end());
-    *empty = face_id;
+    *empty = static_cast<FaceId>(face_id);
   }
 
   void SortAndDeduplicate() {
@@ -69,7 +71,27 @@ struct FaceNeighbors {
 };
 
 // Map from face index to its adjacent face indices.
-using FaceAdjacencyMap = std::vector<FaceNeighbors>;
+struct FaceAdjacencyMap {
+  using CompactRow = FaceNeighbors<uint32_t>;
+
+  std::vector<CompactRow> narrow;
+  std::vector<FaceNeighbors<size_t>> wide;
+
+  FaceNeighbors<size_t> operator[](const size_t fi) const {
+    if (narrow.empty()) return wide[fi];
+
+    // Copy valid IDs only: the narrow and wide sentinels may differ.
+    const auto& row = narrow[fi];
+    FaceNeighbors<size_t> result;
+    std::copy(row.begin(), row.end(), result.face_ids.begin());
+    return result;
+  }
+
+  void swap(FaceAdjacencyMap& other) {
+    narrow.swap(other.narrow);
+    wide.swap(other.wide);
+  }
+};
 
 // A connected component of faces sharing the same view.
 struct FaceRegion {
@@ -162,24 +184,34 @@ FaceAdjacencyMap BuildFaceAdjacency(const PlyMesh& mesh) {
     return a.first < b.first;
   });
 
-  FaceAdjacencyMap adjacency(num_faces);
-  for (size_t begin = 0; begin < edges.size();) {
-    size_t end = begin + 1;
-    while (end < edges.size() && edges[end].first == edges[begin].first) {
-      ++end;
+  FaceAdjacencyMap adjacency;
+  const auto populate = [&](auto& rows) {
+    rows.resize(num_faces);
+    for (size_t begin = 0; begin < edges.size();) {
+      size_t end = begin + 1;
+      while (end < edges.size() && edges[end].first == edges[begin].first) {
+        ++end;
+      }
+      // An edge connects faces only if it occurs exactly twice.
+      if (end - begin == 2) {
+        const size_t first = edges[begin].second;
+        const size_t second = edges[begin + 1].second;
+        rows[first].Add(second);
+        rows[second].Add(first);
+      }
+      begin = end;
     }
-    // An edge connects faces only if it occurs exactly twice.
-    if (end - begin == 2) {
-      const size_t first = edges[begin].second;
-      const size_t second = edges[begin + 1].second;
-      adjacency[first].Add(second);
-      adjacency[second].Add(first);
-    }
-    begin = end;
-  }
 
-  for (auto& neighbors : adjacency) {
-    neighbors.SortAndDeduplicate();
+    for (auto& neighbors : rows) {
+      neighbors.SortAndDeduplicate();
+    }
+  };
+
+  // The largest valid face ID is num_faces - 1. Reserve kMissing.
+  if (num_faces <= FaceAdjacencyMap::CompactRow::kMissing) {
+    populate(adjacency.narrow);
+  } else {
+    populate(adjacency.wide);
   }
 
   return adjacency;
@@ -776,12 +808,13 @@ void ApplyGlobalColorCorrection(
   for (size_t fi = 0; fi < num_faces; ++fi) {
     if (view_per_face[fi] < 0) continue;
     const std::array<size_t, 3> idx = GetFaceIndices(mesh.faces[fi]);
+    const auto neighbors = adjacency[fi];
     for (int e = 0; e < 3; ++e) {
       const size_t va = idx[e];
       const size_t vb = idx[(e + 1) % 3];
       const uint64_t ekey = EdgeKey(va, vb);
 
-      for (const size_t ni : adjacency[fi]) {
+      for (const size_t ni : neighbors) {
         if (ni <= fi) continue;
         if (view_per_face[ni] < 0) continue;
         if (view_per_face[ni] == view_per_face[fi]) continue;
