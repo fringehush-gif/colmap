@@ -173,6 +173,7 @@ int RunMeshTexturer(int argc, char** argv) {
   LOG(INFO) << "Running surface texture mapping...";
   mvs::MeshTextureMappingResult result = mvs::MeshTextureMapping(
       mesh, model.images, *options.mesh_texture_mapping);
+  model.images.clear();
 
   CreateDirIfNotExists(output_path);
 
