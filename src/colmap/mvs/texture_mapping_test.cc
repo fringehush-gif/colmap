@@ -407,6 +407,68 @@ TEST(MeshTextureMapping, NeighborSmoothing) {
   }
 }
 
+TEST(MeshTextureMapping, CompactViewLabelBoundary) {
+  PlyMesh mesh = MakeTriangleMesh();
+  mesh.vertices.emplace_back(0.0f, 0.0f, 10.0f);
+  mesh.vertices.emplace_back(1.0f, 0.0f, 10.0f);
+  mesh.vertices.emplace_back(0.5f, 1.0f, 10.0f);
+  mesh.faces.emplace_back(4, 5, 6);
+  MeshTextureMappingOptions options;
+  options.apply_color_correction = false;
+  options.inpaint_radius = 0;
+  EXPECT_EQ(MeshTextureMapping(mesh, {}, options).face_view_ids,
+            (std::vector<int>{-1, -1, -1}));
+  for (const int last_id : {127, 128}) {
+    SCOPED_TRACE(last_id);
+    std::vector<Image> images(static_cast<size_t>(last_id),
+                              MakeBehindCameraImage(8, 8));
+    images.push_back(MakeTestImage(256, 256, BitmapColor<uint8_t>(128)));
+    for (const int iterations : {0, 1}) {
+      SCOPED_TRACE(iterations);
+      options.view_selection_smoothing_iterations = iterations;
+      EXPECT_EQ(MeshTextureMapping(mesh, images, options).face_view_ids,
+                (std::vector<int>{last_id, last_id, -1}));
+    }
+  }
+}
+
+#if defined(COLMAP_CGAL_ENABLED)
+TEST(MeshTextureMapping, CompactViewLabelSmoothingBoundary) {
+  PlyMesh mesh;
+  mesh.vertices = {PlyMeshVertex(0, -0.5f, 0),
+                   PlyMeshVertex(0, 0.5f, 0),
+                   PlyMeshVertex(-1, 0, 1),
+                   PlyMeshVertex(1, 0, 1)};
+  mesh.faces = {PlyMeshFace(0, 1, 2), PlyMeshFace(1, 0, 3)};
+  const auto make_view = [](const float x) {
+    const float K[9] = {32, 0, 32, 0, 32, 32, 0, 0, 1};
+    const float R[9] = {1, 0, 0, 0, -1, 0, 0, 0, -1};
+    const float T[3] = {-x, 0, 5};
+    Image view("test_image.png", 64, 64, K, R, T);
+    Bitmap bitmap(64, 64, /*as_rgb=*/true);
+    bitmap.Fill(BitmapColor<uint8_t>(128));
+    view.SetBitmap(std::move(bitmap));
+    return view;
+  };
+  MeshTextureMappingOptions options;
+  options.apply_color_correction = false;
+  options.inpaint_radius = 0;
+  for (const int last_id : {127, 128}) {
+    SCOPED_TRACE(last_id);
+    std::vector<Image> images = {make_view(1)};
+    images.resize(static_cast<size_t>(last_id), MakeBehindCameraImage(8, 8));
+    images.push_back(make_view(-1));
+    for (const int iterations : {0, 1, 2}) {
+      SCOPED_TRACE(iterations);
+      options.view_selection_smoothing_iterations = iterations;
+      EXPECT_EQ(MeshTextureMapping(mesh, images, options).face_view_ids,
+                iterations == 1 ? (std::vector<int>{last_id, 0})
+                                : (std::vector<int>{0, last_id}));
+    }
+  }
+}
+#endif
+
 TEST(MeshTextureMapping, CubeAdjacency) {
   // Verify the cube mesh produces faces with proper adjacency
   // by running the full pipeline.

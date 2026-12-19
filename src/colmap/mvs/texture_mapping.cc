@@ -46,6 +46,42 @@ namespace {
 // Map from face index to its adjacent face indices.
 using FaceAdjacencyMap = std::vector<std::vector<size_t>>;
 
+// Keep selection labels compact when every image ID and -1 fit.
+class FaceViewLabels {
+ public:
+  FaceViewLabels(const size_t num_faces, const size_t num_images) {
+    constexpr size_t kMaxCompactImages =
+        static_cast<size_t>(std::numeric_limits<int8_t>::max()) + 1;
+    if (num_images != 0 && num_images <= kMaxCompactImages) {
+      compact_.assign(num_faces, int8_t{-1});
+    } else {
+      wide_.assign(num_faces, -1);
+    }
+  }
+
+  int operator[](const size_t face_idx) const {
+    return compact_.empty() ? wide_[face_idx]
+                            : static_cast<int>(compact_[face_idx]);
+  }
+
+  void Set(const size_t face_idx, const int view_id) {
+    if (compact_.empty()) {
+      wide_[face_idx] = view_id;
+    } else {
+      compact_[face_idx] = static_cast<int8_t>(view_id);
+    }
+  }
+
+  std::vector<int> TakeViewIds() && {
+    if (compact_.empty()) return std::move(wide_);
+    return std::vector<int>(compact_.begin(), compact_.end());
+  }
+
+ private:
+  std::vector<int8_t> compact_;
+  std::vector<int> wide_;
+};
+
 // A connected component of faces sharing the same view.
 struct FaceRegion {
   int view_id = -1;
@@ -250,16 +286,16 @@ struct OcclusionTester {
 
 #endif  // COLMAP_CGAL_ENABLED
 
-std::vector<int> SelectViews(const PlyMesh& mesh,
-                             const std::vector<Eigen::Vector3f>& face_normals,
-                             const std::vector<Image>& images,
-                             const FaceAdjacencyMap& adjacency,
-                             const MeshTextureMappingOptions& options) {
+FaceViewLabels SelectViews(const PlyMesh& mesh,
+                           const std::vector<Eigen::Vector3f>& face_normals,
+                           const std::vector<Image>& images,
+                           const FaceAdjacencyMap& adjacency,
+                           const MeshTextureMappingOptions& options) {
   const size_t num_faces = mesh.faces.size();
   const size_t num_images = images.size();
 
   if (num_faces == 0 || num_images == 0) {
-    return std::vector<int>(num_faces, -1);
+    return FaceViewLabels(num_faces, num_images);
   }
 
 #if defined(COLMAP_CGAL_ENABLED)
@@ -273,7 +309,7 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
         images[ii].GetR(), images[ii].GetT(), camera_centers[ii].data());
   }
 
-  std::vector<int> view_per_face(num_faces, -1);
+  FaceViewLabels view_per_face(num_faces, num_images);
   // Smoothing only needs positive-score eligibility, not the scores themselves.
   std::vector<uint8_t> eligible_views;
   if (options.view_selection_smoothing_iterations > 0) {
@@ -350,14 +386,14 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
       }
       if (area > best_score) {
         best_score = area;
-        view_per_face[fi] = static_cast<int>(ii);
+        view_per_face.Set(fi, static_cast<int>(ii));
       }
     }
   }
 
   for (int iter = 0; iter < options.view_selection_smoothing_iterations;
        ++iter) {
-    std::vector<int> new_views = view_per_face;
+    auto new_views = view_per_face;
     for (size_t fi = 0; fi < num_faces; ++fi) {
       if (view_per_face[fi] < 0) continue;
 
@@ -377,7 +413,7 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
           best_label = label;
         }
       }
-      new_views[fi] = best_label;
+      new_views.Set(fi, best_label);
     }
     view_per_face = new_views;
   }
@@ -1081,7 +1117,7 @@ MeshTextureMappingResult MeshTextureMapping(
   LOG(INFO) << "Selecting views for " << mesh.faces.size() << " faces from "
             << images.size() << " images...";
   const std::vector<int> view_per_face =
-      SelectViews(mesh, face_normals, images, adjacency, options);
+      SelectViews(mesh, face_normals, images, adjacency, options).TakeViewIds();
   result.face_view_ids = view_per_face;
 
   const size_t num_assigned = std::count_if(view_per_face.begin(),
