@@ -325,7 +325,7 @@ void StereoFusion::Run() {
     fused_points_.insert(fused_points_.end(),
                          task_fused_points_[thread_id].begin(),
                          task_fused_points_[thread_id].end());
-    task_fused_points_[thread_id].clear();
+    std::vector<PlyPoint>().swap(task_fused_points_[thread_id]);
 
     fused_points_visibility_.insert(
         fused_points_visibility_.end(),
@@ -333,7 +333,8 @@ void StereoFusion::Run() {
             task_fused_points_visibility_[thread_id].begin()),
         std::make_move_iterator(
             task_fused_points_visibility_[thread_id].end()));
-    task_fused_points_visibility_[thread_id].clear();
+    std::vector<std::vector<int>>().swap(
+        task_fused_points_visibility_[thread_id]);
   }
 
   if (fused_points_.empty()) {
