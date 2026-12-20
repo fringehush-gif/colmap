@@ -293,8 +293,10 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
     const Eigen::Vector3f p2 = GetVertex(mesh, v2);
     return FaceGeometry{{p0, p1, p2}, (p0 + p1 + p2) / 3.0f};
   };
-  const auto candidate_area =
-      [&](const FaceGeometry& geometry, size_t fi, size_t ii) -> double {
+  const auto candidate_area = [&](const FaceGeometry& geometry,
+                                  size_t fi,
+                                  size_t ii,
+                                  double min_area) -> double {
     const Image& img = images[ii];
     const Eigen::Vector3f& cam_center = camera_centers[ii];
     const auto& [verts, centroid] = geometry;
@@ -321,8 +323,14 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
 
     const Eigen::Vector2f e1 = proj[1] - proj[0];
     const Eigen::Vector2f e2 = proj[2] - proj[0];
-    return std::abs(static_cast<double>(e1.x()) * static_cast<double>(e2.y()) -
-                    static_cast<double>(e1.y()) * static_cast<double>(e2.x()));
+    const double area =
+        std::abs(static_cast<double>(e1.x()) * static_cast<double>(e2.y()) -
+                 static_cast<double>(e1.y()) * static_cast<double>(e2.x()));
+    if (!(area > min_area)) return -1.0;
+#if defined(COLMAP_CGAL_ENABLED)
+    if (occlusion_tester.IsFaceOccluded(cam_center, verts, fi)) return -1.0;
+#endif
+    return area;
   };
 
 #ifdef _OPENMP
@@ -339,14 +347,8 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
     const FaceGeometry geometry = face_geometry(fi);
     double best_score = -1.0;
     for (size_t ii = 0; ii < num_images; ++ii) {
-      const double area = candidate_area(geometry, fi, ii);
+      const double area = candidate_area(geometry, fi, ii, best_score);
       if (!(area > best_score)) continue;
-#if defined(COLMAP_CGAL_ENABLED)
-      if (occlusion_tester.IsFaceOccluded(
-              camera_centers[ii], geometry.verts, fi)) {
-        continue;
-      }
-#endif
       best_score = area;
       view_per_face[fi] = static_cast<int>(ii);
     }
@@ -371,13 +373,7 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
       for (const auto& [label, count] : label_counts) {
         if (count <= best_count) continue;
         const FaceGeometry geometry = face_geometry(fi);
-        if (!(candidate_area(geometry, fi, label) > 0.0)) continue;
-#if defined(COLMAP_CGAL_ENABLED)
-        if (occlusion_tester.IsFaceOccluded(
-                camera_centers[label], geometry.verts, fi)) {
-          continue;
-        }
-#endif
+        if (!(candidate_area(geometry, fi, label, 0.0) > 0.0)) continue;
         best_count = count;
         best_label = label;
       }
