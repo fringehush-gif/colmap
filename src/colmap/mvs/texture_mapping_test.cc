@@ -429,6 +429,7 @@ TEST(MeshTextureMapping, NeighborSmoothingChecksLowerAreaViewVisibility) {
   MeshTextureMappingOptions options;
   options.apply_color_correction = false;
   options.inpaint_radius = 0;
+  options.num_threads = 2;
   options.view_selection_smoothing_iterations = 0;
   EXPECT_EQ(MeshTextureMapping(mesh, images, options).face_view_ids,
             (std::vector<int>{0, 1}));
@@ -437,6 +438,11 @@ TEST(MeshTextureMapping, NeighborSmoothingChecksLowerAreaViewVisibility) {
   EXPECT_EQ(MeshTextureMapping(mesh, images, options).face_view_ids,
             (std::vector<int>{1, 0}));
 
+  options.view_selection_smoothing_iterations = 2;
+  EXPECT_EQ(MeshTextureMapping(mesh, images, options).face_view_ids,
+            (std::vector<int>{0, 1}));
+
+  options.view_selection_smoothing_iterations = 1;
   // This disconnected triangle blocks view 1's ray to the leftmost vertex.
   mesh.vertices.emplace_back(-1.06f, -0.06f, 3);
   mesh.vertices.emplace_back(-0.94f, -0.06f, 3);

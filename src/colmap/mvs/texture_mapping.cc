@@ -271,7 +271,6 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
   }
 
 #if defined(COLMAP_CGAL_ENABLED)
-  constexpr uint8_t kVisibilityPending = 2;
   OcclusionTester occlusion_tester;
   occlusion_tester.Build(mesh);
 #endif
@@ -283,11 +282,56 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
   }
 
   std::vector<int> view_per_face(num_faces, -1);
-  // Smoothing only needs positive-score eligibility, not the scores themselves.
-  std::vector<uint8_t> eligible_views;
-  if (options.view_selection_smoothing_iterations > 0) {
-    eligible_views.resize(num_faces * num_images, 0);
-  }
+  struct FaceGeometry {
+    std::array<Eigen::Vector3f, 3> verts;
+    Eigen::Vector3f centroid;
+  };
+  const auto face_geometry = [&](size_t fi) {
+    const auto [v0, v1, v2] = GetFaceIndices(mesh.faces[fi]);
+    const Eigen::Vector3f p0 = GetVertex(mesh, v0);
+    const Eigen::Vector3f p1 = GetVertex(mesh, v1);
+    const Eigen::Vector3f p2 = GetVertex(mesh, v2);
+    return FaceGeometry{{p0, p1, p2}, (p0 + p1 + p2) / 3.0f};
+  };
+  const auto candidate_area = [&](const FaceGeometry& geometry,
+                                  size_t fi,
+                                  size_t ii,
+                                  double min_area) -> double {
+    const Image& img = images[ii];
+    const Eigen::Vector3f& cam_center = camera_centers[ii];
+    const auto& [verts, centroid] = geometry;
+    const Eigen::Vector3f view_dir = (cam_center - centroid).normalized();
+    const float cos_angle = face_normals[fi].dot(view_dir);
+    if (cos_angle < static_cast<float>(options.min_cos_normal_angle)) {
+      return -1.0;
+    }
+
+    int visible_count = 0;
+    std::array<Eigen::Vector2f, 3> proj;
+    for (int vi = 0; vi < 3; ++vi) {
+      const float depth = ProjectPointDepth(img.GetP(), verts[vi]);
+      if (depth <= 0) return -1.0;
+      proj[vi] = ProjectPoint(img.GetP(), verts[vi]);
+      if (proj[vi].x() >= 0 &&
+          proj[vi].x() < static_cast<float>(img.GetWidth()) &&
+          proj[vi].y() >= 0 &&
+          proj[vi].y() < static_cast<float>(img.GetHeight())) {
+        ++visible_count;
+      }
+    }
+    if (visible_count < options.min_visible_vertices) return -1.0;
+
+    const Eigen::Vector2f e1 = proj[1] - proj[0];
+    const Eigen::Vector2f e2 = proj[2] - proj[0];
+    const double area =
+        std::abs(static_cast<double>(e1.x()) * static_cast<double>(e2.y()) -
+                 static_cast<double>(e1.y()) * static_cast<double>(e2.x()));
+    if (!(area > min_area)) return -1.0;
+#if defined(COLMAP_CGAL_ENABLED)
+    if (occlusion_tester.IsFaceOccluded(cam_center, verts, fi)) return -1.0;
+#endif
+    return area;
+  };
 
 #ifdef _OPENMP
   [[maybe_unused]] const int num_threads =
@@ -300,66 +344,13 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
     const Eigen::Vector3f& normal = face_normals[fi];
     if (normal.squaredNorm() < 1e-10f) continue;
 
-    const std::array<size_t, 3> idx = GetFaceIndices(mesh.faces[fi]);
-    const Eigen::Vector3f v0 = GetVertex(mesh, idx[0]);
-    const Eigen::Vector3f v1 = GetVertex(mesh, idx[1]);
-    const Eigen::Vector3f v2 = GetVertex(mesh, idx[2]);
-    const Eigen::Vector3f centroid = (v0 + v1 + v2) / 3.0f;
-    const std::array<Eigen::Vector3f, 3> verts = {v0, v1, v2};
+    const FaceGeometry geometry = face_geometry(fi);
     double best_score = -1.0;
-
     for (size_t ii = 0; ii < num_images; ++ii) {
-      const Image& img = images[ii];
-      const Eigen::Vector3f& cam_center = camera_centers[ii];
-
-      const Eigen::Vector3f view_dir = (cam_center - centroid).normalized();
-      const float cos_angle = normal.dot(view_dir);
-      if (cos_angle < static_cast<float>(options.min_cos_normal_angle)) {
-        continue;
-      }
-
-      int visible_count = 0;
-      std::array<Eigen::Vector2f, 3> proj;
-      bool behind_camera = false;
-      for (int vi = 0; vi < 3; ++vi) {
-        const float depth = ProjectPointDepth(img.GetP(), verts[vi]);
-        if (depth <= 0) {
-          behind_camera = true;
-          break;
-        }
-        proj[vi] = ProjectPoint(img.GetP(), verts[vi]);
-        if (proj[vi].x() >= 0 &&
-            proj[vi].x() < static_cast<float>(img.GetWidth()) &&
-            proj[vi].y() >= 0 &&
-            proj[vi].y() < static_cast<float>(img.GetHeight())) {
-          ++visible_count;
-        }
-      }
-      if (behind_camera) continue;
-      if (visible_count < options.min_visible_vertices) continue;
-
-      const Eigen::Vector2f e1 = proj[1] - proj[0];
-      const Eigen::Vector2f e2 = proj[2] - proj[0];
-      const double area =
-          std::abs(static_cast<double>(e1.x()) * static_cast<double>(e2.y()) -
-                   static_cast<double>(e1.y()) * static_cast<double>(e2.x()));
-#if defined(COLMAP_CGAL_ENABLED)
-      if (!(area > best_score)) {
-        // Smoothing can still use a positive-area view that loses here.
-        if (area > 0 && !eligible_views.empty()) {
-          eligible_views[fi * num_images + ii] = kVisibilityPending;
-        }
-        continue;
-      }
-      if (occlusion_tester.IsFaceOccluded(cam_center, verts, fi)) continue;
-#endif
-      if (!eligible_views.empty()) {
-        eligible_views[fi * num_images + ii] = area > 0;
-      }
-      if (area > best_score) {
-        best_score = area;
-        view_per_face[fi] = static_cast<int>(ii);
-      }
+      const double area = candidate_area(geometry, fi, ii, best_score);
+      if (!(area > best_score)) continue;
+      best_score = area;
+      view_per_face[fi] = static_cast<int>(ii);
     }
   }
 
@@ -381,17 +372,8 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
           label_counts.count(best_label) ? label_counts[best_label] : 0;
       for (const auto& [label, count] : label_counts) {
         if (count <= best_count) continue;
-        uint8_t& eligible = eligible_views[fi * num_images + label];
-#if defined(COLMAP_CGAL_ENABLED)
-        if (eligible == kVisibilityPending) {
-          const auto [v0, v1, v2] = GetFaceIndices(mesh.faces[fi]);
-          eligible = !occlusion_tester.IsFaceOccluded(
-              camera_centers[label],
-              {GetVertex(mesh, v0), GetVertex(mesh, v1), GetVertex(mesh, v2)},
-              fi);
-        }
-#endif
-        if (!eligible) continue;
+        const FaceGeometry geometry = face_geometry(fi);
+        if (!(candidate_area(geometry, fi, label, 0.0) > 0.0)) continue;
         best_count = count;
         best_label = label;
       }
