@@ -706,6 +706,47 @@ TEST(MeshTextureMapping, SamplesAtPixelCenters) {
   EXPECT_EQ(color->b, 255);
 }
 
+#if defined(COLMAP_CGAL_ENABLED)
+TEST(MeshTextureMapping, CoplanarHitDoesNotHideTransverseBlocker) {
+  // The target lies in z=0. The camera is at (0.5, 0.5, 5).
+  // Only the ray to target vertex 0 intersects either blocker.
+  PlyMesh mesh;
+  mesh.vertices = {PlyMeshVertex(0.5f, 0.5f, 0),
+                   PlyMeshVertex(2.5f, 0.5f, 0),
+                   PlyMeshVertex(0.5f, 2.5f, 0),
+                   PlyMeshVertex(0.5f, 0.3f, 1),
+                   PlyMeshVertex(0.5f, 0.7f, 1),
+                   PlyMeshVertex(0.5f, 0.5f, 2),
+                   PlyMeshVertex(0.3f, 0.3f, 3),
+                   PlyMeshVertex(0.7f, 0.3f, 3),
+                   PlyMeshVertex(0.5f, 0.7f, 3)};
+  const PlyMeshFace target(0, 1, 2);
+  const PlyMeshFace coplanar(3, 4, 5);
+  const PlyMeshFace transverse(6, 7, 8);
+  const std::vector<Image> images{
+      MakeTestImage(64, 64, BitmapColor<uint8_t>(128))};
+  MeshTextureMappingOptions options;
+  options.apply_color_correction = false;
+  options.inpaint_radius = 0;
+  options.view_selection_smoothing_iterations = 0;
+  options.num_threads = 1;
+  const auto target_view = [&]() {
+    return MeshTextureMapping(mesh, images, options).face_view_ids.at(0);
+  };
+  mesh.faces = {target};
+  ASSERT_EQ(target_view(), 0);
+  mesh.faces = {target, transverse};
+  ASSERT_EQ(target_view(), -1);
+  // An isolated coplanar segment is ignored under the existing policy.
+  mesh.faces = {target, coplanar};
+  ASSERT_EQ(target_view(), 0);
+  mesh.faces = {target, coplanar, transverse};
+  EXPECT_EQ(target_view(), -1);
+  mesh.faces = {target, transverse, coplanar};
+  EXPECT_EQ(target_view(), -1);
+}
+#endif
+
 }  // namespace
 }  // namespace mvs
 }  // namespace colmap
