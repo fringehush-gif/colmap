@@ -277,6 +277,30 @@ TEST(MeshTextureMapping, SingleFaceSingleView) {
   EXPECT_EQ(result.face_view_ids[0], 0);
 }
 
+#if defined(COLMAP_CGAL_ENABLED)
+TEST(MeshTextureMapping, DegenerateFacesDoNotShiftOccluderIds) {
+  PlyMesh mesh = MakeTriangleMesh();
+  mesh.vertices.emplace_back(0.5f, 0, 0);
+  mesh.faces = {PlyMeshFace(0, 4, 1)};
+  const std::vector<Image> images = {
+      MakeTestImage(64, 64, BitmapColor<uint8_t>(128))};
+  MeshTextureMappingOptions options;
+  options.apply_color_correction = false;
+  options.view_selection_smoothing_iterations = 0;
+  EXPECT_EQ(MeshTextureMapping(mesh, images, options).face_view_ids,
+            (std::vector<int>{-1}));
+
+  // The new upper triangle blocks a ray to the first vertex of face 1.
+  mesh.faces.emplace_back(0, 1, 2);
+  mesh.vertices.emplace_back(0.16f, 0.16f, 2.5f);
+  mesh.vertices.emplace_back(0.34f, 0.16f, 2.5f);
+  mesh.vertices.emplace_back(0.25f, 0.34f, 2.5f);
+  mesh.faces.emplace_back(5, 6, 7);
+  EXPECT_EQ(MeshTextureMapping(mesh, images, options).face_view_ids,
+            (std::vector<int>{-1, -1, 0}));
+}
+#endif
+
 TEST(MeshTextureMapping, SingleFaceTwoViews) {
   PlyMesh mesh;
   mesh.vertices = {
