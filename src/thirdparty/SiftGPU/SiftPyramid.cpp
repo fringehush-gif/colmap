@@ -90,6 +90,11 @@ void SiftPyramid::RunSIFT(GLTexInput*input)
 			GenerateFeatureListCPU();
 			GlobalUtil::StopTimer();
 		}
+		if (!GetSucessStatus()) {
+			_featureNum = 0;
+			CleanUpAfterSIFT();
+			return;
+		}
 	    LimitFeatureCount(0);
 		_timing[2] = GetElapsedTime();
 	}
