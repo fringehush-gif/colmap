@@ -20,6 +20,7 @@
 
 #if defined(COLMAP_CGAL_ENABLED)
 #include <CGAL/version.h>
+#include <boost/iterator/function_output_iterator.hpp>
 // Older CGAL releases use boost::prior without including its header and rely
 // on another Boost header pulling it in. That no longer happens with the Boost
 // COLMAP pins, so include it here, ahead of the CGAL headers that need it.
@@ -37,7 +38,6 @@
 #include <CGAL/Intersections_3/Segment_3_Triangle_3.h>
 #include <CGAL/Simple_cartesian.h>
 #include <CGAL/squared_distance_3.h>
-#include <boost/iterator/function_output_iterator.hpp>
 #endif  // COLMAP_CGAL_ENABLED
 
 #ifdef _OPENMP
@@ -275,33 +275,27 @@ struct OcclusionTester {
         target_offset.x(), target_offset.y(), target_offset.z());
     const CGALSegment segment(origin, target);
 
-    const auto intersection = tree.any_intersection(segment);
-    if (!intersection) return false;
+    const auto primitive = tree.any_intersected_primitive(segment);
+    if (!primitive) return false;
 
     const float cutoff = dist - kEps;
-    const auto is_occluding = [&](const auto& hit) {
+    const auto is_occluding = [&](const auto& primitive_id) {
       const size_t tri_idx =
-          static_cast<size_t>(hit.second - triangles.begin());
+          static_cast<size_t>(primitive_id - triangles.begin());
       if (triangle_to_face[tri_idx] == face_idx) return false;
-#if CGAL_VERSION_MAJOR >= 6
-      const auto* hit_point = std::get_if<CGALPoint>(&hit.first);
-#else
-      const auto* hit_point = boost::get<CGALPoint>(&hit.first);
-#endif
-      if (!hit_point) return false;
       return IsValidOcclusion(segment,
                               triangles[tri_idx],
                               CGALPoint(vertex.x(), vertex.y(), vertex.z()),
                               cutoff);
     };
-    if (is_occluding(*intersection)) return true;
+    if (is_occluding(*primitive)) return true;
 
-    // any_intersection may return a rejected hit before a genuine blocker.
+    // A rejected primitive can precede a genuine blocker.
     bool occluded = false;
-    tree.all_intersections(
-        segment, boost::make_function_output_iterator([&](const auto& hit) {
-          if (!occluded && hit.second != intersection->second) {
-            occluded = is_occluding(hit);
+    tree.all_intersected_primitives(
+        segment, boost::make_function_output_iterator([&](const auto& id) {
+          if (!occluded && id != *primitive) {
+            occluded = is_occluding(id);
           }
         }));
     return occluded;
