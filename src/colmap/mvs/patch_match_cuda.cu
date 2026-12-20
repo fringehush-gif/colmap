@@ -1406,10 +1406,13 @@ size_t CheckpointScratchHeight(const PatchMatchOptions& options,
       previous_probabilities.GetPitch() != dense_pitch) {
     return 0;
   }
-  // Allow at most one eighth of a plane extra to avoid a full source volume.
-  // Rotation still uses the first width * height elements.
-  const size_t max_height = height + height / 8;
-  if (max_height < height || max_height > max_size / dense_pitch) {
+  if (height > max_size - height / 8 || sources > max_size / height) {
+    return 0;
+  }
+  // Keep the existing small-source budget, or admit up to a quarter of the
+  // full source volume. Rotation still uses the first width * height elements.
+  const size_t max_height = std::max(height + height / 8, height * sources / 4);
+  if (max_height > max_size / dense_pitch) {
     return 0;
   }
   const size_t max_elements = width * max_height;
