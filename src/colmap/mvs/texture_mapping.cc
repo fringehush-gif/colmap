@@ -209,9 +209,8 @@ using CGALAABBTree = CGAL::AABB_tree<CGALTraits>;
 struct OcclusionTester {
   CGALAABBTree tree;
 
-  void Build(const PlyMesh& mesh) {
+  explicit OcclusionTester(const PlyMesh& mesh) {
     const size_t num_faces = mesh.faces.size();
-    tree.clear();
     for (size_t i = 0; i < num_faces; ++i) {
       const std::array<size_t, 3> idx = GetFaceIndices(mesh.faces[i]);
       const Eigen::Vector3f v0 = GetVertex(mesh, idx[0]);
@@ -277,8 +276,7 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
   }
 
 #if defined(COLMAP_CGAL_ENABLED)
-  OcclusionTester occlusion_tester;
-  occlusion_tester.Build(mesh);
+  OcclusionTester occlusion_tester(mesh);
 #endif
 
   std::vector<Eigen::Vector3f> camera_centers(num_images);
