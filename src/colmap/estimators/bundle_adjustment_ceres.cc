@@ -503,14 +503,38 @@ std::vector<PosePrior> FilterPosePriorsInConfig(
   return pose_priors;
 }
 
-bool AlignReconstruction(const RANSACOptions& ransac_options,
+bool IsConstantPosePositionPrior(const BundleAdjustmentOptions& options,
+                                 const BundleAdjustmentConfig& config,
+                                 const Image& image) {
+  const bool constant_sensor_from_rig =
+      image.IsRefInFrame() || !options.refine_sensor_from_rig ||
+      config.HasConstantSensorFromRigPose(image.CameraPtr()->SensorId());
+  const bool constant_rig_from_world =
+      !options.refine_rig_from_world ||
+      config.HasConstantRigFromWorldPose(image.FrameId());
+  return constant_sensor_from_rig && constant_rig_from_world;
+}
+
+bool AlignReconstruction(const BundleAdjustmentOptions& options,
+                         const BundleAdjustmentConfig& config,
                          const std::vector<PosePrior>& pose_priors,
                          Reconstruction& reconstruction) {
   Sim3d metric_from_orig;
   if (!AlignReconstructionToPosePriors(
-          reconstruction, pose_priors, ransac_options, &metric_from_orig)) {
+          reconstruction,
+          pose_priors,
+          options.pose_prior.position_alignment_ransac,
+          &metric_from_orig)) {
     LOG(WARNING) << "Alignment w.r.t. prior positions failed";
     return false;
+  }
+
+  // Reject invalid active prior covariances before changing the world frame.
+  for (const auto& prior : pose_priors) {
+    if (!IsConstantPosePositionPrior(
+            options, config, reconstruction.Image(prior.corr_data_id.id))) {
+      (void)internal::ComputeLeftSqrtInformation<3>(prior.position_covariance);
+    }
   }
   reconstruction.Transform(metric_from_orig);
   reconstruction.SetHasMetricScale(true);
@@ -875,9 +899,7 @@ class DefaultBundleAdjuster : public CeresBundleAdjuster {
       return {};
     }
 
-    if (!AlignReconstruction(options_.pose_prior.position_alignment_ransac,
-                             pose_priors,
-                             reconstruction_)) {
+    if (!AlignReconstruction(options_, config_, pose_priors, reconstruction_)) {
       return {};
     }
 
@@ -896,13 +918,7 @@ class DefaultBundleAdjuster : public CeresBundleAdjuster {
 
     for (const auto& pose_prior : active_pose_priors) {
       Image& image = reconstruction_.Image(pose_prior.corr_data_id.id);
-      const bool constant_sensor_from_rig =
-          image.IsRefInFrame() || !options_.refine_sensor_from_rig ||
-          config_.HasConstantSensorFromRigPose(image.CameraPtr()->SensorId());
-      const bool constant_rig_from_world =
-          !options_.refine_rig_from_world ||
-          config_.HasConstantRigFromWorldPose(image.FrameId());
-      if (constant_sensor_from_rig && constant_rig_from_world) {
+      if (IsConstantPosePositionPrior(options_, config_, image)) {
         continue;
       }
 
