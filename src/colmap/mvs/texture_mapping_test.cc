@@ -274,7 +274,24 @@ TEST(MeshTextureMapping, SingleFaceSingleView) {
   options.inpaint_radius = 0;
 
   const auto result = MeshTextureMapping(mesh, images, options);
-  EXPECT_EQ(result.face_view_ids[0], 0);
+  EXPECT_EQ(result.face_view_ids, (std::vector<int>{0}));
+
+  // The first vertex is outside, but the next two are visible.
+  mesh.vertices[0] = PlyMeshVertex(-3.0f, 0.0f, 0.0f);
+  options.min_visible_vertices = 2;
+  EXPECT_EQ(MeshTextureMapping(mesh, images, options).face_view_ids,
+            (std::vector<int>{0}));
+  options.min_visible_vertices = 3;
+  EXPECT_EQ(MeshTextureMapping(mesh, images, options).face_view_ids,
+            (std::vector<int>{-1}));
+
+  // Two visible vertices are insufficient if the last is behind the camera.
+  mesh.vertices[0] = PlyMeshVertex(0.0f, 0.0f, 0.0f);
+  mesh.vertices[2] = PlyMeshVertex(0.5f, 1.0f, 6.0f);
+  options.min_visible_vertices = 2;
+  options.min_cos_normal_angle = 0.05;
+  EXPECT_EQ(MeshTextureMapping(mesh, images, options).face_view_ids,
+            (std::vector<int>{-1}));
 }
 
 TEST(MeshTextureMapping, SingleFaceTwoViews) {
