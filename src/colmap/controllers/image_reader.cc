@@ -142,6 +142,12 @@ ImageReader::Status ImageReader::Next(Rig* rig,
       LOG(ERROR) << "Failed to read invalid mask file at: " << mask_path;
       return Status::MASK_ERROR;
     }
+    if (mask->Width() != bitmap->Width() || mask->Height() != bitmap->Height()) {
+      LOG(ERROR) << "Mask " << mask_path << " has size " << mask->Width() << "x"
+                 << mask->Height() << ", expected " << bitmap->Width() << "x"
+                 << bitmap->Height() << " for " << image_name;
+      return Status::MASK_ERROR;
+    }
   }
 
   //////////////////////////////////////////////////////////////////////////////
@@ -319,7 +325,7 @@ std::string ImageReader::StatusToString(const ImageReader::Status status) {
     case ImageReader::Status::BITMAP_ERROR:
       return "BITMAP_ERROR: Failed to read the image file format.";
     case ImageReader::Status::MASK_ERROR:
-      return "MASK_ERROR: Failed to read the mask file.";
+      return "MASK_ERROR: Failed to read or validate the mask file.";
     case ImageReader::Status::CAMERA_SINGLE_DIM_ERROR:
       return "CAMERA_SINGLE_DIM_ERROR: Single camera specified, but images "
              "have different dimensions.";
