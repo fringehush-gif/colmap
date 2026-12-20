@@ -166,8 +166,8 @@ if(NOT TARGET SQLite3::SQLite3 AND TARGET SQLite::SQLite3)
     add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
 endif()
 
-# OpenGL and GLEW are only used by the GUI and the CUDA SIFT GPU backend.
-if(GUI_ENABLED OR CUDA_ENABLED)
+# OpenGL and GLEW are only used by the GUI and the SIFT GPU backend.
+if(GUI_ENABLED OR CUDA_ENABLED OR HIP_ENABLED)
 set(OpenGL_GL_PREFERENCE GLVND)
 find_package(OpenGL ${COLMAP_FIND_TYPE})
 
