@@ -433,9 +433,17 @@ __device__ inline float SampleLayeredBilinear(const cudaTextureObject_t texture,
 
 // The return values is 1 - NCC, so the range is [0, 2], the smaller the
 // value, the better the color consistency.
-template <int kWindowSize, int kWindowStep, int kBlockWidth = THREADS_PER_BLOCK>
+template <int kWindowSize,
+          int kWindowStep,
+          int kBlockWidth = THREADS_PER_BLOCK,
+          bool kCacheWeights = false>
 struct PhotoConsistencyCostComputer {
   const static int kWindowRadius = kWindowSize / 2;
+  static_assert(!kCacheWeights || (kWindowSize == 11 && kWindowStep == 1));
+  static constexpr int kNumTapsPerAxis = (kWindowSize - 1) / kWindowStep + 1;
+  static constexpr int kWeightCacheSize =
+      kNumTapsPerAxis * kNumTapsPerAxis * kBlockWidth;
+  float* local_weights = nullptr;
 
   __device__ PhotoConsistencyCostComputer(
       const RefCamera& ref_camera,
@@ -477,6 +485,33 @@ struct PhotoConsistencyCostComputer {
     __syncthreads();
   }
 
+  // All y lanes build disjoint rows of the immutable reference-patch weights.
+  // The caller has completed the reference-tile load before entering here.
+  __device__ inline void ReadWeights(const int first_row, const int row_stride) {
+    static_assert(kCacheWeights);
+    const int thread_id = threadIdx.x;
+    int ref_image_idx = kBlockWidth - kWindowRadius + thread_id;
+    const float ref_center_color =
+        local_ref_image.data[ref_image_idx + kWindowRadius * 3 * kBlockWidth +
+                             kWindowRadius];
+    ref_image_idx += first_row * kWindowStep * 3 * kBlockWidth;
+    int tap = first_row * kNumTapsPerAxis;
+    for (int dy = -kWindowRadius + first_row * kWindowStep;
+         dy <= kWindowRadius;
+         dy += row_stride * kWindowStep) {
+      int idx = ref_image_idx;
+      for (int dx = -kWindowRadius; dx <= kWindowRadius; dx += kWindowStep) {
+        local_weights[tap * kBlockWidth + thread_id] =
+            bilateral_weight_computer_.Compute(
+                dy, dx, ref_center_color, local_ref_image.data[idx]);
+        ++tap;
+        idx += kWindowStep;
+      }
+      tap += (row_stride - 1) * kNumTapsPerAxis;
+      ref_image_idx += row_stride * kWindowStep * 3 * kBlockWidth;
+    }
+  }
+
   __device__ inline float Compute() const {
     float tform[9];
     ComposeHomography(ref_camera_,
@@ -516,6 +551,7 @@ struct PhotoConsistencyCostComputer {
     float src_color_squared_sum = 0.0f;
     float src_ref_color_sum = 0.0f;
     float bilateral_weight_sum = 0.0f;
+    int weight_tap = 0;
 
     for (int row = -kWindowRadius; row <= kWindowRadius; row += kWindowStep) {
       for (int col = -kWindowRadius; col <= kWindowRadius; col += kWindowStep) {
@@ -531,8 +567,14 @@ struct PhotoConsistencyCostComputer {
             src_images_texture_, norm_col_src, norm_row_src, src_image_idx);
 #endif
 
-        const float bilateral_weight = bilateral_weight_computer_.Compute(
-            row, col, ref_center_color, ref_color);
+        float bilateral_weight;
+        if constexpr (kCacheWeights) {
+          bilateral_weight = local_weights[weight_tap * kBlockWidth + thread_id];
+          ++weight_tap;
+        } else {
+          bilateral_weight = bilateral_weight_computer_.Compute(
+              row, col, ref_center_color, ref_color);
+        }
 
         const float bilateral_weight_src = bilateral_weight * src_color;
 
@@ -1433,9 +1475,15 @@ __launch_bounds__(kCooperativeBlockWidth* kCooperativeSampleBatchSize)
     }
   }
 
+#ifdef COLMAP_HIP_ENABLED
+  constexpr bool kCacheWeights = true;
+#else
+  constexpr bool kCacheWeights = false;
+#endif
   using CostComputer = PhotoConsistencyCostComputer<kWindowSize,
                                                     kWindowStep,
-                                                    kCooperativeBlockWidth>;
+                                                    kCooperativeBlockWidth,
+                                                    kCacheWeights>;
   CostComputer pcc_computer(ref_camera,
                             ref_image_texture,
                             src_images_texture,
@@ -1445,6 +1493,10 @@ __launch_bounds__(kCooperativeBlockWidth* kCooperativeSampleBatchSize)
   pcc_computer.col = col;
   __shared__ float reference[CostComputer::LocalRefImageType::kDataSize];
   pcc_computer.local_ref_image.data = reference;
+  if constexpr (kCacheWeights) {
+    __shared__ float weights[CostComputer::kWeightCacheSize];
+    pcc_computer.local_weights = weights;
+  }
   __shared__ CooperativeSweepData<kGeomConsistencyTerm> data;
   CooperativeHypothesis previous;
   curandState rand_state;
@@ -1459,6 +1511,10 @@ __launch_bounds__(kCooperativeBlockWidth* kCooperativeSampleBatchSize)
     __syncthreads();
     if (owner) pcc_computer.local_ref_image.Read(row);
     __syncthreads();
+    if constexpr (kCacheWeights) {
+      // The post-hypothesis barrier also makes the cached weights visible.
+      pcc_computer.ReadWeights(threadIdx.y, kCooperativeSampleBatchSize);
+    }
     if (valid) {
       pcc_computer.row = row;
       pcc_computer.local_ref_sum = ref_sum_image.Get(row, col);
