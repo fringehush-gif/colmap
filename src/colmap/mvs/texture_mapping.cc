@@ -311,11 +311,10 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
 
       int visible_count = 0;
       std::array<Eigen::Vector2f, 3> proj;
-      bool behind_camera = false;
       for (int vi = 0; vi < 3; ++vi) {
         const float depth = ProjectPointDepth(img.GetP(), verts[vi]);
         if (depth <= 0) {
-          behind_camera = true;
+          visible_count = 0;
           break;
         }
         proj[vi] = ProjectPoint(img.GetP(), verts[vi]);
@@ -325,8 +324,8 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
             proj[vi].y() < static_cast<float>(img.GetHeight())) {
           ++visible_count;
         }
+        if (visible_count + 2 - vi < options.min_visible_vertices) break;
       }
-      if (behind_camera) continue;
       if (visible_count < options.min_visible_vertices) continue;
 
 #if defined(COLMAP_CGAL_ENABLED)
