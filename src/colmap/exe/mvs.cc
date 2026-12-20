@@ -150,19 +150,6 @@ int RunMeshTexturer(int argc, char** argv) {
   mvs::Model model;
   model.ReadFromCOLMAP(workspace_path);
 
-  LOG(INFO) << "Loading " << model.images.size() << " images...";
-  for (auto& image : model.images) {
-    Bitmap bitmap;
-    THROW_CHECK(bitmap.Read(image.GetPath(), /*as_rgb=*/true))
-        << "Failed to read image: " << image.GetPath();
-    if (bitmap.Width() != static_cast<int>(image.GetWidth()) ||
-        bitmap.Height() != static_cast<int>(image.GetHeight())) {
-      bitmap.Rescale(static_cast<int>(image.GetWidth()),
-                     static_cast<int>(image.GetHeight()));
-    }
-    image.SetBitmap(std::move(bitmap));
-  }
-
   LOG(INFO) << "Reading input mesh from " << input_path << "...";
   PlyMesh mesh = ReadPlyMesh(input_path).mesh;
   LOG(INFO) << "Mesh has " << mesh.vertices.size() << " vertices and "
@@ -171,8 +158,9 @@ int RunMeshTexturer(int argc, char** argv) {
   options.mesh_texture_mapping->Print();
 
   LOG(INFO) << "Running surface texture mapping...";
-  mvs::MeshTextureMappingResult result = mvs::internal::MeshTextureMappingOwned(
-      mesh, std::move(model.images), *options.mesh_texture_mapping);
+  mvs::MeshTextureMappingResult result =
+      mvs::internal::MeshTextureMappingFromFiles(
+          mesh, std::move(model.images), *options.mesh_texture_mapping);
 
   CreateDirIfNotExists(output_path);
 
