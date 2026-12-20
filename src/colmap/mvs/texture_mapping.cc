@@ -358,7 +358,10 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
   for (int iter = 0; iter < options.view_selection_smoothing_iterations;
        ++iter) {
     std::vector<int> new_views = view_per_face;
-    for (size_t fi = 0; fi < num_faces; ++fi) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(num_threads)
+#endif
+    for (int64_t fi = 0; fi < static_cast<int64_t>(num_faces); ++fi) {
       if (view_per_face[fi] < 0) continue;
 
       NodeHashMap<int, int> label_counts;
