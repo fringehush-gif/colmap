@@ -1555,8 +1555,7 @@ TEST(DefaultBundleAdjuster,
                                  /*num_obs_tolerance=*/0.0,
                                  /*align=*/false));
 
-  // Non-SPD covariances fail loudly while RestoreMetricGuard restores the
-  // metric frame during stack unwinding.
+  // Non-SPD covariances must leave an already metric reconstruction unchanged.
   BundleAdjustmentPriors bad_priors = scene.priors;
   bad_priors.pose_priors.front().position_covariance = Eigen::Matrix3d::Zero();
   EXPECT_THAT(
@@ -1573,6 +1572,66 @@ TEST(DefaultBundleAdjuster,
                                  /*max_scale_error=*/std::nullopt,
                                  /*num_obs_tolerance=*/0.0,
                                  /*align=*/false));
+}
+
+TEST(DefaultBundleAdjuster, InvalidPosePriorCovarianceBeforeAlignment) {
+  PosePriorScene scene = SynthesizePosePriorScene(
+      /*num_cameras_per_rig=*/1, /*num_frames_per_rig=*/5, /*num_points3D=*/60);
+  for (PosePrior& prior : scene.priors.pose_priors) {
+    prior.position =
+        scene.gt_reconstruction.Image(prior.corr_data_id.id).ProjectionCenter();
+    prior.position_covariance = Eigen::Matrix3d::Identity();
+  }
+
+  Reconstruction reconstruction = scene.gt_reconstruction;
+  reconstruction.Transform(Sim3d(
+      1.0, Eigen::Quaterniond::Identity(), Eigen::Vector3d(10.0, -5.0, 2.0)));
+  reconstruction.SetHasMetricScale(false);
+  const Reconstruction original = reconstruction;
+
+  BundleAdjustmentOptions ba_options;
+  ba_options.pose_prior.use_position = true;
+  ba_options.pose_prior.position_alignment_ransac.max_error = 0.01;
+  ba_options.pose_prior.position_alignment_ransac.random_seed = 0;
+
+  // The valid control must reach alignment and change the coordinate frame.
+  Reconstruction valid = original;
+  ASSERT_NO_THROW(CreateDefaultBundleAdjuster(
+      ba_options, scene.config, valid, scene.priors));
+  ASSERT_TRUE(valid.HasMetricScale());
+  const image_t prior_image_id =
+      scene.priors.pose_priors.front().corr_data_id.id;
+  ASSERT_GT((valid.Image(prior_image_id).ProjectionCenter() -
+             original.Image(prior_image_id).ProjectionCenter())
+                .norm(),
+            1.0);
+
+  scene.priors.pose_priors.front().position_covariance =
+      Eigen::Matrix3d::Zero();
+  EXPECT_THAT(
+      [&]() {
+        CreateDefaultBundleAdjuster(
+            ba_options, scene.config, reconstruction, scene.priors);
+      },
+      testing::ThrowsMessage<std::invalid_argument>(testing::HasSubstr(
+          "Covariance matrix is not symmetric positive definite")));
+  EXPECT_FALSE(reconstruction.HasMetricScale());
+  for (const frame_t frame_id : original.RegFrameIds()) {
+    EXPECT_EQ(reconstruction.Frame(frame_id).RigFromWorld().params,
+              original.Frame(frame_id).RigFromWorld().params);
+  }
+  for (const auto& [point3D_id, point3D] : original.Points3D()) {
+    EXPECT_EQ(reconstruction.Point3D(point3D_id).xyz, point3D.xyz);
+  }
+
+  // A prior on a fixed trivial-frame pose has no residual to validate.
+  BundleAdjustmentConfig fixed_config = scene.config;
+  fixed_config.SetConstantRigFromWorldPose(
+      original.Image(prior_image_id).FrameId());
+  Reconstruction fixed = original;
+  ASSERT_NO_THROW(CreateDefaultBundleAdjuster(
+      ba_options, fixed_config, fixed, scene.priors));
+  EXPECT_TRUE(fixed.HasMetricScale());
 }
 
 TEST(DefaultBundleAdjuster, LocalValidation) {
