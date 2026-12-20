@@ -86,11 +86,6 @@ struct FaceAdjacencyMap {
     std::copy(row.begin(), row.end(), result.face_ids.begin());
     return result;
   }
-
-  void swap(FaceAdjacencyMap& other) {
-    narrow.swap(other.narrow);
-    wide.swap(other.wide);
-  }
 };
 
 // A connected component of faces sharing the same view.
