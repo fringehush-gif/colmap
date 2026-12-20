@@ -172,6 +172,7 @@ void StereoFusion::Run() {
   }
 
   if (CheckIfStopped()) {
+    workspace_.reset();
     run_timer.PrintMinutes();
     return;
   }
@@ -313,6 +314,9 @@ void StereoFusion::Run() {
     LOG(INFO) << StringPrintf(
         " in %.3fs (%d points)", timer.ElapsedSeconds(), total_fused_points);
   }
+
+  // Row tasks have joined and the gather only reads worker outputs.
+  workspace_.reset();
 
   fused_points_.reserve(total_fused_points);
   fused_points_visibility_.reserve(total_fused_points);
