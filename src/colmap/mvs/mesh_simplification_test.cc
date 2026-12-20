@@ -3,6 +3,7 @@
 #include "colmap/mvs/mesh_simplification.h"
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
 
 #include <gtest/gtest.h>
@@ -271,6 +272,18 @@ TEST(SimplifyMesh, OutOfBoundsVertexIndex) {
   MeshSimplificationOptions options;
   options.target_face_ratio = 0.5;
 
+  EXPECT_THROW(SimplifyMesh(mesh, options), std::exception);
+}
+
+TEST(SimplifyMesh, RejectsIndexBeforeNarrowing) {
+  if (sizeof(size_t) <= sizeof(uint32_t)) {
+    GTEST_SKIP() << "No wider input indices";
+  }
+  auto mesh = CreateGridMesh(2);
+  // The low 32 bits are a valid vertex ID.
+  mesh.faces.back().vertex_idx3 = static_cast<size_t>(uint64_t{1} << 32);
+  MeshSimplificationOptions options;
+  options.target_face_ratio = 0.5;
   EXPECT_THROW(SimplifyMesh(mesh, options), std::exception);
 }
 

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <queue>
 #include <vector>
 
@@ -33,28 +34,31 @@ namespace {
 
 constexpr double kEpsilon = 1e-12;
 
+template <typename Index>
 struct VertexData {
   Eigen::Matrix4d quadric = Eigen::Matrix4d::Zero();
   Eigen::Vector3d position = Eigen::Vector3d::Zero();
   Eigen::Vector3f color = Eigen::Vector3f::Constant(200.0f);
   uint32_t timestamp = 0;
-  std::vector<size_t> adjacent_faces;
-  std::vector<size_t> adjacent_vertices;
+  std::vector<Index> adjacent_faces;
+  std::vector<Index> adjacent_vertices;
   bool removed = false;
 };
 
+template <typename Index>
 struct CollapseCandidate {
   double cost = 0.0;
-  size_t v1 = 0;
-  size_t v2 = 0;
+  Index v1 = 0;
+  Index v2 = 0;
   Eigen::Vector3d optimal_position = Eigen::Vector3d::Zero();
   uint32_t timestamp_v1 = 0;
   uint32_t timestamp_v2 = 0;
 };
 
 struct CompareCandidateCost {
-  bool operator()(const CollapseCandidate& a,
-                  const CollapseCandidate& b) const {
+  template <typename Index>
+  bool operator()(const CollapseCandidate<Index>& a,
+                  const CollapseCandidate<Index>& b) const {
     return a.cost > b.cost;
   }
 };
@@ -75,14 +79,16 @@ struct PairHash {
 
 // Sorted vector helpers for small adjacency lists (~6 elements typical).
 // Linear scan beats hash table for these sizes.
-void SortedInsert(std::vector<size_t>& vec, const size_t val) {
+template <typename Index>
+void SortedInsert(std::vector<Index>& vec, const Index val) {
   const auto it = std::lower_bound(vec.begin(), vec.end(), val);
   if (it == vec.end() || *it != val) {
     vec.insert(it, val);
   }
 }
 
-void SortedErase(std::vector<size_t>& vec, const size_t val) {
+template <typename Index>
+void SortedErase(std::vector<Index>& vec, const Index val) {
   const auto it = std::lower_bound(vec.begin(), vec.end(), val);
   if (it != vec.end() && *it == val) {
     vec.erase(it);
@@ -95,10 +101,12 @@ double ComputeQuadricError(const Eigen::Matrix4d& Q,
   return v.transpose() * Q * v;
 }
 
-CollapseCandidate ComputeEdgeCollapse(const std::vector<VertexData>& vertices,
-                                      const size_t v1,
-                                      const size_t v2) {
-  CollapseCandidate candidate;
+template <typename Index>
+CollapseCandidate<Index> ComputeEdgeCollapse(
+    const std::vector<VertexData<Index>>& vertices,
+    const Index v1,
+    const Index v2) {
+  CollapseCandidate<Index> candidate;
   candidate.v1 = v1;
   candidate.v2 = v2;
   candidate.timestamp_v1 = vertices[v1].timestamp;
@@ -145,8 +153,9 @@ CollapseCandidate ComputeEdgeCollapse(const std::vector<VertexData>& vertices,
   return candidate;
 }
 
-Eigen::Vector3f ComputeCollapseColor(const VertexData& v1,
-                                     const VertexData& v2,
+template <typename Index>
+Eigen::Vector3f ComputeCollapseColor(const VertexData<Index>& v1,
+                                     const VertexData<Index>& v2,
                                      const Eigen::Vector3d& optimal_position,
                                      const bool interpolate_colors) {
   if (!interpolate_colors) {
@@ -167,8 +176,9 @@ Eigen::Vector3f ComputeCollapseColor(const VertexData& v1,
   return (1.0f - t) * v1.color + t * v2.color;
 }
 
-bool WouldCauseFlip(const std::vector<VertexData>& vertices,
-                    const std::vector<std::array<size_t, 3>>& face_indices,
+template <typename Index>
+bool WouldCauseFlip(const std::vector<VertexData<Index>>& vertices,
+                    const std::vector<std::array<Index, 3>>& face_indices,
                     const std::vector<bool>& face_removed,
                     const size_t v1,
                     const size_t v2,
@@ -205,10 +215,9 @@ bool WouldCauseFlip(const std::vector<VertexData>& vertices,
   return would_flip_vertex(v1, v2) || would_flip_vertex(v2, v1);
 }
 
-}  // namespace
-
-PlyMesh SimplifyMesh(const PlyMesh& mesh,
-                     const MeshSimplificationOptions& options) {
+template <typename Index>
+PlyMesh SimplifyMeshImpl(const PlyMesh& mesh,
+                         const MeshSimplificationOptions& options) {
   THROW_CHECK(options.Check());
 
   if (mesh.faces.empty() || mesh.vertices.empty()) {
@@ -237,7 +246,7 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
   }
 
   const size_t num_vertices = mesh.vertices.size();
-  std::vector<VertexData> vertex_data(num_vertices);
+  std::vector<VertexData<Index>> vertex_data(num_vertices);
   for (size_t i = 0; i < num_vertices; ++i) {
     vertex_data[i].position = Eigen::Vector3d(
         mesh.vertices[i].x, mesh.vertices[i].y, mesh.vertices[i].z);
@@ -246,15 +255,15 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
   }
 
   // Build mutable face index array.
-  std::vector<std::array<size_t, 3>> face_indices(num_faces);
+  std::vector<std::array<Index, 3>> face_indices(num_faces);
   std::vector<bool> face_removed(num_faces, false);
 
   // Build topology.
   LOG(INFO) << "Building mesh topology...";
-  for (size_t fi = 0; fi < num_faces; ++fi) {
-    face_indices[fi] = {mesh.faces[fi].vertex_idx1,
-                        mesh.faces[fi].vertex_idx2,
-                        mesh.faces[fi].vertex_idx3};
+  for (Index fi = 0; fi < num_faces; ++fi) {
+    face_indices[fi] = {static_cast<Index>(mesh.faces[fi].vertex_idx1),
+                        static_cast<Index>(mesh.faces[fi].vertex_idx2),
+                        static_cast<Index>(mesh.faces[fi].vertex_idx3)};
     const auto& f = face_indices[fi];
 
     // Skip degenerate faces.
@@ -264,8 +273,8 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
     }
 
     for (int j = 0; j < 3; ++j) {
-      const size_t va = f[j];
-      const size_t vb = f[(j + 1) % 3];
+      const Index va = f[j];
+      const Index vb = f[(j + 1) % 3];
       SortedInsert(vertex_data[va].adjacent_faces, fi);
       SortedInsert(vertex_data[va].adjacent_vertices, vb);
       SortedInsert(vertex_data[vb].adjacent_vertices, va);
@@ -321,6 +330,7 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
   // Boundary preservation quadrics (Section 6, geometric discontinuity only).
   if (options.boundary_weight > 0) {
     LOG(INFO) << "Computing boundary preservation quadrics...";
+    // Keep the boundary hash and traversal order independent of Index.
     // Retain the sole incident face; num_faces marks repeated edges.
     NodeHashMap<Edge, size_t, PairHash> edge_faces;
     edge_faces.reserve(num_faces * 3 / 2);
@@ -371,10 +381,12 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
   // Step 2: Collect unique edges — only real mesh edges (vi, vj) with vi < vj
   // are considered (not pairs of close-enough vertices as in Section 8).
   // Each undirected edge is emitted exactly once since adjacency is symmetric.
-  std::vector<Edge> unique_edges;
-  for (size_t vi = 0; vi < num_vertices; ++vi) {
+  using Candidate = CollapseCandidate<Index>;
+  using IndexEdge = std::pair<Index, Index>;
+  std::vector<IndexEdge> unique_edges;
+  for (Index vi = 0; vi < num_vertices; ++vi) {
     if (vertex_data[vi].removed) continue;
-    for (const size_t vj : vertex_data[vi].adjacent_vertices) {
+    for (const Index vj : vertex_data[vi].adjacent_vertices) {
       if (vi < vj) {
         unique_edges.emplace_back(vi, vj);
       }
@@ -382,7 +394,7 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
   }
 
   // Step 3: Compute collapse candidates in parallel.
-  std::vector<CollapseCandidate> initial_candidates(unique_edges.size());
+  std::vector<Candidate> initial_candidates(unique_edges.size());
   {
     const int64_t num_edges_signed = static_cast<int64_t>(unique_edges.size());
 #pragma omp parallel for schedule(static) num_threads(eff_num_threads)
@@ -393,11 +405,11 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
   }
 
   // The edge list is no longer needed once all candidates are computed.
-  std::vector<Edge>().swap(unique_edges);
+  std::vector<IndexEdge>().swap(unique_edges);
 
   // Step 4: Initialize priority queue from the computed candidates in O(n).
-  using MinHeap = std::priority_queue<CollapseCandidate,
-                                      std::vector<CollapseCandidate>,
+  using MinHeap = std::priority_queue<Candidate,
+                                      std::vector<Candidate>,
                                       CompareCandidateCost>;
   MinHeap pq(CompareCandidateCost{}, std::move(initial_candidates));
 
@@ -410,7 +422,7 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
   int last_progress_percent = -1;
 
   while (current_faces > target_faces && !pq.empty()) {
-    const CollapseCandidate candidate = pq.top();
+    const Candidate candidate = pq.top();
     pq.pop();
 
     // Skip stale candidates (lazy deletion).
@@ -442,8 +454,8 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
     }
 
     // Execute collapse: merge v2 into v1.
-    const size_t v1 = candidate.v1;
-    const size_t v2 = candidate.v2;
+    const Index v1 = candidate.v1;
+    const Index v2 = candidate.v2;
 
     vertex_data[v1].color = ComputeCollapseColor(vertex_data[v1],
                                                  vertex_data[v2],
@@ -453,7 +465,7 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
     vertex_data[v1].quadric += vertex_data[v2].quadric;
 
     // Process faces adjacent to v2.
-    for (const size_t fi : vertex_data[v2].adjacent_faces) {
+    for (const Index fi : vertex_data[v2].adjacent_faces) {
       if (face_removed[fi]) continue;
       auto& f = face_indices[fi];
 
@@ -491,7 +503,7 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
     }
 
     // Update vertex adjacency.
-    for (const size_t u : vertex_data[v2].adjacent_vertices) {
+    for (const Index u : vertex_data[v2].adjacent_vertices) {
       if (u == v1) continue;
       SortedErase(vertex_data[u].adjacent_vertices, v2);
       SortedInsert(vertex_data[u].adjacent_vertices, v1);
@@ -508,7 +520,7 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
     ++vertex_data[v1].timestamp;
 
     // Recompute candidates for all edges incident to v1.
-    for (const size_t u : vertex_data[v1].adjacent_vertices) {
+    for (const Index u : vertex_data[v1].adjacent_vertices) {
       if (vertex_data[u].removed) continue;
       pq.push(ComputeEdgeCollapse(vertex_data, v1, u));
     }
@@ -527,15 +539,15 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
   // Compaction — build output mesh with only surviving geometry.
   LOG(INFO) << "Compacting mesh...";
   PlyMesh result;
-  constexpr size_t kUnmapped = std::numeric_limits<size_t>::max();
-  std::vector<size_t> old_to_new(num_vertices, kUnmapped);
+  constexpr Index kUnmapped = std::numeric_limits<Index>::max();
+  std::vector<Index> old_to_new(num_vertices, kUnmapped);
 
   for (size_t fi = 0; fi < num_faces; ++fi) {
     if (face_removed[fi]) continue;
     const auto& f = face_indices[fi];
     for (int j = 0; j < 3; ++j) {
       if (old_to_new[f[j]] == kUnmapped) {
-        old_to_new[f[j]] = result.vertices.size();
+        old_to_new[f[j]] = static_cast<Index>(result.vertices.size());
         const auto& vd = vertex_data[f[j]];
         const Eigen::Vector3f clamped_color =
             vd.color.array().round().max(0.0f).min(255.0f);
@@ -556,6 +568,19 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
             << result.vertices.size() << " vertices";
 
   return result;
+}
+
+}  // namespace
+
+PlyMesh SimplifyMesh(const PlyMesh& mesh,
+                     const MeshSimplificationOptions& options) {
+  // Each collapse removes a distinct vertex, so timestamps also fit.
+  // Leave max(Index) free for kUnmapped. Validate before narrowing.
+  constexpr size_t kMax = std::numeric_limits<uint32_t>::max();
+  if (mesh.vertices.size() <= kMax && mesh.faces.size() <= kMax) {
+    return SimplifyMeshImpl<uint32_t>(mesh, options);
+  }
+  return SimplifyMeshImpl<size_t>(mesh, options);
 }
 
 }  // namespace mvs
