@@ -2,6 +2,7 @@
 
 #include "colmap/mvs/texture_mapping.h"
 
+#include <array>
 #include <cmath>
 #include <utility>
 #include <vector>
@@ -744,6 +745,81 @@ TEST(MeshTextureMapping, CoplanarHitDoesNotHideTransverseBlocker) {
   EXPECT_EQ(target_view(), -1);
   mesh.faces = {target, transverse, coplanar};
   EXPECT_EQ(target_view(), -1);
+}
+#endif
+
+#if defined(COLMAP_CGAL_ENABLED)
+TEST(MeshTextureMapping, ValidatesOcclusionIntersections) {
+  struct Fixture {
+    std::array<float, 3> center;
+    std::array<PlyMeshVertex, 3> target;
+    std::array<PlyMeshVertex, 3> blocker;
+    int target_view = 0;
+  };
+  // The first two blockers are exactly clear of all three target rays before
+  // their endpoints, despite a float intersection outside the triangle.
+  const Fixture fixtures[] = {
+      {{-7.28137064f, -7.57667017f, 0.204446003f},
+       {PlyMeshVertex(-20.5156918f, -10.2649059f, 0.0925593078f),
+        PlyMeshVertex(-20.5188713f, -10.2629061f, 0.085884355f),
+        PlyMeshVertex(-20.5368862f, -10.256238f, 0.0856725201f)},
+       {PlyMeshVertex(-20.5156918f, -10.2649059f, 0.0925593078f),
+        PlyMeshVertex(-20.5152416f, -10.2641706f, 0.0859291628f),
+        PlyMeshVertex(-20.5368862f, -10.256238f, 0.0856725201f)}},
+      {{-15.8817997f, -3.15083027f, 0.0592618994f},
+       {PlyMeshVertex(-19.1156158f, -9.98168564f, 0.602901161f),
+        PlyMeshVertex(-19.2763901f, -10.1321306f, 0.624929011f),
+        PlyMeshVertex(-19.1166496f, -9.98350906f, 0.607432544f)},
+       {PlyMeshVertex(-19.2763901f, -10.1321306f, 0.624929011f),
+        PlyMeshVertex(-19.2370853f, -10.0486422f, 0.598454177f),
+        PlyMeshVertex(-19.2776642f, -10.1302834f, 0.595369875f)}},
+      // The ray to (1/74, -5/82, 0) hits this blocker before the cutoff in
+      // float and double working coordinates. Its float hit distance rounds
+      // to the cutoff and must not reject the exact hit.
+      {{0, 0, 0},
+       {PlyMeshVertex(1.0f / 74, -5.0f / 82, 0),
+        PlyMeshVertex(1.0f / 74, -5.0f / 82 - 0.02f, 0),
+        PlyMeshVertex(1.0f / 74, -5.0f / 82, 0.02f)},
+       {PlyMeshVertex(0x1.ba1a10p-7f, -0x1.f2b66p-5f + 0.001f, -0.001f),
+        PlyMeshVertex(0x1.ba1a10p-7f, -0x1.f2b66p-5f - 0.001f, -0.001f),
+        PlyMeshVertex(0x1.ba1a10p-7f, -0x1.f2b66p-5f, 0.001f)},
+       -1},
+  };
+  MeshTextureMappingOptions options;
+  options.apply_color_correction = false;
+  options.view_selection_smoothing_iterations = 0;
+  options.inpaint_radius = 0;
+  options.num_threads = 1;
+  for (const auto& fixture : fixtures) {
+    const auto& center = fixture.center;
+    const float K[9] = {32, 0, 192, 0, 32, 32, 0, 0, 1};
+    const float R[9] = {1, 0, 0, 0, 0, 1, 0, -1, 0};
+    const float T[3] = {-center[0], -center[2], center[1]};
+    Image image("occlusion.png", 256, 64, K, R, T);
+    Bitmap bitmap(256, 64, /*as_rgb=*/true);
+    bitmap.Fill(BitmapColor<uint8_t>(96, 160, 224));
+    image.SetBitmap(std::move(bitmap));
+    const std::vector<Image> images = {image};
+    PlyMesh mesh;
+    mesh.vertices.assign(fixture.target.begin(), fixture.target.end());
+    mesh.vertices.insert(
+        mesh.vertices.end(), fixture.blocker.begin(), fixture.blocker.end());
+    mesh.vertices.insert(
+        mesh.vertices.end(),
+        {PlyMeshVertex(center[0] + 2, center[1] - 5, center[2]),
+         PlyMeshVertex(center[0] + 2, center[1] - 5, center[2] + 1),
+         PlyMeshVertex(center[0] + 3, center[1] - 5, center[2])});
+    for (const bool reversed : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << center[0] << ", " << reversed);
+      mesh.faces = {PlyMeshFace(0, 1, 2),
+                    PlyMeshFace(3, reversed ? 5 : 4, reversed ? 4 : 5),
+                    PlyMeshFace(6, 7, 8)};
+      const auto result = MeshTextureMapping(mesh, images, options);
+      ASSERT_EQ(result.face_view_ids.size(), 3u);
+      EXPECT_EQ(result.face_view_ids[0], fixture.target_view);
+      EXPECT_EQ(result.face_view_ids[2], 0);
+    }
+  }
 }
 #endif
 
