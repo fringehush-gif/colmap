@@ -17,17 +17,19 @@ on:
     types: [ published, edited ]
 
 jobs:
-  # The Linux wheel always builds, as the docs job depends on it. The remaining
+  # The docs job depends on the Linux wheel for qualifying events. The remaining
   # wheels are built by the build-gated job, which reuses this job's name, env,
   # and steps through YAML anchors.
   build:
     # Skip auxiliary releases (mirrored dependencies, models, datasets), which
     # are not COLMAP releases and must not trigger builds or deployments.
     if: >-
-      github.event_name != 'release' ||
-      !(startsWith(github.ref_name, 'deps-') ||
-        startsWith(github.ref_name, 'models-') ||
-        startsWith(github.ref_name, 'datasets-'))
+      (github.event_name != 'pull_request' ||
+       github.event.action != 'labeled' || github.event.label.name == 'full-ci') &&
+      (github.event_name != 'release' ||
+       !(startsWith(github.ref_name, 'deps-') ||
+         startsWith(github.ref_name, 'models-') ||
+         startsWith(github.ref_name, 'datasets-')))
     name: &build-name ${{ matrix.config.os }} ${{ matrix.config.arch }} ${{ matrix.config.cudaEnabled && 'CUDA' || '' }}
     runs-on: ${{ matrix.config.os }}
     permissions:
