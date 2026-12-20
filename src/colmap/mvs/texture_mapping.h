@@ -79,5 +79,15 @@ MeshTextureMappingResult MeshTextureMapping(
     const std::vector<Image>& images,
     const MeshTextureMappingOptions& options);
 
+namespace internal {
+
+// Takes ownership of images so their storage can be released after baking.
+MeshTextureMappingResult MeshTextureMappingOwned(
+    const PlyMesh& mesh,
+    std::vector<Image> images,
+    const MeshTextureMappingOptions& options);
+
+}  // namespace internal
+
 }  // namespace mvs
 }  // namespace colmap

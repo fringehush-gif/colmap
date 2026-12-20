@@ -1010,10 +1010,13 @@ void MeshTextureMappingOptions::Print() const {
 
 #undef PrintOption
 
-MeshTextureMappingResult MeshTextureMapping(
+namespace {
+
+MeshTextureMappingResult MeshTextureMappingImpl(
     const PlyMesh& mesh,
     const std::vector<Image>& images,
-    const MeshTextureMappingOptions& options) {
+    const MeshTextureMappingOptions& options,
+    std::vector<Image>* owned_images) {
   THROW_CHECK(options.Check());
 
 #if !defined(COLMAP_CGAL_ENABLED)
@@ -1103,6 +1106,8 @@ MeshTextureMappingResult MeshTextureMapping(
               correction ? &*correction : nullptr);
   correction.reset();
 
+  if (owned_images != nullptr) std::vector<Image>().swap(*owned_images);
+
   if (options.inpaint_radius > 0) {
     LOG(INFO) << "Inpainting atlas...";
     InpaintAtlas(&result.texture_atlas, baked_mask, options.inpaint_radius);
@@ -1111,6 +1116,26 @@ MeshTextureMappingResult MeshTextureMapping(
   LOG(INFO) << "Surface texture mapping complete";
   return result;
 }
+
+}  // namespace
+
+MeshTextureMappingResult MeshTextureMapping(
+    const PlyMesh& mesh,
+    const std::vector<Image>& images,
+    const MeshTextureMappingOptions& options) {
+  return MeshTextureMappingImpl(mesh, images, options, nullptr);
+}
+
+namespace internal {
+
+MeshTextureMappingResult MeshTextureMappingOwned(
+    const PlyMesh& mesh,
+    std::vector<Image> images,
+    const MeshTextureMappingOptions& options) {
+  return MeshTextureMappingImpl(mesh, images, options, &images);
+}
+
+}  // namespace internal
 
 }  // namespace mvs
 }  // namespace colmap

@@ -171,9 +171,8 @@ int RunMeshTexturer(int argc, char** argv) {
   options.mesh_texture_mapping->Print();
 
   LOG(INFO) << "Running surface texture mapping...";
-  mvs::MeshTextureMappingResult result = mvs::MeshTextureMapping(
-      mesh, model.images, *options.mesh_texture_mapping);
-  model.images.clear();
+  mvs::MeshTextureMappingResult result = mvs::internal::MeshTextureMappingOwned(
+      mesh, std::move(model.images), *options.mesh_texture_mapping);
 
   CreateDirIfNotExists(output_path);
 
