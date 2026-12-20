@@ -227,6 +227,7 @@ TEST(MeshTextureMapping, OwnedAndBorrowedImagesAgree) {
   const PlyMesh mesh = MakeTriangleMesh();
   const std::vector<Image> images = {
       MakeTestImage(256, 256, BitmapColor<uint8_t>(200, 50, 50))};
+  const auto original = images[0].GetBitmap().RowMajorData();
   MeshTextureMappingOptions options;
   options.view_selection_smoothing_iterations = 0;
   for (const bool color_correction : {false, true}) {
@@ -239,14 +240,14 @@ TEST(MeshTextureMapping, OwnedAndBorrowedImagesAgree) {
     EXPECT_EQ(borrowed.face_uvs, owned.face_uvs);
     EXPECT_EQ(borrowed.texture_atlas.RowMajorData(),
               owned.texture_atlas.RowMajorData());
-    EXPECT_FALSE(images[0].GetBitmap().RowMajorData().empty());
+    EXPECT_EQ(images[0].GetBitmap().RowMajorData(), original);
   }
   options.texture_scale_factor = 0;
   auto owned_images = images;
   EXPECT_THROW(internal::MeshTextureMappingOwned(
                    mesh, std::move(owned_images), options),
                std::invalid_argument);
-  EXPECT_FALSE(images[0].GetBitmap().RowMajorData().empty());
+  EXPECT_EQ(images[0].GetBitmap().RowMajorData(), original);
 }
 
 TEST(MeshTextureMapping, EmptyMesh) {
@@ -706,6 +707,19 @@ TEST(MeshTextureMapping, CorrectsSharedTexelOnce) {
   const auto pixel = result.texture_atlas.GetPixel(x, y);
   ASSERT_TRUE(pixel);
   EXPECT_NEAR(pixel->r, 52, 4);
+
+  options.inpaint_radius = 1;
+  const std::vector<Image> images = {front, side};
+  const auto borrowed = MeshTextureMapping(mesh, images, options);
+  auto owned_images = images;
+  const auto owned =
+      internal::MeshTextureMappingOwned(mesh, std::move(owned_images), options);
+  EXPECT_EQ(borrowed.face_view_ids, owned.face_view_ids);
+  EXPECT_EQ(borrowed.face_uvs, owned.face_uvs);
+  EXPECT_EQ(borrowed.atlas_width, owned.atlas_width);
+  EXPECT_EQ(borrowed.atlas_height, owned.atlas_height);
+  EXPECT_EQ(borrowed.texture_atlas.RowMajorData(),
+            owned.texture_atlas.RowMajorData());
 }
 
 TEST(MeshTextureMapping, PyramidMultiFace) {
