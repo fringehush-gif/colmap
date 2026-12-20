@@ -372,7 +372,7 @@ void WriteBinaryPlyPoints(const std::filesystem::path& path,
                           const std::vector<PlyPoint>& points,
                           const bool write_normal,
                           const bool write_rgb) {
-  std::fstream text_file(path, std::ios::out);
+  std::fstream text_file(path, std::ios::out | std::ios::binary);
   THROW_CHECK_FILE_OPEN(text_file, path);
   SetFullPrecTextStream(text_file);
 
@@ -859,7 +859,7 @@ void WriteTextPlyMesh(const std::filesystem::path& path,
 
 void WriteBinaryPlyMesh(const std::filesystem::path& path,
                         const PlyTexturedMesh& mesh) {
-  std::fstream text_file(path, std::ios::out);
+  std::fstream text_file(path, std::ios::out | std::ios::binary);
   THROW_CHECK_FILE_OPEN(text_file, path);
   SetFullPrecTextStream(text_file);
 

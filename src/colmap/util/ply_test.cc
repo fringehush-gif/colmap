@@ -247,6 +247,10 @@ TEST(Ply, RoundTripBinaryPlyPointsFullData) {
   }
 
   WriteBinaryPlyPoints(test_file, original_points, true, true);
+  std::ifstream header(test_file, std::ios::binary);
+  std::string magic;
+  ASSERT_TRUE(std::getline(header, magic));
+  EXPECT_EQ(magic, "ply");
 
   std::vector<PlyPoint> loaded_points = ReadPly(test_file);
 
@@ -522,6 +526,10 @@ TEST(Ply, RoundTripBinaryTexturedPlyMesh) {
 
   PlyTexturedMesh original = CreateTestTexturedMesh();
   WriteBinaryPlyMesh(test_file, original);
+  std::ifstream header(test_file, std::ios::binary);
+  std::string magic;
+  ASSERT_TRUE(std::getline(header, magic));
+  EXPECT_EQ(magic, "ply");
   PlyTexturedMesh loaded = ReadPlyMesh(test_file);
   VerifyTexturedMesh(loaded, original);
 }
