@@ -679,6 +679,86 @@ TEST(ObservationManager, Point3DVisibilityScore) {
   EXPECT_EQ(obs_manager.NumVisiblePoints3D(kImageId1), 0);
 }
 
+void CheckStagedMatchedImage(bool register_before_construction) {
+  Reconstruction reconstruction;
+  GenerateReconstruction(1, reconstruction);
+  if (!register_before_construction) {
+    reconstruction.DeRegisterFrame(1);
+  }
+
+  auto graph = std::make_shared<CorrespondenceGraph>();
+  graph->AddImage(1, 10);
+  graph->AddImage(2, 1);
+  TwoViewGeometry geometry;
+  geometry.inlier_matches = {{0, 0}};
+  graph->AddTwoViewGeometry(1, 2, geometry);
+  ObservationManager manager(reconstruction, graph);
+
+  Image image;
+  image.SetImageId(2);
+  image.SetCameraId(1);
+  image.SetName("staged");
+  image.SetPoints2D(std::vector<Eigen::Vector2d>{Eigen::Vector2d::Zero()});
+  reconstruction.AddImageWithTrivialFrame(image);
+
+  if (!register_before_construction) {
+    reconstruction.Frame(1).SetRigFromWorld(Rigid3d());
+    manager.RegisterFrame(1);
+    manager.DeRegisterFrame(1);
+    reconstruction.Frame(1).SetRigFromWorld(Rigid3d());
+    manager.RegisterFrame(1);
+  }
+  ASSERT_NO_THROW(manager.AddImage(2));
+  EXPECT_EQ(manager.NumVisibleCorrespondences(2), 1);
+  manager.DeRegisterFrame(1);
+  EXPECT_EQ(manager.NumVisibleCorrespondences(2), 0);
+}
+
+TEST(ObservationManager, RegisterFrameBeforeAddingMatchedImage) {
+  CheckStagedMatchedImage(/*register_before_construction=*/false);
+}
+
+TEST(ObservationManager, ConstructWithRegisteredFrameAndStagedMatch) {
+  CheckStagedMatchedImage(/*register_before_construction=*/true);
+}
+
+TEST(ObservationManager, PropagateTriangulationAcrossStagedImages) {
+  Reconstruction reconstruction;
+  GenerateReconstruction(2, reconstruction);
+  Track track;
+  track.AddElement(1, 0);
+  track.AddElement(2, 0);
+  const point3D_t point =
+      reconstruction.AddPoint3D(Eigen::Vector3d(0, 0, 1), track);
+
+  auto graph = std::make_shared<CorrespondenceGraph>();
+  for (const image_t id : {1, 2, 3, 4}) graph->AddImage(id, id <= 2 ? 10 : 1);
+  TwoViewGeometry geometry;
+  geometry.inlier_matches = {{0, 0}};
+  for (const image_t id : {2, 3, 4}) graph->AddTwoViewGeometry(1, id, geometry);
+  graph->AddTwoViewGeometry(3, 4, geometry);
+
+  std::unique_ptr<ObservationManager> manager;
+  ASSERT_NO_THROW(
+      manager = std::make_unique<ObservationManager>(reconstruction, graph));
+  for (const image_t id : {3, 4}) {
+    Image image;
+    image.SetImageId(id);
+    image.SetCameraId(1);
+    image.SetName("image" + std::to_string(id));
+    image.SetPoints2D(std::vector<Eigen::Vector2d>{Eigen::Vector2d::Zero()});
+    reconstruction.AddImageWithTrivialFrame(image);
+    if (id == 3) {
+      ASSERT_NO_THROW(manager->AddImage(3));
+      EXPECT_EQ(manager->NumVisiblePoints3D(3), 1);
+    }
+  }
+  ASSERT_NO_THROW(manager->DeletePoint3D(point));
+  ASSERT_NO_THROW(manager->AddImage(4));
+  EXPECT_EQ(manager->NumVisiblePoints3D(3), 0);
+  EXPECT_EQ(manager->NumVisiblePoints3D(4), 0);
+}
+
 TEST(ObservationManager, AddImage) {
   // Images 1,2 start registered with a triangulated point. Image 3 arrives
   // incrementally with a match on a previously-unmatched point in image 1,
@@ -796,6 +876,72 @@ TEST(ObservationManager, AddImage) {
   EXPECT_EQ(obs_manager.NumVisibleCorrespondences(4), 2);
   obs_manager.DeRegisterFrame(1);
   EXPECT_EQ(obs_manager.NumVisibleCorrespondences(4), 0);
+}
+
+void CheckRegisteredRigMatchArrival(const bool matches_first) {
+  Reconstruction reconstruction;
+  auto graph = std::make_shared<CorrespondenceGraph>();
+  ObservationManager manager(reconstruction, graph);
+
+  const Camera camera1 =
+      Camera::CreateFromModelId(1, CameraModelId::kPinhole, 1, 1, 1);
+  const Camera camera2 =
+      Camera::CreateFromModelId(2, CameraModelId::kPinhole, 1, 1, 1);
+  reconstruction.AddCamera(camera1);
+  reconstruction.AddCamera(camera2);
+  Rig rig;
+  rig.SetRigId(1);
+  rig.AddRefSensor(camera1.SensorId());
+  rig.AddSensor(camera2.SensorId(), Rigid3d());
+  reconstruction.AddRig(std::move(rig));
+
+  Frame frame;
+  frame.SetFrameId(1);
+  frame.SetRigId(1);
+  frame.AddDataId({camera1.SensorId(), 1});
+  frame.AddDataId({camera2.SensorId(), 2});
+  reconstruction.AddFrame(std::move(frame));
+  for (const image_t image_id : {1, 2}) {
+    Image image;
+    image.SetImageId(image_id);
+    image.SetCameraId(image_id);
+    image.SetFrameId(1);
+    image.SetName(std::to_string(image_id));
+    image.SetPoints2D(
+        std::vector<Eigen::Vector2d>(2, Eigen::Vector2d::Zero()));
+    reconstruction.AddImage(std::move(image));
+    graph->AddImage(image_id, 2);
+  }
+  ASSERT_EQ(reconstruction.NumRegFrames(), 0);
+  ASSERT_NO_THROW(manager.AddImage(1));
+  TwoViewGeometry matches;
+  matches.inlier_matches = {{0, 0}, {1, 1}};
+  if (matches_first) {
+    graph->AddTwoViewGeometry(1, 2, matches);
+  }
+  reconstruction.Frame(1).SetRigFromWorld(Rigid3d());
+  ASSERT_EQ(reconstruction.NumRegFrames(), 0);
+  ASSERT_NO_THROW(manager.RegisterFrame(1));
+  ASSERT_EQ(reconstruction.NumRegFrames(), 1);
+  EXPECT_EQ(manager.NumVisibleCorrespondences(1), matches_first ? 2 : 0);
+  if (!matches_first) {
+    graph->AddTwoViewGeometry(1, 2, matches);
+  }
+  ASSERT_NO_THROW(manager.AddImage(2));
+  EXPECT_EQ(manager.NumVisibleCorrespondences(1), 2);
+  EXPECT_EQ(manager.NumVisibleCorrespondences(2), 2);
+  ASSERT_NO_THROW(manager.DeRegisterFrame(1));
+  EXPECT_EQ(reconstruction.NumRegFrames(), 0);
+  EXPECT_EQ(manager.NumVisibleCorrespondences(1), 0);
+  EXPECT_EQ(manager.NumVisibleCorrespondences(2), 0);
+}
+
+TEST(ObservationManager, RegisteredRigMatchesBeforeRegistration) {
+  CheckRegisteredRigMatchArrival(/*matches_first=*/true);
+}
+
+TEST(ObservationManager, RegisteredRigMatchesAfterRegistration) {
+  CheckRegisteredRigMatchArrival(/*matches_first=*/false);
 }
 
 }  // namespace
