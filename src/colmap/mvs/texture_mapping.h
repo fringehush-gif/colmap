@@ -87,6 +87,13 @@ MeshTextureMappingResult MeshTextureMappingOwned(
     std::vector<Image> images,
     const MeshTextureMappingOptions& options);
 
+// Select views from calibrated image metadata before reading pixels. All
+// image paths must be readable, including images that are not assigned faces.
+MeshTextureMappingResult MeshTextureMappingFromFiles(
+    const PlyMesh& mesh,
+    std::vector<Image> images,
+    const MeshTextureMappingOptions& options);
+
 }  // namespace internal
 
 }  // namespace mvs

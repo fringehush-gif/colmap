@@ -1012,11 +1012,27 @@ void MeshTextureMappingOptions::Print() const {
 
 namespace {
 
+void ReadTextureImages(std::vector<Image>& images) {
+  LOG(INFO) << "Loading " << images.size() << " images...";
+  for (auto& image : images) {
+    Bitmap bitmap;
+    THROW_CHECK(bitmap.Read(image.GetPath(), /*as_rgb=*/true))
+        << "Failed to read image: " << image.GetPath();
+    if (bitmap.Width() != static_cast<int>(image.GetWidth()) ||
+        bitmap.Height() != static_cast<int>(image.GetHeight())) {
+      bitmap.Rescale(static_cast<int>(image.GetWidth()),
+                     static_cast<int>(image.GetHeight()));
+    }
+    image.SetBitmap(std::move(bitmap));
+  }
+}
+
 MeshTextureMappingResult MeshTextureMappingImpl(
     const PlyMesh& mesh,
     const std::vector<Image>& images,
     const MeshTextureMappingOptions& options,
-    std::vector<Image>* owned_images) {
+    std::vector<Image>* owned_images,
+    const bool read_from_files = false) {
   THROW_CHECK(options.Check());
 
 #if !defined(COLMAP_CGAL_ENABLED)
@@ -1028,6 +1044,7 @@ MeshTextureMappingResult MeshTextureMappingImpl(
   MeshTextureMappingResult result;
 
   if (mesh.faces.empty() || mesh.vertices.empty()) {
+    if (read_from_files) ReadTextureImages(*owned_images);
     result.face_view_ids.assign(mesh.faces.size(), -1);
     result.face_uvs.assign(mesh.faces.size() * 6, 0.0f);
     return result;
@@ -1049,6 +1066,7 @@ MeshTextureMappingResult MeshTextureMappingImpl(
                                             view_per_face.end(),
                                             [](const int v) { return v >= 0; });
   if (num_assigned == 0) {
+    if (read_from_files) ReadTextureImages(*owned_images);
     LOG(WARNING) << "No faces were assigned to any view";
     result.face_uvs.assign(mesh.faces.size() * 6, 0.0f);
     return result;
@@ -1061,6 +1079,7 @@ MeshTextureMappingResult MeshTextureMappingImpl(
       ExtractFaceRegions(view_per_face, adjacency, mesh.faces.size());
   LOG(INFO) << "Found " << regions.size() << " regions";
 
+  if (read_from_files) ReadTextureImages(*owned_images);
   std::optional<ColorCorrection> correction;
   if (options.apply_color_correction) {
     LOG(INFO) << "Computing global color correction...";
@@ -1133,6 +1152,14 @@ MeshTextureMappingResult MeshTextureMappingOwned(
     std::vector<Image> images,
     const MeshTextureMappingOptions& options) {
   return MeshTextureMappingImpl(mesh, images, options, &images);
+}
+
+MeshTextureMappingResult MeshTextureMappingFromFiles(
+    const PlyMesh& mesh,
+    std::vector<Image> images,
+    const MeshTextureMappingOptions& options) {
+  return MeshTextureMappingImpl(
+      mesh, images, options, &images, /*read_from_files=*/true);
 }
 
 }  // namespace internal

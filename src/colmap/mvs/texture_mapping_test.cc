@@ -2,6 +2,8 @@
 
 #include "colmap/mvs/texture_mapping.h"
 
+#include "colmap/util/testing.h"
+
 #include <cmath>
 #include <utility>
 #include <vector>
@@ -221,6 +223,53 @@ TEST(MeshTextureMapping, EndToEnd) {
     }
   }
   EXPECT_TRUE(found_colored_pixel);
+}
+
+TEST(MeshTextureMapping, DeferredImageRead) {
+  const auto dir = CreateTestDir();
+  const auto path = dir / "source.png";
+  const auto camera = MakeTestImage(64, 64, BitmapColor<uint8_t>(0));
+  Bitmap source(32, 32, /*as_rgb=*/true);
+  source.Fill(BitmapColor<uint8_t>(200, 50, 20));
+  ASSERT_TRUE(source.Write(path));
+  Image descriptor(path, 64, 64, camera.GetK(), camera.GetR(), camera.GetT());
+  auto loaded = descriptor;
+  Bitmap bitmap;
+  ASSERT_TRUE(bitmap.Read(path, /*as_rgb=*/true));
+  bitmap.Rescale(64, 64);
+  loaded.SetBitmap(std::move(bitmap));
+
+  MeshTextureMappingOptions options;
+  options.texture_scale_factor = 0.5;
+  const auto mesh = MakeTriangleMesh();
+  const auto eager = MeshTextureMapping(mesh, {loaded}, options);
+  const auto deferred =
+      internal::MeshTextureMappingFromFiles(mesh, {descriptor}, options);
+  ASSERT_EQ(eager.face_view_ids, (std::vector<int>{0, 0}));
+  EXPECT_EQ(eager.face_view_ids, deferred.face_view_ids);
+  EXPECT_EQ(eager.face_uvs, deferred.face_uvs);
+  EXPECT_EQ(eager.atlas_width, deferred.atlas_width);
+  EXPECT_EQ(eager.atlas_height, deferred.atlas_height);
+  EXPECT_EQ(eager.texture_atlas.RowMajorData(),
+            deferred.texture_atlas.RowMajorData());
+
+  const auto missing_path = dir / "missing.png";
+  Image missing(
+      missing_path, 64, 64, camera.GetK(), camera.GetR(), camera.GetT());
+  EXPECT_THROW(internal::MeshTextureMappingFromFiles(mesh, {missing}, options),
+               std::invalid_argument);
+  EXPECT_THROW(
+      internal::MeshTextureMappingFromFiles(PlyMesh{}, {missing}, options),
+      std::invalid_argument);
+  const auto behind = MakeBehindCameraImage(64, 64);
+  Image unassigned(
+      missing_path, 64, 64, behind.GetK(), behind.GetR(), behind.GetT());
+  EXPECT_THROW(internal::MeshTextureMappingFromFiles(
+                   mesh, {descriptor, unassigned}, options),
+               std::invalid_argument);
+  EXPECT_THROW(
+      internal::MeshTextureMappingFromFiles(mesh, {unassigned}, options),
+      std::invalid_argument);
 }
 
 TEST(MeshTextureMapping, OwnedAndBorrowedImagesAgree) {
