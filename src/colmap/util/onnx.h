@@ -122,13 +122,16 @@ class ONNXModel {
   // memory after a run when less than a third of the device memory is free.
   // For models whose input shapes change from run to run, whose arena
   // otherwise only grows (see CreateRunOptions).
+  // disable_cpu_mem_pattern: avoid preallocating cached intermediate-memory
+  // patterns on CPU when they increase the model's peak memory.
   ONNXModel(const std::string& model_path,
             int num_threads,
             bool use_gpu,
             const std::string& gpu_index,
             std::shared_ptr<ONNXInferenceLimiter> inference_limiter = nullptr,
             bool allow_session_replicas = true,
-            bool shrink_arena_when_memory_low = false);
+            bool shrink_arena_when_memory_low = false,
+            bool disable_cpu_mem_pattern = false);
 
   std::vector<Ort::Value> Run(
       const std::vector<Ort::Value>& input_tensors) const;
@@ -161,13 +164,14 @@ class ONNXModel {
   void InitializeSession(const std::string& model_path,
                          int num_threads,
                          bool use_gpu,
-                         const std::string& gpu_index);
+                         const std::string& gpu_index,
+                         bool disable_cpu_mem_pattern);
 
   // Apply the common, provider-independent session options (threading,
   // execution mode, graph optimization). Resets any previously appended
   // execution providers, so it can be reused to rebuild session_options_ for a
   // CPU-only fallback.
-  void ConfigureSessionOptions(int num_threads);
+  void ConfigureSessionOptions(int num_threads, bool disable_mem_pattern);
 
   std::unique_ptr<Ort::Session> CreateCudaReplicaSession() const;
   Ort::Session& GetOrCreateSession(int slot) const;

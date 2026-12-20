@@ -252,7 +252,8 @@ ONNXModel::ONNXModel(const std::string& model_path,
                      const std::string& gpu_index,
                      std::shared_ptr<ONNXInferenceLimiter> inference_limiter,
                      const bool allow_session_replicas,
-                     const bool shrink_arena_when_memory_low)
+                     const bool shrink_arena_when_memory_low,
+                     const bool disable_cpu_mem_pattern)
     : allow_session_replicas_(allow_session_replicas),
 #ifdef COLMAP_CUDA_ENABLED
       shrink_arena_when_memory_low_(shrink_arena_when_memory_low),
@@ -270,13 +271,18 @@ ONNXModel::ONNXModel(const std::string& model_path,
   num_eff_threads_ = GetEffectiveNumThreads(num_threads);
 
   try {
-    InitializeSession(model_path_, num_eff_threads_, use_gpu, gpu_index);
+    InitializeSession(model_path_,
+                      num_eff_threads_,
+                      use_gpu,
+                      gpu_index,
+                      disable_cpu_mem_pattern);
   } catch (...) {
     RethrowONNXException();
   }
 }
 
-void ONNXModel::ConfigureSessionOptions(int num_threads) {
+void ONNXModel::ConfigureSessionOptions(int num_threads,
+                                        bool disable_mem_pattern) {
   // Reset any previously appended execution providers (e.g. when rebuilding for
   // a CPU-only fallback after an accelerator fails to initialize).
   session_options_ = Ort::SessionOptions();
@@ -292,14 +298,21 @@ void ONNXModel::ConfigureSessionOptions(int num_threads) {
   session_options_.SetGraphOptimizationLevel(
       GraphOptimizationLevel::ORT_ENABLE_ALL);
   session_options_.SetLogSeverityLevel(ORT_LOGGING_LEVEL_FATAL);
+  if (disable_mem_pattern) {
+    session_options_.DisableMemPattern();
+  }
 }
 
 void ONNXModel::InitializeSession(const std::string& model_path,
                                   int num_threads,
                                   bool use_gpu,
-                                  const std::string& gpu_index) {
-  ConfigureSessionOptions(num_threads);
+                                  const std::string& gpu_index,
+                                  bool disable_cpu_mem_pattern) {
   execution_provider_ = SelectONNXExecutionProvider(use_gpu);
+  ConfigureSessionOptions(
+      num_threads,
+      disable_cpu_mem_pattern &&
+          execution_provider_ == ONNXExecutionProvider::CPU);
 
 #ifdef COLMAP_CUDA_ENABLED
   if (execution_provider_ == ONNXExecutionProvider::CUDA) {
@@ -336,8 +349,8 @@ void ONNXModel::InitializeSession(const std::string& model_path,
     // shapes). Rather than failing, fall back to pure CPU execution.
     LOG(WARNING) << "Failed to initialize ONNX session with CoreML ("
                  << e.what() << "); falling back to CPU execution provider";
-    ConfigureSessionOptions(num_threads);
     execution_provider_ = ONNXExecutionProvider::CPU;
+    ConfigureSessionOptions(num_threads, disable_cpu_mem_pattern);
     primary_session_ = CreateOrtSession(env_, model_path, session_options_);
   }
 
