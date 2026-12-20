@@ -102,6 +102,28 @@ TEST(ONNXModelTest, MetadataAndInference) {
   EXPECT_FLOAT_EQ(output_data[1], input_data[1]);
 }
 
+TEST(ONNXModelTest, CpuInferenceWithMemoryPatternDisabled) {
+  ONNXModel model(WriteIdentityModel().string(),
+                  /*num_threads=*/1,
+                  /*use_gpu=*/false,
+                  /*gpu_index=*/"-1",
+                  /*inference_limiter=*/nullptr,
+                  /*allow_session_replicas=*/true,
+                  /*shrink_arena_when_memory_low=*/false,
+                  /*disable_cpu_mem_pattern=*/true);
+  EXPECT_EQ(model.execution_provider(), ONNXExecutionProvider::CPU);
+  for (const float value : {1.25f, -2.5f}) {
+    std::vector<float> input_data{value, -value};
+    std::vector<Ort::Value> inputs;
+    inputs.push_back(MakeTensor(&input_data, {1, 2}));
+    const auto outputs = model.Run(inputs);
+    ASSERT_EQ(outputs.size(), 1);
+    const float* output_data = outputs[0].GetTensorData<float>();
+    EXPECT_FLOAT_EQ(output_data[0], input_data[0]);
+    EXPECT_FLOAT_EQ(output_data[1], input_data[1]);
+  }
+}
+
 TEST(ONNXModelTest, RunWithOutputMemoryInfo) {
   ONNXModel model(WriteIdentityModel().string(),
                   /*num_threads=*/1,
