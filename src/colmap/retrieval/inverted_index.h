@@ -233,7 +233,7 @@ void InvertedIndex<kDescType, kDescDim, kEmbeddingDim>::Query(
     normalization_weight = 1.0f / std::sqrt(self_similarity);
   }
 
-  NodeHashMap<int, int> score_map;
+  FlatHashMap<int, int> score_map;
   std::vector<ImageScore> inverted_file_scores;
 
   for (typename DescType::Index i = 0; i < descriptors.rows(); ++i) {
