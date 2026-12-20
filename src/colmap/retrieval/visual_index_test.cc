@@ -404,6 +404,24 @@ TEST_P(ParameterizedVisualIndexTests, SpatialVerification) {
     }
   }
 
+  // Isolating a candidate must not change its verified score. This also
+  // exercises the last remaining candidate and an empty filter result.
+  auto filtered = query_options;
+  for (const auto& expected : image_scores_with_verification) {
+    filtered.image_id_filter = [id = expected.image_id](int i) {
+      return i == id;
+    };
+    std::vector<ImageScore> scores;
+    visual_index->Query(filtered, query_keypoints, descriptors, &scores);
+    ASSERT_EQ(scores.size(), 1);
+    EXPECT_EQ(scores.front().image_id, expected.image_id);
+    EXPECT_EQ(scores.front().score, expected.score);
+  }
+  filtered.image_id_filter = [](int) { return false; };
+  std::vector<ImageScore> empty_scores;
+  visual_index->Query(filtered, query_keypoints, descriptors, &empty_scores);
+  EXPECT_TRUE(empty_scores.empty());
+
   // Test with max_num_images constraint, should respect max_num_images.
   query_options.max_num_images = 2;
   query_options.num_images_after_verification = 4;

@@ -12,6 +12,8 @@
 
 #include <exception>
 #include <fstream>
+#include <limits>
+#include <utility>
 
 #include <Eigen/Core>
 #include <boost/heap/fibonacci_heap.hpp>
@@ -185,6 +187,7 @@ class FaissVisualIndex : public VisualIndex {
     }
 
     THROW_CHECK_EQ(descriptors.data.rows(), keypoints.size());
+    THROW_CHECK_LE(descriptors.data.rows(), std::numeric_limits<int>::max());
 
     // Extract top-ranked images to verify.
     FlatHashSet<int> image_ids;
@@ -192,16 +195,14 @@ class FaissVisualIndex : public VisualIndex {
       image_ids.insert(image_score.image_id);
     }
 
-    // Find matches for top-ranked images
-    using OrderedMatchListType = std::vector<
-        std::pair<float, std::pair<const EntryType*, const EntryType*>>>;
-
-    // Reference our matches (with their highest weighted score) for both
-    // {query feature => db feature} and vice versa.
-    NodeHashMap<int, NodeHashMap<int, OrderedMatchListType>>
-        query_to_db_matches;
-    NodeHashMap<int, NodeHashMap<int, OrderedMatchListType>>
-        db_to_query_matches;
+    // Collect each surviving edge once. Build the two adjacency lists only
+    // for the image currently undergoing one-to-one matching.
+    struct ScoredMatch {
+      int query_idx;
+      float score;
+      const EntryType* db_entry;
+    };
+    NodeHashMap<int, std::vector<ScoredMatch>> matches_by_image;
 
     std::vector<const EntryType*> word_matches;
 
@@ -262,27 +263,28 @@ class FaissVisualIndex : public VisualIndex {
         }
       }
 
-      // Finally, cross-reference the query and db feature matches.
       for (const auto& [image_id, feature_match_map] : image_matches) {
+        auto& edges = matches_by_image[image_id];
         for (const auto& [feature_idx, match_data] : feature_match_map) {
-          const auto [score, db_match] = match_data;
-
-          const auto entry_pair = std::make_pair(&query_entries[i], db_match);
-
-          query_to_db_matches[image_id][i].emplace_back(score, entry_pair);
-          db_to_query_matches[image_id][feature_idx].emplace_back(score,
-                                                                  entry_pair);
+          edges.push_back({query_entries[i].feature_idx,
+                           match_data.first,
+                           match_data.second});
         }
       }
     }
 
     for (auto& image_score : *image_scores) {
-      auto& query_matches = query_to_db_matches[image_score.image_id];
-      auto& db_matches = db_to_query_matches[image_score.image_id];
-
-      // No matches found.
-      if (query_matches.empty()) {
+      const auto edges = std::move(matches_by_image[image_score.image_id]);
+      if (edges.empty()) {
         continue;
+      }
+
+      // The completed vector owns these edges until verification finishes.
+      NodeHashMap<int, std::vector<const ScoredMatch*>> query_matches;
+      NodeHashMap<int, std::vector<const ScoredMatch*>> db_matches;
+      for (const auto& edge : edges) {
+        query_matches[edge.query_idx].push_back(&edge);
+        db_matches[edge.db_entry->feature_idx].push_back(&edge);
       }
 
       // Enforce 1-to-1 matching: Build Fibonacci heaps for the query and
@@ -300,17 +302,14 @@ class FaissVisualIndex : public VisualIndex {
 
       // Sort by descending score and break ties by feature indices instead
       // of entry addresses, which vary between runs.
-      const auto ScoredFeatureMatchGreater =
-          [](const typename OrderedMatchListType::value_type& a,
-             const typename OrderedMatchListType::value_type& b) {
-            if (a.first != b.first) {
-              return a.first > b.first;
-            }
-            return std::make_pair(a.second.first->feature_idx,
-                                  a.second.second->feature_idx) >
-                   std::make_pair(b.second.first->feature_idx,
-                                  b.second.second->feature_idx);
-          };
+      const auto ScoredFeatureMatchGreater = [](const ScoredMatch* a,
+                                                const ScoredMatch* b) {
+        if (a->score != b->score) {
+          return a->score > b->score;
+        }
+        return std::make_pair(a->query_idx, a->db_entry->feature_idx) >
+               std::make_pair(b->query_idx, b->db_entry->feature_idx);
+      };
 
       for (auto& match_data : query_matches) {
         std::sort(match_data.second.begin(),
@@ -362,26 +361,26 @@ class FaissVisualIndex : public VisualIndex {
 
           // The matches are ordered by decreasing weighted score, so select
           // the highest-scoring available match.
-          for (auto& entry2 : matches1[idx1]) {
-            const auto idx2 = (use_query) ? entry2.second.second->feature_idx
-                                          : entry2.second.first->feature_idx;
+          for (const auto* entry2 : matches1[idx1]) {
+            const int idx2 =
+                use_query ? entry2->db_entry->feature_idx : entry2->query_idx;
 
             if (handles2.count(idx2) > 0) {
               if (!match_found) {
                 match_found = true;
                 FeatureGeometryMatch match;
-                match.geometry1 = entry2.second.first->geometry;
-                match.geometry2 = entry2.second.second->geometry;
+                match.geometry1 = query_entries[entry2->query_idx].geometry;
+                match.geometry2 = entry2->db_entry->geometry;
                 matches.push_back(match);
 
                 handles2.erase(idx2);
 
                 // Remove this feature from consideration for all other features
                 // that matched to it.
-                for (auto& entry1 : matches2[idx2]) {
-                  const auto other_idx1 =
-                      (use_query) ? entry1.second.first->feature_idx
-                                  : entry1.second.second->feature_idx;
+                for (const auto* entry1 : matches2[idx2]) {
+                  const int other_idx1 = use_query
+                                             ? entry1->query_idx
+                                             : entry1->db_entry->feature_idx;
                   if (handles1.count(other_idx1) > 0) {
                     (*handles1[other_idx1]).first += 1;
                     heap1.increase(handles1[other_idx1]);
