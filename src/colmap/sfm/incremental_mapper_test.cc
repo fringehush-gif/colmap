@@ -2,6 +2,7 @@
 
 #include "colmap/sfm/incremental_mapper.h"
 
+#include "colmap/math/random.h"
 #include "colmap/scene/database_cache.h"
 #include "colmap/scene/database_sqlite.h"
 #include "colmap/scene/reconstruction_matchers.h"
@@ -9,6 +10,7 @@
 #include "colmap/util/hash_containers.h"
 
 #include <algorithm>
+#include <array>
 
 #include <gtest/gtest.h>
 
@@ -194,6 +196,85 @@ TEST(IncrementalMapper, GettersAfterBeginReconstruction) {
   EXPECT_EQ(mapper.NumTotalRegImages(), 0);
   EXPECT_EQ(mapper.NumSharedRegImages(), 0);
 
+  mapper.EndReconstruction(/*discard=*/false);
+}
+
+TEST(IncrementalMapper, StructureLessTriangulatesSmallAngles) {
+  auto database = Database::Open(kInMemorySqliteDatabasePath);
+  Camera camera = Camera::CreateFromModelId(
+      kInvalidCameraId, CameraModelId::kPinhole, 800, 1024, 768);
+  camera.camera_id = database->WriteCamera(camera);
+  const std::array<Rigid3d, 3> cams_from_world = {
+      Rigid3d(Eigen::Quaterniond::Identity(), Eigen::Vector3d(0.45, 0, 0)),
+      Rigid3d(Eigen::Quaterniond::Identity(), Eigen::Vector3d(-0.45, 0, 0)),
+      Rigid3d(Eigen::Quaterniond::Identity(), Eigen::Vector3d(0, -0.3, -0.05))};
+  constexpr int kNumGoodPoints = 48;
+  std::vector<Eigen::Vector3d> points;
+  TwoViewGeometry geometry;
+  geometry.config = TwoViewGeometry::CALIBRATED;
+  for (int i = 0; i < kNumGoodPoints; ++i) {
+    points.emplace_back((i % 8 - 3.5) * 0.26,
+                        (i / 8 - 2.5) * 0.25,
+                        4.0 + ((i * 13) % 17) * 0.13);
+  }
+  points.emplace_back(0.25, 0.3, 1000.0);  // Insufficient parallax.
+  points.emplace_back(0, 0, 5);            // Wrong query feature (below).
+  for (point2D_t i = 0; i < points.size(); ++i) {
+    geometry.inlier_matches.emplace_back(i, i);
+  }
+
+  std::array<image_t, 3> image_ids;
+  for (size_t i = 0; i < cams_from_world.size(); ++i) {
+    Image image;
+    image.SetName("view" + std::to_string(i));
+    image.SetCameraId(camera.camera_id);
+    image_ids[i] = database->WriteImage(image);
+    FeatureKeypoints keypoints;
+    for (size_t j = 0; j < points.size(); ++j) {
+      auto xy = camera.ImgFromCam(cams_from_world[i] * points[j]);
+      ASSERT_TRUE(xy.has_value());
+      if (i == 2 && j == points.size() - 1) {
+        *xy += Eigen::Vector2d(120, 120);
+      }
+      keypoints.emplace_back(xy->x(), xy->y());
+    }
+    database->WriteKeypoints(image_ids[i], keypoints);
+  }
+  database->WriteTwoViewGeometry(image_ids[0], image_ids[2], geometry);
+  database->WriteTwoViewGeometry(image_ids[1], image_ids[2], geometry);
+  auto cache = DatabaseCache::Create(*database, DatabaseCache::Options());
+  auto reconstruction = std::make_shared<Reconstruction>();
+  reconstruction->Load(*cache);
+  for (size_t i = 0; i < 2; ++i) {
+    Image& image = reconstruction->Image(image_ids[i]);
+    image.FramePtr()->SetCamFromWorld(image.CameraId(), cams_from_world[i]);
+    reconstruction->RegisterFrame(image.FrameId());
+  }
+  IncrementalMapper mapper(cache);
+  mapper.BeginReconstruction(reconstruction);
+  ASSERT_EQ(reconstruction->NumPoints3D(), 0);
+  IncrementalMapper::Options options;
+  options.num_threads = 1;
+  options.filter_min_tri_angle = 1.5;
+  options.abs_pose_min_num_inliers = 15;
+  options.abs_pose_refine_focal_length = false;
+  options.abs_pose_refine_extra_params = false;
+  SetPRNGSeed(0);
+  ASSERT_TRUE(mapper.RegisterNextStructureLessImage(options, image_ids[2]));
+  const Image& query = reconstruction->Image(image_ids[2]);
+  EXPECT_EQ(reconstruction->NumPoints3D(), kNumGoodPoints);
+  EXPECT_LT((query.CamFromWorld().TgtOriginInSrc() -
+             cams_from_world[2].TgtOriginInSrc())
+                .norm(),
+            1e-2);
+  for (point2D_t i = 0; i < kNumGoodPoints; ++i) {
+    ASSERT_TRUE(query.Point2D(i).HasPoint3D());
+    const Point3D& point = reconstruction->Point3D(query.Point2D(i).point3D_id);
+    EXPECT_EQ(point.track.Length(), 3);
+    EXPECT_LT((point.xyz - points[i]).norm(), 1e-2);
+  }
+  EXPECT_FALSE(query.Point2D(kNumGoodPoints).HasPoint3D());
+  EXPECT_FALSE(query.Point2D(kNumGoodPoints + 1).HasPoint3D());
   mapper.EndReconstruction(/*discard=*/false);
 }
 
