@@ -474,10 +474,9 @@ void PatchMatchController::ProcessProblem(const PatchMatchOptions& options,
         images.at(image_idx).SetBitmap(*workspace_->GetBitmapLease(image_idx));
         if (options.geom_consistency) {
           depth_maps.at(image_idx) = *workspace_->GetDepthMapLease(image_idx);
-          // Only the reference normal map is used to initialize PatchMatch.
+          // Reference normals are single-use; load directly without caching.
           if (image_idx == problem.ref_image_idx) {
-            normal_maps.at(image_idx) =
-                *workspace_->GetNormalMapLease(image_idx);
+            normal_maps.at(image_idx) = workspace_->ReadNormalMap(image_idx);
           }
         }
       });

@@ -63,6 +63,9 @@ class Workspace {
   virtual std::shared_ptr<const DepthMap> GetDepthMapLease(int image_idx);
   virtual std::shared_ptr<const NormalMap> GetNormalMapLease(int image_idx);
 
+  // Read a normal map using cached-workspace rescaling without caching it.
+  NormalMap ReadNormalMap(int image_idx) const;
+
   // Get paths to bitmap, depth map, normal map and consistency graph.
   std::filesystem::path GetBitmapPath(int image_idx) const;
   std::filesystem::path GetDepthMapPath(int image_idx) const;
