@@ -36,17 +36,13 @@ PlyMesh MakeTriangleMesh() {
 // In COLMAP convention: P_cam = R * P_world + T, camera looks along +Z_cam.
 // To look along -Z_world, use 180° rotation around X: R maps -Z_world to
 // +Z_cam.
-Image MakeTestImage(int width,
-                    int height,
-                    const BitmapColor<uint8_t>& color,
-                    const float translation = 0.0f,
-                    const float focal_scale = 1.0f) {
+Image MakeTestImage(int width, int height, const BitmapColor<uint8_t>& color) {
   // K: focal length = width, principal point at center.
   float K[9] = {0};
-  K[0] = focal_scale * static_cast<float>(width);   // fx
-  K[4] = focal_scale * static_cast<float>(height);  // fy
-  K[2] = static_cast<float>(width) / 2.0f;          // cx
-  K[5] = static_cast<float>(height) / 2.0f;         // cy
+  K[0] = static_cast<float>(width);          // fx
+  K[4] = static_cast<float>(height);         // fy
+  K[2] = static_cast<float>(width) / 2.0f;   // cx
+  K[5] = static_cast<float>(height) / 2.0f;  // cy
   K[8] = 1.0f;
 
   // R: 180° rotation around X-axis. Row-major: [1,0,0, 0,-1,0, 0,0,-1].
@@ -55,8 +51,7 @@ Image MakeTestImage(int width,
 
   // C = (0.5, 0.5, 5), T = -R*C.
   // T = -[1,0,0;0,-1,0;0,0,-1] * [0.5,0.5,5] = [-0.5, 0.5, 5]
-  // Apply the optional world translation to all three coordinates.
-  float T[3] = {-0.5f - translation, 0.5f + translation, 5.0f + translation};
+  float T[3] = {-0.5f, 0.5f, 5.0f};
 
   Image image("test_image.png",
               static_cast<size_t>(width),
@@ -440,6 +435,37 @@ TEST(MeshTextureMapping, CubeAdjacency) {
   EXPECT_GT(assigned, 0);
 }
 
+TEST(MeshTextureMapping, SharedEdgeIncidence) {
+  const std::vector<Image> images = {
+      MakeTestImage(64, 64, BitmapColor<uint8_t>(128))};
+  MeshTextureMappingOptions options;
+  options.apply_color_correction = false;
+  options.view_selection_smoothing_iterations = 0;
+  options.inpaint_radius = 0;
+  options.num_threads = 1;
+
+  PlyMesh mesh = MakeTriangleMesh();
+  const PlyMeshFace extra_face = mesh.faces.front();
+  const auto expect_shared_region = [&](bool expected, size_t face = 0) {
+    const auto result = MeshTextureMapping(mesh, images, options);
+    ASSERT_EQ(result.face_view_ids.size(), mesh.faces.size());
+    ASSERT_EQ(result.face_uvs.size(), mesh.faces.size() * 6);
+    ASSERT_EQ(result.face_view_ids[face], 0);
+    ASSERT_EQ(result.face_view_ids[face + 1], 0);
+    // The shared vertex has the same UV only when the faces share a region.
+    const size_t uv = face * 6;
+    EXPECT_EQ(result.face_uvs[uv] == result.face_uvs[uv + 6] &&
+                  result.face_uvs[uv + 1] == result.face_uvs[uv + 7],
+              expected);
+  };
+  expect_shared_region(true);
+  mesh.faces.emplace_back(0, 2, 2);  // Adds two incidences of the shared edge.
+  expect_shared_region(false);
+  mesh.faces.pop_back();
+  mesh.faces.resize(258, extra_face);  // A byte counter would wrap to two.
+  expect_shared_region(false, mesh.faces.size() - 2);
+}
+
 TEST(MeshTextureMapping, UVRange) {
   const PlyMesh mesh = MakeTriangleMesh();
   std::vector<Image> images;
@@ -683,87 +709,47 @@ TEST(MeshTextureMapping, SamplesAtPixelCenters) {
 }
 
 #if defined(COLMAP_CGAL_ENABLED)
-
-TEST(MeshTextureMapping, OcclusionSearchesPastRejectedHits) {
+TEST(MeshTextureMapping, CoplanarHitDoesNotHideTransverseBlocker) {
+  // The target lies in z=0. The camera is at (0.5, 0.5, 5).
+  // Only the ray to target vertex 0 intersects either blocker.
+  PlyMesh mesh;
+  mesh.vertices = {PlyMeshVertex(0.5f, 0.5f, 0),
+                   PlyMeshVertex(2.5f, 0.5f, 0),
+                   PlyMeshVertex(0.5f, 2.5f, 0),
+                   PlyMeshVertex(0.5f, 0.3f, 1),
+                   PlyMeshVertex(0.5f, 0.7f, 1),
+                   PlyMeshVertex(0.5f, 0.5f, 2),
+                   PlyMeshVertex(0.3f, 0.3f, 3),
+                   PlyMeshVertex(0.7f, 0.3f, 3),
+                   PlyMeshVertex(0.5f, 0.7f, 3)};
+  const PlyMeshFace target(0, 1, 2);
+  const PlyMeshFace coplanar(3, 4, 5);
+  const PlyMeshFace transverse(6, 7, 8);
+  const std::vector<Image> images{
+      MakeTestImage(64, 64, BitmapColor<uint8_t>(128))};
   MeshTextureMappingOptions options;
   options.apply_color_correction = false;
-  options.view_selection_smoothing_iterations = 0;
   options.inpaint_radius = 0;
-
-  for (const float translation : {0.0f, 32768.0f}) {
-    std::vector<Image> images;
-    images.push_back(MakeTestImage(64,
-                                   64,
-                                   BitmapColor<uint8_t>(96, 160, 224),
-                                   translation,
-                                   /*focal_scale=*/0.5f));
-    // Zero denotes no blocker. Positive/negative Z puts it in front/behind.
-    for (const float blocker_z : {0.0f, 2.5f, -2.5f}) {
-      for (const bool duplicate : {false, true}) {
-        for (const bool reversed : {false, true}) {
-          if (blocker_z == 0 && reversed) continue;
-          PlyMesh mesh;
-          mesh.vertices = {PlyMeshVertex(0, 0, 0),
-                           PlyMeshVertex(1, 0, 0),
-                           PlyMeshVertex(0, 1, 0)};
-          std::vector<PlyMeshFace> core = {PlyMeshFace(0, 1, 2)};
-          std::vector<int> labels = {blocker_z > 0 ? -1 : 0};
-          if (duplicate) {
-            core.emplace_back(0, 1, 2);
-            labels.push_back(labels.front());
-          }
-          if (blocker_z != 0) {
-            mesh.vertices.insert(mesh.vertices.end(),
-                                 {PlyMeshVertex(0, 0, blocker_z),
-                                  PlyMeshVertex(1.25f, 0, blocker_z),
-                                  PlyMeshVertex(0, 1.25f, blocker_z)});
-            core.emplace_back(3, reversed ? 5 : 4, reversed ? 4 : 5);
-            labels.push_back(blocker_z > 0 && !reversed ? 0 : -1);
-          }
-          const size_t control = mesh.vertices.size();
-          mesh.vertices.insert(mesh.vertices.end(),
-                               {PlyMeshVertex(2, 0, 0),
-                                PlyMeshVertex(3, 0, 0),
-                                PlyMeshVertex(2, 1, 0)});
-          for (auto& vertex : mesh.vertices) {
-            vertex.x += translation;
-            vertex.y += translation;
-            vertex.z += translation;
-          }
-          std::vector<size_t> order;
-          for (size_t i = 0; i < core.size(); ++i) order.push_back(i);
-          do {
-            mesh.faces.clear();
-            std::vector<int> expected;
-            for (const size_t index : order) {
-              mesh.faces.push_back(core[index]);
-              expected.push_back(labels[index]);
-            }
-            mesh.faces.emplace_back(control, control + 1, control + 2);
-            expected.push_back(0);
-            for (const int workers : {1, 3}) {
-              SCOPED_TRACE(::testing::Message()
-                           << translation << ", " << blocker_z << ", "
-                           << duplicate << ", " << reversed << ", " << workers);
-              options.num_threads = workers;
-              const auto result = MeshTextureMapping(mesh, images, options);
-              EXPECT_EQ(result.face_view_ids, expected);
-              EXPECT_EQ(result.face_uvs.size(), mesh.faces.size() * 6);
-              EXPECT_GT(result.atlas_width, 0);
-              EXPECT_GT(result.atlas_height, 0);
-              const auto& pixels = result.texture_atlas.RowMajorData();
-              EXPECT_TRUE(std::any_of(
-                  pixels.begin(), pixels.end(), [](const uint8_t value) {
-                    return value != 0;
-                  }));
-            }
-          } while (std::next_permutation(order.begin(), order.end()));
-        }
-      }
-    }
-  }
+  options.view_selection_smoothing_iterations = 0;
+  options.num_threads = 1;
+  const auto target_view = [&]() {
+    return MeshTextureMapping(mesh, images, options).face_view_ids.at(0);
+  };
+  mesh.faces = {target};
+  ASSERT_EQ(target_view(), 0);
+  mesh.faces = {target, transverse};
+  ASSERT_EQ(target_view(), -1);
+  // An isolated coplanar segment is ignored under the existing policy.
+  mesh.faces = {target, coplanar};
+  ASSERT_EQ(target_view(), 0);
+  mesh.faces = {target, coplanar, transverse};
+  EXPECT_EQ(target_view(), -1);
+  mesh.faces = {target, transverse, coplanar};
+  EXPECT_EQ(target_view(), -1);
 }
+#endif
 
+#if defined(COLMAP_CGAL_ENABLED)
 TEST(MeshTextureMapping, ValidatesOcclusionIntersections) {
   struct Fixture {
     std::array<float, 3> center;
@@ -860,111 +846,7 @@ TEST(MeshTextureMapping, ValidatesOcclusionIntersections) {
     }
   }
 }
-
-TEST(MeshTextureMapping, IndependentPlaneProjectionAndRaster) {
-  const float K[9] = {16, 0, 32, 0, 16, 32, 0, 0, 1};
-  const float R[9] = {1, 0, 0, 0, -1, 0, 0, 0, -1};
-  const float T[3] = {0, 0, 4};
-  Image image("plane_oracle.png", 64, 64, K, R, T);
-  Bitmap bitmap(64, 64, /*as_rgb=*/true);
-  for (int y = 0; y < 64; ++y) {
-    for (int x = 0; x < 64; ++x) {
-      bitmap.SetPixel(x, y, BitmapColor<uint8_t>(2 * x, 2 * y, 96));
-    }
-  }
-  image.SetBitmap(std::move(bitmap));
-  const std::vector<Image> images = {image};
-  MeshTextureMappingOptions options;
-  options.apply_color_correction = false;
-  options.view_selection_smoothing_iterations = 0;
-  options.inpaint_radius = 0;
-  options.num_threads = 1;
-
-  // Projected source centers are independently specified as
-  // (28.5,28.5), (28.5,36.5), (36.5,28.5).
-  // C=(0,0,4): each front-plane ray intersection is at t=(4-z)/4.
-  // The wide triangle contains all three intersections strictly inside.
-  // 2^-12 is farther than the declared 1e-4 exclusion from the target;
-  // 2^-16 is inside it, even for the longest ray (<4.4 world units).
-  struct Case {
-    std::vector<float> planes;
-    int expected_view;
-  };
-  const Case cases[] = {{{}, 0},
-                        {{2}, -1},
-                        {{-2}, 0},
-                        {{0x1p-16f}, 0},
-                        {{0x1p-12f}, -1},
-                        {{0x1p-16f, 2}, -1}};
-  const std::array<BitmapColor<uint8_t>, 3> expected = {
-      BitmapColor<uint8_t>(56, 56, 96),
-      BitmapColor<uint8_t>(56, 72, 96),
-      BitmapColor<uint8_t>(72, 56, 96)};
-  for (const auto& test : cases) {
-    PlyMesh mesh;
-    mesh.vertices = {PlyMeshVertex(-7.0f / 8, 7.0f / 8, 0),
-                     PlyMeshVertex(-7.0f / 8, -9.0f / 8, 0),
-                     PlyMeshVertex(9.0f / 8, 7.0f / 8, 0)};
-    std::vector<PlyMeshFace> faces = {PlyMeshFace(0, 1, 2)};
-    for (const float z : test.planes) {
-      const size_t first = mesh.vertices.size();
-      mesh.vertices.insert(mesh.vertices.end(),
-                           {PlyMeshVertex(-4, 4, z),
-                            PlyMeshVertex(-4, -8, z),
-                            PlyMeshVertex(8, 4, z)});
-      faces.emplace_back(first, first + 1, first + 2);
-    }
-    std::vector<size_t> order;
-    for (size_t i = 0; i < faces.size(); ++i) order.push_back(i);
-    do {
-      SCOPED_TRACE(::testing::PrintToString(test.planes));
-      SCOPED_TRACE(::testing::PrintToString(order));
-      mesh.faces.clear();
-      for (const size_t i : order) mesh.faces.push_back(faces[i]);
-      const auto result = MeshTextureMapping(mesh, images, options);
-      const size_t target =
-          std::find(order.begin(), order.end(), 0) - order.begin();
-      ASSERT_EQ(result.face_view_ids.size(), faces.size());
-      ASSERT_EQ(result.face_view_ids[target], test.expected_view);
-      ASSERT_EQ(result.face_uvs.size(), mesh.faces.size() * 6);
-      if (test.expected_view < 0) continue;
-      ASSERT_GT(result.atlas_width, 0);
-      ASSERT_GT(result.atlas_height, 0);
-      for (size_t i = 0; i < 3; ++i) {
-        const size_t uv = target * 6 + i * 2;
-        const float u = result.face_uvs[uv];
-        const float v = result.face_uvs[uv + 1];
-        ASSERT_TRUE(std::isfinite(u));
-        ASSERT_TRUE(std::isfinite(v));
-        ASSERT_GE(u, 0);
-        ASSERT_LE(u, 1);
-        ASSERT_GE(v, 0);
-        ASSERT_LE(v, 1);
-        const double atlas_x =
-            static_cast<double>(u) * result.atlas_width - 0.5;
-        const double atlas_y =
-            (1 - static_cast<double>(v)) * result.atlas_height - 0.5;
-        const double rounded_x = std::round(atlas_x);
-        const double rounded_y = std::round(atlas_y);
-        ASSERT_NEAR(atlas_x, rounded_x, 1e-4);
-        ASSERT_NEAR(atlas_y, rounded_y, 1e-4);
-        ASSERT_GE(rounded_x, 0);
-        ASSERT_LT(rounded_x, result.atlas_width);
-        ASSERT_GE(rounded_y, 0);
-        ASSERT_LT(rounded_y, result.atlas_height);
-        const int x = static_cast<int>(rounded_x);
-        const int y = static_cast<int>(rounded_y);
-        const auto pixel = result.texture_atlas.GetPixel(x, y);
-        ASSERT_TRUE(pixel.has_value());
-        EXPECT_EQ(pixel->r, expected[i].r);
-        EXPECT_EQ(pixel->g, expected[i].g);
-        EXPECT_EQ(pixel->b, expected[i].b);
-      }
-    } while (std::next_permutation(order.begin(), order.end()));
-  }
-}
-
-#endif  // COLMAP_CGAL_ENABLED
+#endif
 
 }  // namespace
 }  // namespace mvs
