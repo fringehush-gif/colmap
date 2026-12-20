@@ -20,6 +20,7 @@
 
 #if defined(COLMAP_CGAL_ENABLED)
 #include <CGAL/version.h>
+#include <boost/iterator/function_output_iterator.hpp>
 // Older CGAL releases use boost::prior without including its header and rely
 // on another Boost header pulling it in. That no longer happens with the Boost
 // COLMAP pins, so include it here, ahead of the CGAL headers that need it.
@@ -228,23 +229,30 @@ struct OcclusionTester {
     const auto intersection = tree.any_intersection(segment);
     if (!intersection) return false;
 
-    const auto& primitive_id = intersection->second;
-    const size_t tri_idx =
-        static_cast<size_t>(primitive_id - triangles.begin());
-    const size_t hit_face = triangle_to_face[tri_idx];
-    if (hit_face == face_idx) return false;
+    const auto is_blocker = [&](const auto& hit) {
+      const size_t tri_idx =
+          static_cast<size_t>(hit.second - triangles.begin());
+      const size_t hit_face = triangle_to_face[tri_idx];
+      if (hit_face == face_idx) return false;
 
 #if CGAL_VERSION_MAJOR >= 6
-    const auto* hit_point = std::get_if<CGALPoint>(&(intersection->first));
+      const auto* hit_point = std::get_if<CGALPoint>(&hit.first);
 #else
-    const auto* hit_point = boost::get<CGALPoint>(&(intersection->first));
+      const auto* hit_point = boost::get<CGALPoint>(&hit.first);
 #endif
-    if (hit_point) {
+      if (!hit_point) return false;
       const Eigen::Vector3f hp(hit_point->x(), hit_point->y(), hit_point->z());
-      const float hit_dist = (hp - camera_center).norm();
-      if (hit_dist < dist - kEps) return true;
-    }
-    return false;
+      return (hp - camera_center).norm() < dist - kEps;
+    };
+    if (is_blocker(*intersection)) return true;
+
+    // An ignored intersection can hide another, blocking intersection.
+    bool occluded = false;
+    tree.all_intersections(
+        segment, boost::make_function_output_iterator([&](const auto& hit) {
+          occluded = occluded || is_blocker(hit);
+        }));
+    return occluded;
   }
 };
 
