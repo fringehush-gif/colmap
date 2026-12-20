@@ -34,4 +34,4 @@ set(COLMAP_VERSION_MINOR "${CMAKE_MATCH_2}")
 set(COLMAP_VERSION_PATCH "${CMAKE_MATCH_3}")
 
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/colmap/util/version.cc.in"
-               "${CMAKE_CURRENT_SOURCE_DIR}/src/colmap/util/version.cc")
+               "${CMAKE_CURRENT_BINARY_DIR}/src/colmap/util/version.cc")
