@@ -19,9 +19,9 @@ struct ImageReaderOptions {
   // the corresponding mask must have the same sub-path below this root as the
   // image has below image_path. The filename must be equal, aside from the
   // added extension .png. For example, for an image image_path/abc/012.jpg, the
-  // mask would be mask_path/abc/012.jpg.png. No features will be extracted in
-  // regions where the mask image is black (pixel intensity value 0 in
-  // grayscale).
+  // mask would be mask_path/abc/012.jpg.png. Its dimensions must match the
+  // original image. No features will be extracted in regions where the mask
+  // image is black (pixel intensity value 0 in grayscale).
   std::filesystem::path mask_path;
 
   // Optional path to an image file specifying a mask for all images. No

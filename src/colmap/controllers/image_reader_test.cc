@@ -154,6 +154,41 @@ INSTANTIATE_TEST_SUITE_P(
                                       /*as_rgb=*/true,
                                       /*extension=*/".png")));
 
+TEST(ImageReaderTest, MaskErrorMismatchedDimensions) {
+  auto database = Database::Open(kInMemorySqliteDatabasePath);
+  const auto test_dir = CreateTestDir();
+  ImageReaderOptions options;
+  options.image_path = test_dir / "images";
+  options.mask_path = test_dir / "masks";
+  CreateDirIfNotExists(options.image_path);
+  CreateDirIfNotExists(options.mask_path);
+  const Bitmap input(10, 20, true);
+  for (const char* name : {"a.bmp", "b.bmp", "c.bmp"}) {
+    ASSERT_TRUE(input.Write(options.image_path / name));
+  }
+  ASSERT_TRUE(Bitmap(9, 20, false).Write(options.mask_path / "a.bmp.png"));
+  ASSERT_TRUE(Bitmap(10, 21, false).Write(options.mask_path / "b.png"));
+  ASSERT_TRUE(Bitmap(10, 20, false).Write(options.mask_path / "c.png"));
+
+  ImageReader reader(options, database.get());
+  Rig rig;
+  Camera camera;
+  Image image;
+  PosePrior prior;
+  Bitmap bitmap;
+  Bitmap mask;
+  const auto next = [&]() {
+    return reader.Next(&rig, &camera, &image, &prior, &bitmap, &mask);
+  };
+  EXPECT_EQ(next(), ImageReader::Status::MASK_ERROR);
+  EXPECT_EQ(next(), ImageReader::Status::MASK_ERROR);
+  EXPECT_EQ(database->NumCameras(), 0);
+  EXPECT_EQ(database->NumRigs(), 0);
+  EXPECT_EQ(next(), ImageReader::Status::SUCCESS);
+  EXPECT_EQ(database->NumCameras(), 1);
+  EXPECT_EQ(database->NumRigs(), 1);
+}
+
 TEST(ImageReaderTest, SingleCamera) {
   auto database = Database::Open(kInMemorySqliteDatabasePath);
   const auto test_dir = CreateTestDir();
