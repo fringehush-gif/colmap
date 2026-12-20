@@ -7,6 +7,7 @@
 #include "colmap/estimators/generalized_pose.h"
 #include "colmap/estimators/pose.h"
 #include "colmap/estimators/triangulation.h"
+#include "colmap/math/math.h"
 #include "colmap/scene/reconstruction_pruning.h"
 #include "colmap/sfm/incremental_mapper_impl.h"
 #include "colmap/util/hash_containers.h"
@@ -864,7 +865,10 @@ bool IncrementalMapper::RegisterNextStructureLessImage(const Options& options,
 
     Eigen::Vector3d tri_xyz;
     EstimateTriangulationOptions tri_options;
-    tri_options.min_tri_angle = options.filter_min_tri_angle;
+    tri_options.min_tri_angle = DegToRad(options.filter_min_tri_angle);
+    // abs_pose_max_error is in pixels, not radians.
+    tri_options.residual_type =
+        TriangulationEstimator::ResidualType::REPROJECTION_ERROR;
     tri_options.ransac_options.max_error = options.abs_pose_max_error;
     if (!EstimateTriangulation(tri_options,
                                tri_points,
