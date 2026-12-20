@@ -325,7 +325,7 @@ int PyramidCU::ResizeFeatureStorage()
 	int wmax = GetBaseLevel(_octave_min)->GetImgWidth();
 	int hmax = GetBaseLevel(_octave_min)->GetImgHeight();
 	int whmax = max(wmax, hmax);
-	int w,  i;
+	int i;
 
 	//
 	int num = (int)ceil(log(double(whmax))/log(4.0));
@@ -337,14 +337,9 @@ int PyramidCU::ResizeFeatureStorage()
 		_histoPyramidTex = new CuTexImage[_hpLevelNum];
 	}
 
-	for(i = 0, w = 1; i < _hpLevelNum; i++)
-	{
-		_histoPyramidTex[i].InitTexture(w, whmax, 4);
-		w<<=2;
-	}
-
-	// (4 ^ (_hpLevelNum) -1 / 3) pixels
-	totalkb += (((1 << (2 * _hpLevelNum)) -1) / 3 * 16 / 1024);
+	// FitHistogramPyramid allocates each level for its actual dimensions.
+	for(i = 0; i < _hpLevelNum; i++)
+		totalkb += _histoPyramidTex[i].GetDataSize()/1024;
 
 	//initialize the feature texture
 	int idx = 0, n = _octave_num * param._dog_level_num;
@@ -808,6 +803,11 @@ void PyramidCU::GenerateFeatureList()
 	{
         CuTexImage* tex = GetBaseLevel(_octave_min + i, DATA_KEYPOINT) + 2;
 		reduction_count = FitHistogramPyramid(tex);
+		if (reduction_count < 0) {
+			_featureNum = 0;
+			std::fill(_levelFeatureNum, _levelFeatureNum + _octave_num * param._dog_level_num, 0);
+			return;
+		}
 
 		if(GlobalUtil::_timingO)
 		{
@@ -1140,7 +1140,11 @@ int PyramidCU::FitHistogramPyramid(CuTexImage* tex)
 	for(int k = 0; k < hist_level_num; k++, htex--)
 	{
 		//htex->SetImageSize(w, h);	
-		htex->InitTexture(w, h, 4); 
+		if (!htex->InitTexture(w, h, 4)) {
+			ProgramCU::CheckErrorCUDA("PyramidCU::FitHistogramPyramid");
+			SetFailStatus();
+			return -1;
+		}
 		++count;
 		if(w == 1)
             break;
