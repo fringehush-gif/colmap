@@ -101,8 +101,8 @@ class AlikedFeatureExtractor : public FeatureExtractor {
     constexpr int kDivisor = 32;
     THROW_CHECK_LE(width, std::numeric_limits<int>::max() - kDivisor + 1);
     THROW_CHECK_LE(height, std::numeric_limits<int>::max() - kDivisor + 1);
-    const int padded_width = ((width + kDivisor - 1) / kDivisor) * kDivisor;
-    const int padded_height = ((height + kDivisor - 1) / kDivisor) * kDivisor;
+    const int padded_width = ((width + (kDivisor - 1)) / kDivisor) * kDivisor;
+    const int padded_height = ((height + (kDivisor - 1)) / kDivisor) * kDivisor;
     std::vector<float> input = BitmapToCHW(bitmap, padded_width, padded_height);
 
     // Prepare image input tensor.
