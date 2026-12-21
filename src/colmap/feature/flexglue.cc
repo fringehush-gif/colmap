@@ -177,7 +177,8 @@ std::unique_ptr<ONNXModel> CreateMatcherModel(
                                      options.gpu_index,
                                      inference_limiter,
                                      /*allow_session_replicas=*/true,
-                                     /*shrink_arena_when_memory_low=*/true);
+                                     /*shrink_arena_when_memory_low=*/true,
+                                     /*allow_cpu_intra_op_spinning=*/false);
 }
 
 class FlexGlueFeatureMatcher : public FeatureMatcher {
@@ -190,7 +191,9 @@ class FlexGlueFeatureMatcher : public FeatureMatcher {
                     options.use_gpu,
                     options.gpu_index,
                     inference_limiter_,
-                    /*allow_session_replicas=*/false),
+                    /*allow_session_replicas=*/false,
+                    /*shrink_arena_when_memory_low=*/false,
+                    /*allow_cpu_intra_op_spinning=*/false),
         matcher_(CreateMatcherModel(options, inference_limiter_)),
         dense_cache_(options_.feature_cache_size,
                      [this](const std::string& name) {
