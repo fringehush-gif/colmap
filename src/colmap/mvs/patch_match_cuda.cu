@@ -477,6 +477,7 @@ struct PhotoConsistencyCostComputer {
     __syncthreads();
   }
 
+  template <bool kStageTextureRow = false>
   __device__ inline float Compute() const {
     float tform[9];
     ComposeHomography(ref_camera_,
@@ -517,19 +518,46 @@ struct PhotoConsistencyCostComputer {
     float src_ref_color_sum = 0.0f;
     float bilateral_weight_sum = 0.0f;
 
+    constexpr int kColumnSamples = 2 * kWindowRadius / kWindowStep + 1;
     for (int row = -kWindowRadius; row <= kWindowRadius; row += kWindowStep) {
-      for (int col = -kWindowRadius; col <= kWindowRadius; col += kWindowStep) {
-        const float inv_z = 1.0f / z;
-        const float norm_col_src = inv_z * col_src + 0.5f;
-        const float norm_row_src = inv_z * row_src + 0.5f;
-        const float ref_color = local_ref_image.data[ref_image_idx];
+      [[maybe_unused]] float src_colors[kColumnSamples];
+      if constexpr (kStageTextureRow) {
+        // Stage the source reads for one row, preserving coordinate recurrence.
+#pragma unroll
+        for (int sample = 0; sample < kColumnSamples; ++sample) {
+          const float inv_z = 1.0f / z;
+          const float norm_col_src = inv_z * col_src + 0.5f;
+          const float norm_row_src = inv_z * row_src + 0.5f;
 #if defined(__GFX9__)
-        const float src_color = SampleLayeredBilinear(
-            src_images_texture_, norm_col_src, norm_row_src, src_image_idx);
+          src_colors[sample] = SampleLayeredBilinear(
+              src_images_texture_, norm_col_src, norm_row_src, src_image_idx);
 #else
-        const float src_color = tex2DLayered<float>(
-            src_images_texture_, norm_col_src, norm_row_src, src_image_idx);
+          src_colors[sample] = tex2DLayered<float>(
+              src_images_texture_, norm_col_src, norm_row_src, src_image_idx);
 #endif
+          col_src += tform_step[0];
+          row_src += tform_step[3];
+          z += tform_step[6];
+        }
+      }
+      [[maybe_unused]] int src_color_idx = 0;
+      for (int col = -kWindowRadius; col <= kWindowRadius; col += kWindowStep) {
+        const float ref_color = local_ref_image.data[ref_image_idx];
+        float src_color;
+        if constexpr (kStageTextureRow) {
+          src_color = src_colors[src_color_idx++];
+        } else {
+          const float inv_z = 1.0f / z;
+          const float norm_col_src = inv_z * col_src + 0.5f;
+          const float norm_row_src = inv_z * row_src + 0.5f;
+#if defined(__GFX9__)
+          src_color = SampleLayeredBilinear(
+              src_images_texture_, norm_col_src, norm_row_src, src_image_idx);
+#else
+          src_color = tex2DLayered<float>(
+              src_images_texture_, norm_col_src, norm_row_src, src_image_idx);
+#endif
+        }
 
         const float bilateral_weight = bilateral_weight_computer_.Compute(
             row, col, ref_center_color, ref_color);
@@ -547,9 +575,11 @@ struct PhotoConsistencyCostComputer {
         // errors. Note that this is necessary since coordinates usually are in
         // the order of 1000s as opposed to the color values which are
         // normalized to the range [0, 1].
-        col_src += tform_step[0];
-        row_src += tform_step[3];
-        z += tform_step[6];
+        if constexpr (!kStageTextureRow) {
+          col_src += tform_step[0];
+          row_src += tform_step[3];
+          z += tform_step[6];
+        }
       }
 
       ref_image_base_idx += kWindowStep * 3 * kBlockWidth;
@@ -1342,7 +1372,7 @@ __device__ inline void SampleCooperativeSources(
   }
 }
 
-template <bool kGeomConsistencyTerm, typename CostComputer>
+template <bool kGeomConsistencyTerm, bool kStageTextureRow, typename CostComputer>
 __device__ inline void EvaluateCooperativeSample(
     const RefCamera& ref_camera,
     const GpuMatView<float> cost_map,
@@ -1362,7 +1392,7 @@ __device__ inline void EvaluateCooperativeSample(
     pcc_computer.normal = hypothesis.normal;
     data.photo_costs[slot][i][lane] =
         i == 0 ? cost_map.Get(pcc_computer.row, pcc_computer.col, source)
-               : pcc_computer.Compute();
+               : pcc_computer.template Compute<kStageTextureRow>();
     if constexpr (kGeomConsistencyTerm) {
       data.geom_costs[slot][i][lane] =
           ComputeGeomConsistencyCost(ref_camera,
@@ -1545,13 +1575,21 @@ __launch_bounds__(kCooperativeBlockWidth* kCooperativeSampleBatchSize)
       }
       __syncthreads();
       if (valid && threadIdx.y < sample_count) {
-        EvaluateCooperativeSample(ref_camera,
-                                  cost_map,
-                                  poses_texture,
-                                  src_depth_maps_texture,
-                                  options.geom_consistency_max_cost,
-                                  pcc_computer,
-                                  data);
+#ifdef COLMAP_HIP_ENABLED
+        constexpr bool kStageTextureRow = !kGeomConsistencyTerm &&
+                                          !kFilterPhotoConsistency &&
+                                          !kFilterGeomConsistency;
+#else
+        constexpr bool kStageTextureRow = false;
+#endif
+        EvaluateCooperativeSample<kGeomConsistencyTerm, kStageTextureRow>(
+            ref_camera,
+            cost_map,
+            poses_texture,
+            src_depth_maps_texture,
+            options.geom_consistency_max_cost,
+            pcc_computer,
+            data);
       }
       __syncthreads();
       if (owner && valid) {
