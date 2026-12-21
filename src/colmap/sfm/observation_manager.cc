@@ -53,6 +53,9 @@ ObservationManager::ObservationManager(
   // registered previously, we need to initialize the observation bookkeeping.
   const auto& reg_frame_ids = reconstruction_.RegFrameIds();
   reg_frame_ids_.insert(reg_frame_ids.begin(), reg_frame_ids.end());
+  if (!correspondence_graph_) {
+    return;
+  }
   for (const image_t image_id : reconstruction_.RegImageIds()) {
     const Image& image = reconstruction_.Image(image_id);
     for (point2D_t point2D_idx = 0; point2D_idx < image.NumPoints2D();
@@ -133,14 +136,15 @@ void ObservationManager::AddImage(const image_t image_id) {
 
 ObservationManager::ImageStat ObservationManager::InitImageStat(
     const image_t image_id, const Image& image) const {
+  ImageStat image_stat{};
+  if (!correspondence_graph_) {
+    return image_stat;
+  }
   const Camera& camera = *image.CameraPtr();
-  ImageStat image_stat;
   image_stat.point3D_visibility_pyramid = VisibilityPyramid(
       kNumPoint3DVisibilityPyramidLevels, camera.width, camera.height);
-  image_stat.num_visible_correspondences = 0;
   image_stat.num_correspondences_have_point3D.resize(image.NumPoints2D(), 0);
-  image_stat.num_visible_points3D = 0;
-  if (correspondence_graph_ && correspondence_graph_->ExistsImage(image_id)) {
+  if (correspondence_graph_->ExistsImage(image_id)) {
     image_stat.num_observations =
         correspondence_graph_->NumObservationsForImage(image_id);
     image_stat.num_correspondences =
@@ -151,6 +155,7 @@ ObservationManager::ImageStat ObservationManager::InitImageStat(
 
 void ObservationManager::IncrementCorrespondenceHasPoint3D(
     const image_t image_id, const point2D_t point2D_idx) {
+  THROW_CHECK(correspondence_graph_ != nullptr);
   const Image& image = reconstruction_.Image(image_id);
   const Point2D& point2D = image.Point2D(point2D_idx);
   ImageStat& stats = image_stats_.at(image_id);
@@ -166,6 +171,7 @@ void ObservationManager::IncrementCorrespondenceHasPoint3D(
 
 void ObservationManager::DecrementCorrespondenceHasPoint3D(
     const image_t image_id, const point2D_t point2D_idx) {
+  THROW_CHECK(correspondence_graph_ != nullptr);
   const Image& image = reconstruction_.Image(image_id);
   const Point2D& point2D = image.Point2D(point2D_idx);
   ImageStat& stats = image_stats_.at(image_id);

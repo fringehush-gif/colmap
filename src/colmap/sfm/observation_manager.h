@@ -158,14 +158,14 @@ class ObservationManager {
   inline size_t Point3DVisibilityScore(image_t image_id) const;
 
   // Indicate that another image has a point that is triangulated and has
-  // a correspondence to this image point.
+  // a correspondence to this image point. Requires a correspondence graph.
   void IncrementCorrespondenceHasPoint3D(image_t image_id,
                                          point2D_t point2D_idx);
 
   // Indicate that another image has a point that is not triangulated any more
   // and has a correspondence to this image point. This assumes that
   // `IncrementCorrespondenceHasPoint3D` was called for the same image point
-  // and correspondence before.
+  // and correspondence before. Requires a correspondence graph.
   void DecrementCorrespondenceHasPoint3D(image_t image_id,
                                          point2D_t point2D_idx);
 
