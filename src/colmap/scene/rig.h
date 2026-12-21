@@ -101,6 +101,9 @@ std::vector<RigConfig> ReadRigConfig(const std::filesystem::path& path);
 // Any unspecified images in the provided configurations will be configured as
 // trivial rigs/frames. Throws if the images of different cameras in a rig
 // config share a database camera, since each rig sensor needs its own camera.
+// Configuration and reconstruction grouping in prepared frame order are
+// validated before any changes.
+// Later database/provider failures are not rolled back.
 void ApplyRigConfig(const std::vector<RigConfig>& configs,
                     Database& database,
                     Reconstruction* reconstruction = nullptr);
