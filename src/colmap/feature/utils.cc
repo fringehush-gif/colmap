@@ -5,6 +5,8 @@
 #include "colmap/math/math.h"
 #include "colmap/sensor/bitmap.h"
 
+#include <algorithm>
+
 namespace colmap {
 
 std::vector<Eigen::Vector2d> FeatureKeypointsToPointsVector(
@@ -82,35 +84,78 @@ void ExtractTopScaleFeatures(FeatureKeypoints* keypoints,
   *descriptors = std::move(top_scale_descriptors);
 }
 
-std::vector<float> HWCToCHW(const uint8_t* data,
-                            int width,
-                            int height,
-                            int pitch) {
+namespace {
+
+std::vector<float> HWCToPaddedCHW(const uint8_t* data,
+                                  int width,
+                                  int height,
+                                  int pitch,
+                                  int padded_width,
+                                  int padded_height) {
   THROW_CHECK_NOTNULL(data);
   THROW_CHECK_GT(width, 0);
   THROW_CHECK_GT(height, 0);
-  THROW_CHECK_GE(pitch, 3 * width);
+  THROW_CHECK_GE(pitch, 3LL * width);
+  THROW_CHECK_GE(padded_width, width);
+  THROW_CHECK_GE(padded_height, height);
 
-  const int num_pixels = width * height;
-  std::vector<float> chw(static_cast<size_t>(3) * num_pixels);
+  const size_t num_pixels = static_cast<size_t>(padded_width) * padded_height;
+  std::vector<float> chw(3 * num_pixels);
   for (int y = 0; y < height; ++y) {
+    const uint8_t* src = data + static_cast<size_t>(y) * pitch;
+    const size_t offset = static_cast<size_t>(y) * padded_width;
     for (int x = 0; x < width; ++x) {
       for (int c = 0; c < 3; ++c) {
         constexpr float kImageNormalization = 1.0f / 255.0f;
-        chw[c * num_pixels + y * width + x] =
-            kImageNormalization * data[y * pitch + 3 * x + c];
+        chw[c * num_pixels + offset + x] = kImageNormalization * src[3 * x + c];
       }
+    }
+  }
+  if (padded_width == width && padded_height == height) {
+    return chw;
+  }
+  for (int c = 0; c < 3; ++c) {
+    float* channel = chw.data() + c * num_pixels;
+    if (padded_width > width) {
+      for (int y = 0; y < height; ++y) {
+        float* row = channel + static_cast<size_t>(y) * padded_width;
+        std::fill_n(row + width, padded_width - width, row[width - 1]);
+      }
+    }
+    const float* last_row =
+        channel + static_cast<size_t>(height - 1) * padded_width;
+    for (int y = height; y < padded_height; ++y) {
+      std::copy_n(last_row,
+                  padded_width,
+                  channel + static_cast<size_t>(y) * padded_width);
     }
   }
   return chw;
 }
 
+}  // namespace
+
+std::vector<float> HWCToCHW(const uint8_t* data,
+                            int width,
+                            int height,
+                            int pitch) {
+  return HWCToPaddedCHW(data, width, height, pitch, width, height);
+}
+
 std::vector<float> BitmapToCHW(const Bitmap& bitmap) {
+  return BitmapToCHW(bitmap, bitmap.Width(), bitmap.Height());
+}
+
+std::vector<float> BitmapToCHW(const Bitmap& bitmap,
+                               int padded_width,
+                               int padded_height) {
   THROW_CHECK(bitmap.IsRGB());
-  return HWCToCHW(bitmap.RowMajorData().data(),
-                  bitmap.Width(),
-                  bitmap.Height(),
-                  bitmap.Pitch());
+  return HWCToPaddedCHW(bitmap.RowMajorData().data(),
+                        bitmap.Width(),
+                        bitmap.Height(),
+                        bitmap.Pitch(),
+                        padded_width,
+                        padded_height);
 }
 
 }  // namespace colmap
