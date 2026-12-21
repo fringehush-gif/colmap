@@ -173,7 +173,8 @@ void BindObservationManager(py::module& m) {
            "image_id"_a,
            "point2D_idx"_a,
            "Indicate that another image has a point that is triangulated and "
-           "has a correspondence to this image point.")
+           "has a correspondence to this image point. Requires a "
+           "correspondence graph.")
       .def("decrement_correspondence_has_point3D",
            &ObservationManager::DecrementCorrespondenceHasPoint3D,
            "image_id"_a,
@@ -181,6 +182,7 @@ void BindObservationManager(py::module& m) {
            "Indicate that another image has a point that is not triangulated "
            "any more and has a correspondence to this image point. This assumes"
            "that `IncrementCorrespondenceHasPoint3D` was called for the same"
-           "image point and correspondence before.")
+           "image point and correspondence before. Requires a "
+           "correspondence graph.")
       .def("__repr__", &CreateRepresentation<ObservationManager>);
 }

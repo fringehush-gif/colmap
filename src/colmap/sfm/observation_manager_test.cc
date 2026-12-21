@@ -32,6 +32,33 @@ void GenerateReconstruction(const image_t num_images,
   }
 }
 
+TEST(ObservationManager, GraphlessVisibility) {
+  Reconstruction reconstruction;
+  GenerateReconstruction(2, reconstruction);
+  ObservationManager obs_manager(reconstruction);
+  Image image;
+  image.SetImageId(3);
+  image.SetCameraId(1);
+  image.SetName("image3");
+  image.SetPoints2D(std::vector<Eigen::Vector2d>(10, Eigen::Vector2d::Zero()));
+  reconstruction.AddImageWithTrivialFrame(image);
+  obs_manager.AddImage(3);
+  EXPECT_THROW(obs_manager.AddImage(3), std::exception);
+  EXPECT_THROW(obs_manager.AddImage(4), std::exception);
+  for (const image_t image_id : {1, 2, 3}) {
+    EXPECT_EQ(obs_manager.NumObservations(image_id), 0);
+    EXPECT_EQ(obs_manager.NumCorrespondences(image_id), 0);
+    EXPECT_EQ(obs_manager.NumVisibleCorrespondences(image_id), 0);
+    EXPECT_THROW(obs_manager.IncrementCorrespondenceHasPoint3D(image_id, 0),
+                 std::exception);
+    EXPECT_THROW(obs_manager.DecrementCorrespondenceHasPoint3D(image_id, 0),
+                 std::exception);
+    EXPECT_EQ(obs_manager.NumVisiblePoints3D(image_id), 0);
+    EXPECT_EQ(obs_manager.Point3DVisibilityScore(image_id), 0);
+  }
+  EXPECT_THROW(obs_manager.NumVisiblePoints3D(4), std::exception);
+}
+
 TEST(ObservationManager, Print) {
   Reconstruction reconstruction;
   GenerateReconstruction(2, reconstruction);
