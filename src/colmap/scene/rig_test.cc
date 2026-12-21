@@ -9,7 +9,9 @@
 #include "colmap/util/testing.h"
 
 #include <fstream>
+#include <limits>
 #include <locale>
+#include <tuple>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -315,6 +317,24 @@ TEST(ApplyRigConfig, WithDifferingDatabaseAndReconstructionIds) {
   database->UpdateCamera(exif_camera);
   differing_reconstruction.Camera(3).source = CameraSource::EXIF;
 
+  const auto rigs = database->ReadAllRigs();
+  const auto frames = database->ReadAllFrames();
+  const auto cameras = database->ReadAllCameras();
+  const auto reconstruction_cameras = differing_reconstruction.Cameras();
+  const auto registered_frames = differing_reconstruction.RegFrameIds();
+  const double focal = camera2.camera->params[0];
+  camera2.camera->params[0] = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_THAT(
+      [&] { ApplyRigConfig(configs, *database, &differing_reconstruction); },
+      testing::ThrowsMessage<std::invalid_argument>(
+          testing::HasSubstr("Invalid camera parameters")));
+  EXPECT_EQ(database->ReadAllRigs(), rigs);
+  EXPECT_EQ(database->ReadAllFrames(), frames);
+  EXPECT_EQ(database->ReadAllCameras(), cameras);
+  EXPECT_EQ(differing_reconstruction.Cameras(), reconstruction_cameras);
+  EXPECT_EQ(differing_reconstruction.RegFrameIds(), registered_frames);
+  camera2.camera->params[0] = focal;
+
   ApplyRigConfig(configs, *database, &differing_reconstruction);
   EXPECT_EQ(database->NumRigs(), 1);
   EXPECT_EQ(database->NumFrames(), 5);
@@ -430,6 +450,15 @@ TEST(ApplyRigConfig, WithoutReconstruction) {
   camera2.cam_from_rig =
       Rigid3d(RandomEigenQuaterniond(), RandomEigenVectord<3>());
 
+  const auto frames = database->ReadAllFrames();
+  const double last_param = camera2.camera->params.back();
+  camera2.camera->params.pop_back();
+  EXPECT_THAT([&] { ApplyRigConfig(configs, *database); },
+              testing::ThrowsMessage<std::invalid_argument>(
+                  testing::HasSubstr("Invalid camera parameters")));
+  ASSERT_EQ(database->ReadAllFrames(), frames);
+  camera2.camera->params.push_back(last_param);
+
   ApplyRigConfig(configs, *database);
   EXPECT_EQ(database->NumRigs(), 1);
   EXPECT_EQ(database->NumFrames(), 5);
@@ -445,36 +474,164 @@ TEST(ApplyRigConfig, WithoutReconstruction) {
 TEST(ApplyRigConfig, RejectsCameraSharedBetweenSensors) {
   auto database = Database::Open(kInMemorySqliteDatabasePath);
   Reconstruction reconstruction;
-  SyntheticDatasetOptions options;
-  options.num_rigs = 1;
-  options.num_cameras_per_rig = 1;
-  options.num_frames_per_rig = 4;
-  SynthesizeDataset(options, &reconstruction, database.get());
+  CreateTestData(/*num_frames=*/2,
+                 /*num_cameras_per_rig=*/2,
+                 database.get(),
+                 &reconstruction);
 
-  // Split the images of the single camera between two rig sensors, as happens
-  // when images of identical cameras were extracted into a shared camera.
-  int image_idx = 0;
-  for (auto& image : database->ReadAllImages()) {
-    image.SetName("camera" + std::to_string(image_idx % 2) + "_frame" +
-                  std::to_string(image_idx / 2));
-    database->UpdateImage(image);
-    ++image_idx;
-  }
+  std::vector<RigConfig> configs(2);
+  auto& camera = configs[0].cameras.emplace_back();
+  camera.image_prefix = "camera0_";
+  camera.ref_sensor = true;
+  camera.camera =
+      Camera::CreateFromModelId(1, CameraModelId::kOpenCV, 2.0, 1024, 768);
+  camera.camera->source = CameraSource::USER;
 
-  std::vector<RigConfig> configs;
-  auto& config = configs.emplace_back();
-  auto& camera1 = config.cameras.emplace_back();
-  camera1.image_prefix = "camera0_";
+  // Reject the second rig only after the first rig and camera are prepared.
+  // These prefixes split images of one camera between two rig sensors.
+  auto& camera1 = configs[1].cameras.emplace_back();
+  camera1.image_prefix = "camera1_frame1";
   camera1.ref_sensor = true;
-  auto& camera2 = config.cameras.emplace_back();
-  camera2.image_prefix = "camera1_";
+  auto& camera2 = configs[1].cameras.emplace_back();
+  camera2.image_prefix = "camera1_frame2";
 
-  try {
-    ApplyRigConfig(configs, *database);
-    ADD_FAILURE() << "Expected ApplyRigConfig to throw";
-  } catch (const std::exception& e) {
-    EXPECT_THAT(e.what(), testing::HasSubstr("share camera"));
+  const auto rigs = database->ReadAllRigs();
+  const auto frames = database->ReadAllFrames();
+  const auto cameras = database->ReadAllCameras();
+  const auto reconstruction_cameras = reconstruction.Cameras();
+  EXPECT_THAT([&] { ApplyRigConfig(configs, *database, &reconstruction); },
+              testing::ThrowsMessage<std::invalid_argument>(
+                  testing::HasSubstr("share camera")));
+  EXPECT_EQ(database->ReadAllRigs(), rigs);
+  EXPECT_EQ(database->ReadAllFrames(), frames);
+  EXPECT_EQ(database->ReadAllCameras(), cameras);
+  EXPECT_EQ(reconstruction.Cameras(), reconstruction_cameras);
+}
+
+TEST(ApplyRigConfig, PreservesCalibrationSourcesAcrossConfigs) {
+  for (const auto& [with_reconstruction, infer_user, explicit_first] :
+       {std::tuple{false, false, false},
+        std::tuple{false, false, true},
+        std::tuple{true, false, false},
+        std::tuple{true, false, true},
+        std::tuple{true, true, false},
+        std::tuple{true, true, true}}) {
+    SCOPED_TRACE(with_reconstruction);
+    SCOPED_TRACE(infer_user);
+    SCOPED_TRACE(explicit_first);
+    auto database = Database::Open(kInMemorySqliteDatabasePath);
+    Reconstruction reconstruction;
+    const auto camera = [](camera_t id, double focal, CameraSource source) {
+      auto result = Camera::CreateFromModelId(
+          id, CameraModelId::kSimplePinhole, focal, 64, 48);
+      result.source = source;
+      return result;
+    };
+    const Camera exif = camera(2, 100, CameraSource::EXIF);
+    const Camera user = camera(2, 300, CameraSource::USER);
+    const Camera reference = camera(3, 80, CameraSource::EXIF);
+    database->WriteCamera(camera(2, 80, CameraSource::EXIF),
+                          /*use_camera_id=*/true);
+    database->WriteCamera(reference, /*use_camera_id=*/true);
+    const auto sensor = [&](const char* prefix,
+                            const Camera& calibration,
+                            const camera_t reconstruction_id,
+                            const bool ref,
+                            const bool explicit_calibration) {
+      Image image;
+      image.SetName(std::string(prefix) + "1");
+      image.SetCameraId(calibration.camera_id);
+      image.SetImageId(database->WriteImage(image));
+      if (with_reconstruction) {
+        Camera reconstruction_camera = calibration;
+        reconstruction_camera.camera_id = reconstruction_id;
+        reconstruction.AddCameraWithTrivialRig(reconstruction_camera);
+        image.SetCameraId(reconstruction_id);
+        reconstruction.AddImageWithTrivialFrame(std::move(image), Rigid3d());
+      }
+      decltype(RigConfig::cameras)::value_type config;
+      config.image_prefix = prefix;
+      config.ref_sensor = ref;
+      if (explicit_calibration) {
+        config.camera = calibration;
+      }
+      return config;
+    };
+    const auto left = sensor("left_", exif, 20, true, true);
+    const auto ref = sensor("ref_", reference, 22, true, false);
+    const auto right = sensor("right_", user, 21, false, !infer_user);
+    RigConfig first;
+    first.cameras = {left};
+    RigConfig second;
+    second.cameras = {ref, right};
+    const std::vector<RigConfig> configs =
+        explicit_first ? std::vector<RigConfig>{first, second}
+                       : std::vector<RigConfig>{second, first};
+    ApplyRigConfig(
+        configs, *database, with_reconstruction ? &reconstruction : nullptr);
+    EXPECT_EQ(database->ReadCamera(2, CameraSource::EXIF), exif);
+    EXPECT_EQ(database->ReadCamera(2, CameraSource::USER), user);
+    if (with_reconstruction) {
+      EXPECT_DOUBLE_EQ(reconstruction.Camera(20).FocalLength(), 100);
+      EXPECT_EQ(reconstruction.Camera(20).source, CameraSource::EXIF);
+      EXPECT_DOUBLE_EQ(reconstruction.Camera(21).FocalLength(), 300);
+      EXPECT_EQ(reconstruction.Camera(21).source, CameraSource::USER);
+    }
   }
+}
+
+TEST(ApplyRigConfig, RejectsSharedReferenceSensorBeforeWriting) {
+  for (const bool explicit_first : {true, false}) {
+    SCOPED_TRACE(explicit_first);
+    auto database = Database::Open(kInMemorySqliteDatabasePath);
+    Reconstruction reconstruction;
+    CreateTestData(2, 1, database.get(), &reconstruction);
+    RigConfig explicit_config;
+    explicit_config.cameras.resize(1);
+    explicit_config.cameras.front().image_prefix = "camera0_frame1";
+    explicit_config.cameras.front().ref_sensor = true;
+    explicit_config.cameras.front().camera = Camera::CreateFromModelId(
+        1, CameraModelId::kSimplePinhole, 300, 64, 48, CameraSource::USER);
+    RigConfig inferred;
+    inferred.cameras.resize(1);
+    inferred.cameras.front().image_prefix = "camera0_frame2";
+    inferred.cameras.front().ref_sensor = true;
+    const std::vector<RigConfig> configs =
+        explicit_first ? std::vector<RigConfig>{explicit_config, inferred}
+                       : std::vector<RigConfig>{inferred, explicit_config};
+    const auto rigs = database->ReadAllRigs();
+    const auto frames = database->ReadAllFrames();
+    const auto cameras = database->ReadAllCameras();
+    const auto reconstruction_cameras = reconstruction.Cameras();
+    const auto registered_frames = reconstruction.RegFrameIds();
+    EXPECT_ANY_THROW(ApplyRigConfig(configs, *database, &reconstruction));
+    EXPECT_EQ(database->ReadAllRigs(), rigs);
+    EXPECT_EQ(database->ReadAllFrames(), frames);
+    EXPECT_EQ(database->ReadAllCameras(), cameras);
+    EXPECT_EQ(reconstruction.Cameras(), reconstruction_cameras);
+    EXPECT_EQ(reconstruction.RegFrameIds(), registered_frames);
+  }
+}
+
+TEST(ApplyRigConfig, RejectsUnmatchedReconstructionImageBeforeWriting) {
+  auto database = Database::Open(kInMemorySqliteDatabasePath);
+  Reconstruction reconstruction;
+  CreateTestData(
+      /*num_frames=*/1,
+      /*num_cameras_per_rig=*/1,
+      database.get(),
+      &reconstruction);
+  const auto image = database->ReadAllImages().at(0);
+  reconstruction.Image(image.ImageId()).SetName("missing_from_database.png");
+
+  const auto rigs = database->ReadAllRigs();
+  const auto frames = database->ReadAllFrames();
+  EXPECT_THAT(
+      [&] { ApplyRigConfig({}, *database, &reconstruction); },
+      testing::ThrowsMessage<std::invalid_argument>(testing::HasSubstr(
+          "Every reconstruction image must have a matching database image")));
+  EXPECT_EQ(database->ReadAllRigs(), rigs);
+  EXPECT_EQ(database->ReadAllFrames(), frames);
 }
 
 TEST(ApplyRigConfig, WithUnconfiguredSingleAndConfiguredMultiCameraRigs) {
@@ -505,6 +662,10 @@ TEST(ApplyRigConfig, WithUnconfiguredSingleAndConfiguredMultiCameraRigs) {
   EXPECT_EQ(reconstruction.NumRigs(), 3);
   EXPECT_EQ(reconstruction.NumFrames(), 13);
   EXPECT_EQ(reconstruction.NumRegFrames(), 13);
+  for (const Frame& frame : database->ReadAllFrames()) {
+    ASSERT_TRUE(reconstruction.ExistsFrame(frame.FrameId()));
+    EXPECT_EQ(reconstruction.Frame(frame.FrameId()).RigId(), frame.RigId());
+  }
 
   int num_non_trivial_rigs = 0;
   for (const auto& rig : database->ReadAllRigs()) {
