@@ -329,6 +329,54 @@ TEST(ApplyRigConfig, WithDifferingDatabaseAndReconstructionIds) {
   EXPECT_EQ(database->ReadCamera(2, CameraSource::EXIF), exif_camera);
 }
 
+TEST(ApplyRigConfig, UpdatesBothDatabaseCamerasSharingIntrinsics) {
+  auto database = Database::Open(kInMemorySqliteDatabasePath);
+  Reconstruction reconstruction;
+  const auto make_camera = [](camera_t id, double focal) {
+    Camera camera = Camera::CreateFromModelId(
+        id, CameraModelId::kSimplePinhole, focal, 64, 48);
+    camera.source = CameraSource::EXIF;
+    return camera;
+  };
+  for (const camera_t id : {1, 2, 3}) {
+    database->WriteCamera(make_camera(id, 80), /*use_camera_id=*/true);
+  }
+  reconstruction.AddCameraWithTrivialRig(make_camera(10, 100));
+  reconstruction.AddCameraWithTrivialRig(make_camera(20, 120));
+  const auto add_image = [&](image_t id,
+                             const char* name,
+                             camera_t database_camera_id,
+                             camera_t reconstruction_camera_id) {
+    Image image;
+    image.SetImageId(id);
+    image.SetName(name);
+    image.SetCameraId(database_camera_id);
+    database->WriteImage(image, /*use_image_id=*/true);
+    image.SetCameraId(reconstruction_camera_id);
+    reconstruction.AddImageWithTrivialFrame(std::move(image), Rigid3d());
+  };
+  add_image(1, "ref_1", 1, 10);
+  add_image(2, "ref_2", 1, 10);
+  add_image(3, "left_1", 2, 20);
+  add_image(4, "right_2", 3, 20);
+
+  // The two database sensors each contribute to a different frame. Sharing
+  // their input reconstruction calibration does not duplicate a frame sensor.
+  RigConfig config;
+  config.cameras.resize(3);
+  config.cameras[0].image_prefix = "ref_";
+  config.cameras[0].ref_sensor = true;
+  config.cameras[1].image_prefix = "left_";
+  config.cameras[2].image_prefix = "right_";
+  ASSERT_NO_THROW(ApplyRigConfig({config}, *database, &reconstruction));
+  EXPECT_EQ(database->NumRigs(), 1);
+  EXPECT_EQ(database->NumFrames(), 2);
+  EXPECT_EQ(reconstruction.NumRegFrames(), 2);
+  EXPECT_DOUBLE_EQ(database->ReadCamera(1).FocalLength(), 100);
+  EXPECT_DOUBLE_EQ(database->ReadCamera(2).FocalLength(), 120);
+  EXPECT_DOUBLE_EQ(database->ReadCamera(3).FocalLength(), 120);
+}
+
 TEST(ApplyRigConfig, WithPartialReconstruction) {
   auto database = Database::Open(kInMemorySqliteDatabasePath);
   Reconstruction reconstruction;

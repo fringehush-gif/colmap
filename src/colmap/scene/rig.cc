@@ -47,7 +47,7 @@ void UpdateRigAndCameraCalibsFromReconstruction(
     }
 
     const Rigid3d ref_cam_from_world = rig_calib_ref_image->CamFromWorld();
-    if (updated_cameras.insert(rig_calib_ref_image->CameraId()).second) {
+    if (updated_cameras.insert(ref_image->CameraId()).second) {
       Camera ref_camera = *rig_calib_ref_image->CameraPtr();
       ref_camera.camera_id = ref_image->CameraId();
       database.UpdateCamera(ref_camera);
@@ -64,7 +64,7 @@ void UpdateRigAndCameraCalibsFromReconstruction(
             ref_cam_from_world * Inverse(rig_calib_image->CamFromWorld());
         auto& [rig_from_cam_rotations, rig_from_cam_translation] =
             rig_from_cams[image->CameraId()];
-        if (updated_cameras.insert(rig_calib_image->CameraId()).second) {
+        if (updated_cameras.insert(image->CameraId()).second) {
           Camera camera = *rig_calib_image->CameraPtr();
           camera.camera_id = image->CameraId();
           database.UpdateCamera(camera);
