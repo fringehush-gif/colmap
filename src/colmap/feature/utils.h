@@ -46,6 +46,10 @@ std::vector<float> HWCToCHW(const uint8_t* data,
 
 // Convert an RGB bitmap to a row-major CHW float tensor, normalized to [0, 1].
 std::vector<float> BitmapToCHW(const Bitmap& bitmap);
+// Replicate the right and bottom edges to the requested dimensions.
+std::vector<float> BitmapToCHW(const Bitmap& bitmap,
+                               int padded_width,
+                               int padded_height);
 
 // Cache for per-image data (e.g. extracted features or descriptor indexes),
 // keyed by image id. Retains the two most recently used entries; inserting

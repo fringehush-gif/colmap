@@ -5,6 +5,9 @@
 #include "colmap/math/random_eigen.h"
 #include "colmap/sensor/bitmap.h"
 
+#include <algorithm>
+#include <utility>
+
 #include <gtest/gtest.h>
 
 namespace colmap {
@@ -135,6 +138,38 @@ TEST(BitmapToCHW, Nominal) {
   EXPECT_FLOAT_EQ(chw[3], 1.0f);
   EXPECT_FLOAT_EQ(chw[4], 128.0f / 255.0f);
   EXPECT_FLOAT_EQ(chw[5], 64.0f / 255.0f);
+}
+
+TEST(BitmapToCHW, EdgePadding) {
+  for (const auto& [width, height] : {std::pair{1, 1}, std::pair{3, 5}}) {
+    Bitmap bitmap(width, height, /*as_rgb=*/true);
+    for (int y = 0; y < height; ++y) {
+      for (int x = 0; x < width; ++x) {
+        ASSERT_TRUE(bitmap.SetPixel(
+            x, y, BitmapColor<uint8_t>(x + 5, y + 100, x + y + 200)));
+      }
+    }
+    const auto unpadded = BitmapToCHW(bitmap);
+    for (const auto& [padded_width, padded_height] :
+         {std::pair{width, height},
+          std::pair{width + 2, height},
+          std::pair{width, height + 3},
+          std::pair{width + 2, height + 3}}) {
+      std::vector<float> expected;
+      for (int c = 0; c < 3; ++c) {
+        for (int y = 0; y < padded_height; ++y) {
+          for (int x = 0; x < padded_width; ++x) {
+            expected.push_back(
+                unpadded[c * width * height + std::min(y, height - 1) * width +
+                         std::min(x, width - 1)]);
+          }
+        }
+      }
+      EXPECT_EQ(BitmapToCHW(bitmap, padded_width, padded_height), expected);
+    }
+    EXPECT_THROW(BitmapToCHW(bitmap, width - 1, height), std::invalid_argument);
+    EXPECT_THROW(BitmapToCHW(bitmap, width, height - 1), std::invalid_argument);
+  }
 }
 
 TEST(BitmapToCHW, GreyThrows) {
