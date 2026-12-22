@@ -341,6 +341,10 @@ COLMAP_ADD_SOURCE_DIR(src/thirdparty/VLFeat THIRDPARTY_VLFEAT_SRCS *.h *.c *.tc)
 # target does not allow us to set its C++ include directories (and thus
 # intellisense can't find any of the included files).
 if(ALL_SOURCE_TARGET)
+    list(REMOVE_ITEM UTIL_SRCS src/colmap/util/version.cc)
+    list(APPEND UTIL_SRCS "${CMAKE_CURRENT_BINARY_DIR}/src/colmap/util/version.cc")
+    source_group("src\\colmap\\util" FILES "${CMAKE_CURRENT_BINARY_DIR}/src/colmap/util/version.cc")
+
     set(ALL_SRCS
         ${CONTROLLERS_SRCS}
         ${ESTIMATORS_SRCS}
