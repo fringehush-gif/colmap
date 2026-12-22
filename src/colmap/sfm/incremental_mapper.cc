@@ -731,11 +731,6 @@ bool IncrementalMapper::RegisterNextStructureLessImage(const Options& options,
   abs_pose_options.ransac_options.num_threads = options.num_threads;
 
   const std::vector<double> original_camera_params = camera.params;
-  const std::optional<Rigid3d> original_sensor_from_rig =
-      image.IsRefInFrame() ? std::nullopt
-                           : std::make_optional(
-                                 image.FramePtr()->RigPtr()->SensorFromRig(
-                                     camera.SensorId()));
 
   BundleAdjustmentOptions abs_pose_refinement_options;
   if (abs_pose_refinement_options.ceres) {
@@ -805,6 +800,12 @@ bool IncrementalMapper::RegisterNextStructureLessImage(const Options& options,
 
   VLOG(2) << "Continuing or triangulating tracks for " << num_inliers
           << " inlier 2D-2D correspondences";
+
+  const std::optional<Rigid3d> original_sensor_from_rig =
+      image.IsRefInFrame() ? std::nullopt
+                           : std::make_optional(
+                                 image.FramePtr()->RigPtr()->SensorFromRig(
+                                     camera.SensorId()));
 
   image.FramePtr()->SetCamFromWorld(image.CameraId(), cam_from_world);
 
