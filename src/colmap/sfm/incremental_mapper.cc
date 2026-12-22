@@ -640,9 +640,19 @@ bool IncrementalMapper::RegisterNextStructureLessImage(const Options& options,
 
   THROW_CHECK(options.Check());
 
-  reg_stats_.num_structure_less_reg_trials[image_id] += 1;
-
   Image& image = reconstruction_->Image(image_id);
+  if (image.HasPose()) {
+    VLOG(2) << "Structure-less registration requires an unposed frame";
+    return false;
+  }
+  for (const data_t& data_id : image.FramePtr()->ImageIds()) {
+    if (reconstruction_->Image(data_id.id).NumPoints3D() != 0) {
+      VLOG(2) << "Structure-less registration requires a frame without "
+                 "3D observations";
+      return false;
+    }
+  }
+  reg_stats_.num_structure_less_reg_trials[image_id] += 1;
   Camera& camera = *image.CameraPtr();
 
   //////////////////////////////////////////////////////////////////////////////

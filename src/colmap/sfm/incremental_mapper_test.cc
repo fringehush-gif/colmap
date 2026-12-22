@@ -259,6 +259,24 @@ TEST(IncrementalMapper, StructureLessTriangulatesSmallAngles) {
   options.abs_pose_refine_focal_length = false;
   options.abs_pose_refine_extra_params = false;
 
+  // Imported associations on an unposed query must not be modified.
+  {
+    auto imported = std::make_shared<Reconstruction>(*reconstruction);
+    Track track;
+    track.AddElement(image_ids[2], 0);
+    const point3D_t imported_id = imported->AddPoint3D(points[0], track);
+    ASSERT_TRUE(imported->IsValid());
+    IncrementalMapper imported_mapper(cache);
+    imported_mapper.BeginReconstruction(imported);
+    EXPECT_FALSE(
+        imported_mapper.RegisterNextStructureLessImage(options, image_ids[2]));
+    EXPECT_FALSE(imported->Image(image_ids[2]).HasPose());
+    EXPECT_EQ(imported->NumRegFrames(), 2);
+    ASSERT_TRUE(imported->ExistsPoint3D(imported_id));
+    EXPECT_EQ(imported->Image(image_ids[2]).Point2D(0).point3D_id, imported_id);
+    imported_mapper.EndReconstruction(/*discard=*/false);
+  }
+
   // Keep the 2D-2D pose estimation inputs unchanged, but reject all
   // triangulations so pose refinement has no residuals and must fail.
   const Image& query = reconstruction->Image(image_ids[2]);
@@ -300,6 +318,12 @@ TEST(IncrementalMapper, StructureLessTriangulatesSmallAngles) {
   }
   EXPECT_FALSE(query.Point2D(kNumGoodPoints).HasPoint3D());
   EXPECT_FALSE(query.Point2D(kNumGoodPoints + 1).HasPoint3D());
+  // Re-registering a posed frame must not change its observations.
+  EXPECT_FALSE(mapper.RegisterNextStructureLessImage(options, image_ids[2]));
+  EXPECT_TRUE(query.HasPose());
+  EXPECT_EQ(mapper.NumTotalRegImages(), 3);
+  EXPECT_EQ(reconstruction->NumPoints3D(), kNumGoodPoints);
+  EXPECT_EQ(query.NumPoints3D(), kNumGoodPoints);
   mapper.EndReconstruction(/*discard=*/false);
 }
 
