@@ -730,6 +730,13 @@ bool IncrementalMapper::RegisterNextStructureLessImage(const Options& options,
   // leads to a significant speedup based on benchmarking.
   abs_pose_options.ransac_options.num_threads = options.num_threads;
 
+  const std::vector<double> original_camera_params = camera.params;
+  const std::optional<Rigid3d> original_sensor_from_rig =
+      image.IsRefInFrame() ? std::nullopt
+                           : std::make_optional(
+                                 image.FramePtr()->RigPtr()->SensorFromRig(
+                                     camera.SensorId()));
+
   BundleAdjustmentOptions abs_pose_refinement_options;
   if (abs_pose_refinement_options.ceres) {
     abs_pose_refinement_options.ceres->loss_function_type =
@@ -802,7 +809,6 @@ bool IncrementalMapper::RegisterNextStructureLessImage(const Options& options,
   image.FramePtr()->SetCamFromWorld(image.CameraId(), cam_from_world);
 
   obs_manager_->RegisterFrame(image.FrameId());
-  RegisterFrameEvent(image.FrameId());
 
   THROW_CHECK_EQ(point2D_idxs.size(), corrs.size());
   THROW_CHECK_EQ(point2D_idxs.size(), inlier_mask.size());
@@ -835,7 +841,6 @@ bool IncrementalMapper::RegisterNextStructureLessImage(const Options& options,
       if (corr_point2D.HasPoint3D()) {
         obs_manager_->AddObservation(corr_point2D.point3D_id,
                                      TrackElement(image_id, point2D_idx));
-        triangulator_->AddModifiedPoint3D(corr_point2D.point3D_id);
         continued_track = true;
         break;
       }
@@ -892,7 +897,6 @@ bool IncrementalMapper::RegisterNextStructureLessImage(const Options& options,
     }
 
     const point3D_t point3D_id = obs_manager_->AddPoint3D(tri_xyz, track);
-    triangulator_->AddModifiedPoint3D(point3D_id);
     abs_pose_refinement_config.AddVariablePoint(point3D_id);
   }
 
@@ -904,9 +908,29 @@ bool IncrementalMapper::RegisterNextStructureLessImage(const Options& options,
   const auto abs_pose_summary = abs_pose_refinement->Solve();
   if (!abs_pose_summary->IsSolutionUsable()) {
     VLOG(2) << "Absolute pose refinement failed";
+    // Release the solver's parameter references before rolling back its inputs.
+    abs_pose_refinement.reset();
+    // New points may include multiple previously registered images. Remove
+    // them entirely before deregistering the frame and its continued tracks.
+    for (const point3D_t point3D_id :
+         abs_pose_refinement_config.VariablePoints()) {
+      obs_manager_->DeletePoint3D(point3D_id);
+    }
+    obs_manager_->DeRegisterFrame(image.FrameId());
+    camera.params = original_camera_params;
+    if (original_sensor_from_rig.has_value()) {
+      image.FramePtr()->RigPtr()->SensorFromRig(camera.SensorId()) =
+          *original_sensor_from_rig;
+    }
     return false;
   }
 
+  RegisterFrameEvent(image.FrameId());
+  for (const Point2D& point2D : image.Points2D()) {
+    if (point2D.HasPoint3D()) {
+      triangulator_->AddModifiedPoint3D(point2D.point3D_id);
+    }
+  }
   return true;
 }
 

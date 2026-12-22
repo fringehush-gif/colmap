@@ -255,14 +255,39 @@ TEST(IncrementalMapper, StructureLessTriangulatesSmallAngles) {
   ASSERT_EQ(reconstruction->NumPoints3D(), 0);
   IncrementalMapper::Options options;
   options.num_threads = 1;
-  options.filter_min_tri_angle = 1.5;
   options.abs_pose_min_num_inliers = 15;
   options.abs_pose_refine_focal_length = false;
   options.abs_pose_refine_extra_params = false;
+
+  // Keep the 2D-2D pose estimation inputs unchanged, but reject all
+  // triangulations so pose refinement has no residuals and must fail.
+  const Image& query = reconstruction->Image(image_ids[2]);
+  std::array<point2D_t, 3> visible_correspondences;
+  for (size_t i = 0; i < image_ids.size(); ++i) {
+    visible_correspondences[i] =
+        mapper.ObservationManager().NumVisibleCorrespondences(image_ids[i]);
+  }
+  options.filter_min_tri_angle = 180.0;
+  SetPRNGSeed(0);
+  EXPECT_FALSE(mapper.RegisterNextStructureLessImage(options, image_ids[2]));
+  ASSERT_FALSE(query.HasPose());
+  EXPECT_EQ(reconstruction->NumRegFrames(), 2);
+  EXPECT_EQ(mapper.NumTotalRegImages(), 2);
+  EXPECT_EQ(reconstruction->NumPoints3D(), 0);
+  EXPECT_TRUE(mapper.GetModifiedPoints3D().empty());
+  EXPECT_EQ(reconstruction->Camera(camera.camera_id).params, camera.params);
+  for (size_t i = 0; i < image_ids.size(); ++i) {
+    EXPECT_EQ(mapper.ObservationManager().NumVisibleCorrespondences(image_ids[i]),
+              visible_correspondences[i]);
+  }
+
+  // The same image can be retried after failed refinement.
+  options.filter_min_tri_angle = 1.5;
   SetPRNGSeed(0);
   ASSERT_TRUE(mapper.RegisterNextStructureLessImage(options, image_ids[2]));
-  const Image& query = reconstruction->Image(image_ids[2]);
+  EXPECT_EQ(mapper.NumTotalRegImages(), 3);
   EXPECT_EQ(reconstruction->NumPoints3D(), kNumGoodPoints);
+  EXPECT_EQ(mapper.GetModifiedPoints3D().size(), kNumGoodPoints);
   EXPECT_LT((query.CamFromWorld().TgtOriginInSrc() -
              cams_from_world[2].TgtOriginInSrc())
                 .norm(),
