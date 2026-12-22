@@ -917,6 +917,13 @@ bool IncrementalMapper::RegisterNextStructureLessImage(const Options& options,
          abs_pose_refinement_config.VariablePoints()) {
       obs_manager_->DeletePoint3D(point3D_id);
     }
+    // Continued tracks can include a pre-existing singleton. Undo only the
+    // appended observations, without the normal short-track pruning policy.
+    for (point2D_t point2D_idx = 0; point2D_idx < num_points2D; ++point2D_idx) {
+      if (image.Point2D(point2D_idx).HasPoint3D()) {
+        obs_manager_->RemoveObservation(image_id, point2D_idx);
+      }
+    }
     obs_manager_->DeRegisterFrame(image.FrameId());
     camera.params = original_camera_params;
     if (original_sensor_from_rig.has_value()) {

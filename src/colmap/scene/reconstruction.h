@@ -150,6 +150,10 @@ class Reconstruction {
   // prior to calling this method.
   void DeleteObservation(image_t image_id, point2D_t point2D_idx);
 
+  // Remove one observation without pruning the point. Requires the track to
+  // retain at least one observation (e.g. to undo an appended observation).
+  void RemoveObservation(image_t image_id, point2D_t point2D_idx);
+
   // Delete all 2D points of all images and all 3D points.
   void DeleteAllPoints2DAndPoints3D();
 

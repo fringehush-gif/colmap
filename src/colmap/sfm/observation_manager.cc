@@ -290,8 +290,16 @@ void ObservationManager::DeleteObservation(const image_t image_id,
     return;
   }
 
+  RemoveObservation(image_id, point2D_idx);
+}
+
+void ObservationManager::RemoveObservation(const image_t image_id,
+                                           const point2D_t point2D_idx) {
+  const point3D_t point3D_id =
+      reconstruction_.Image(image_id).Point2D(point2D_idx).point3D_id;
+  THROW_CHECK_GT(reconstruction_.Point3D(point3D_id).track.Length(), 1);
   ResetTriObservations(image_id, point2D_idx, /*is_deleted_point3D=*/false);
-  reconstruction_.DeleteObservation(image_id, point2D_idx);
+  reconstruction_.RemoveObservation(image_id, point2D_idx);
 }
 
 point3D_t ObservationManager::MergePoints3D(const point3D_t point3D_id1,
