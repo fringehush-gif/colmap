@@ -1304,6 +1304,7 @@ __global__ void SweepFromTopToBottom(
 constexpr int kCooperativeBlockWidth = 8;
 constexpr int kCooperativeSampleBatchSize = 16;
 constexpr int kCooperativeNumCosts = 5;
+constexpr int kCooperativeNumGeomCosts = 3;
 
 struct CooperativeHypothesis {
   float depth;
@@ -1318,7 +1319,9 @@ struct CooperativeSweepData {
   float photo_costs[kCooperativeSampleBatchSize][kCooperativeNumCosts]
                    [kCooperativeBlockWidth];
   float geom_costs[kGeomConsistencyTerm ? kCooperativeSampleBatchSize : 1]
-                  [kCooperativeNumCosts][kCooperativeBlockWidth];
+                  [kGeomConsistencyTerm ? kCooperativeNumGeomCosts
+                                        : kCooperativeNumCosts]
+                  [kCooperativeBlockWidth];
   int winner[kCooperativeBlockWidth];
 };
 
@@ -1364,15 +1367,17 @@ __device__ inline void EvaluateCooperativeSample(
         i == 0 ? cost_map.Get(pcc_computer.row, pcc_computer.col, source)
                : pcc_computer.Compute();
     if constexpr (kGeomConsistencyTerm) {
-      data.geom_costs[slot][i][lane] =
-          ComputeGeomConsistencyCost(ref_camera,
-                                     poses_texture,
-                                     src_depth_maps_texture,
-                                     pcc_computer.row,
-                                     pcc_computer.col,
-                                     hypothesis.depth,
-                                     source,
-                                     geom_consistency_max_cost);
+      if (i < kCooperativeNumGeomCosts) {
+        data.geom_costs[slot][i][lane] =
+            ComputeGeomConsistencyCost(ref_camera,
+                                       poses_texture,
+                                       src_depth_maps_texture,
+                                       pcc_computer.row,
+                                       pcc_computer.col,
+                                       hypothesis.depth,
+                                       source,
+                                       geom_consistency_max_cost);
+      }
     }
   }
 }
@@ -1561,8 +1566,10 @@ __launch_bounds__(kCooperativeBlockWidth* kCooperativeSampleBatchSize)
           for (int i = 0; i < kCooperativeNumCosts; ++i) {
             costs[i] += data.photo_costs[slot][i][lane];
             if constexpr (kGeomConsistencyTerm) {
+              // The last two proposals reuse the depths of the first and third.
+              constexpr int kGeomCostIndex[] = {0, 1, 2, 0, 2};
               costs[i] += options.geom_consistency_regularizer *
-                          data.geom_costs[slot][i][lane];
+                          data.geom_costs[slot][kGeomCostIndex[i]][lane];
             }
           }
         }
