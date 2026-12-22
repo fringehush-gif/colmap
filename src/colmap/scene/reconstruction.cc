@@ -612,8 +612,15 @@ void Reconstruction::DeleteObservation(const image_t image_id,
     return;
   }
 
-  point3D.track.DeleteElement(image_id, point2D_idx);
+  RemoveObservation(image_id, point2D_idx);
+}
 
+void Reconstruction::RemoveObservation(const image_t image_id,
+                                       const point2D_t point2D_idx) {
+  class Image& image = Image(image_id);
+  struct Point3D& point3D = Point3D(image.Point2D(point2D_idx).point3D_id);
+  THROW_CHECK_GT(point3D.track.Length(), 1);
+  point3D.track.DeleteElement(image_id, point2D_idx);
   image.ResetPoint3DForPoint2D(point2D_idx);
 }
 

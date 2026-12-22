@@ -640,9 +640,19 @@ bool IncrementalMapper::RegisterNextStructureLessImage(const Options& options,
 
   THROW_CHECK(options.Check());
 
-  reg_stats_.num_structure_less_reg_trials[image_id] += 1;
-
   Image& image = reconstruction_->Image(image_id);
+  if (image.HasPose()) {
+    VLOG(2) << "Structure-less registration requires an unposed frame";
+    return false;
+  }
+  for (const data_t& data_id : image.FramePtr()->ImageIds()) {
+    if (reconstruction_->Image(data_id.id).NumPoints3D() != 0) {
+      VLOG(2) << "Structure-less registration requires a frame without "
+                 "3D observations";
+      return false;
+    }
+  }
+  reg_stats_.num_structure_less_reg_trials[image_id] += 1;
   Camera& camera = *image.CameraPtr();
 
   //////////////////////////////////////////////////////////////////////////////
@@ -730,6 +740,8 @@ bool IncrementalMapper::RegisterNextStructureLessImage(const Options& options,
   // leads to a significant speedup based on benchmarking.
   abs_pose_options.ransac_options.num_threads = options.num_threads;
 
+  const std::vector<double> original_camera_params = camera.params;
+
   BundleAdjustmentOptions abs_pose_refinement_options;
   if (abs_pose_refinement_options.ceres) {
     abs_pose_refinement_options.ceres->loss_function_type =
@@ -799,10 +811,15 @@ bool IncrementalMapper::RegisterNextStructureLessImage(const Options& options,
   VLOG(2) << "Continuing or triangulating tracks for " << num_inliers
           << " inlier 2D-2D correspondences";
 
+  const std::optional<Rigid3d> original_sensor_from_rig =
+      image.IsRefInFrame() ? std::nullopt
+                           : std::make_optional(
+                                 image.FramePtr()->RigPtr()->SensorFromRig(
+                                     camera.SensorId()));
+
   image.FramePtr()->SetCamFromWorld(image.CameraId(), cam_from_world);
 
   obs_manager_->RegisterFrame(image.FrameId());
-  RegisterFrameEvent(image.FrameId());
 
   THROW_CHECK_EQ(point2D_idxs.size(), corrs.size());
   THROW_CHECK_EQ(point2D_idxs.size(), inlier_mask.size());
@@ -835,7 +852,6 @@ bool IncrementalMapper::RegisterNextStructureLessImage(const Options& options,
       if (corr_point2D.HasPoint3D()) {
         obs_manager_->AddObservation(corr_point2D.point3D_id,
                                      TrackElement(image_id, point2D_idx));
-        triangulator_->AddModifiedPoint3D(corr_point2D.point3D_id);
         continued_track = true;
         break;
       }
@@ -892,7 +908,6 @@ bool IncrementalMapper::RegisterNextStructureLessImage(const Options& options,
     }
 
     const point3D_t point3D_id = obs_manager_->AddPoint3D(tri_xyz, track);
-    triangulator_->AddModifiedPoint3D(point3D_id);
     abs_pose_refinement_config.AddVariablePoint(point3D_id);
   }
 
@@ -904,9 +919,36 @@ bool IncrementalMapper::RegisterNextStructureLessImage(const Options& options,
   const auto abs_pose_summary = abs_pose_refinement->Solve();
   if (!abs_pose_summary->IsSolutionUsable()) {
     VLOG(2) << "Absolute pose refinement failed";
+    // Release the solver's parameter references before rolling back its inputs.
+    abs_pose_refinement.reset();
+    // New points may include multiple previously registered images. Remove
+    // them entirely before deregistering the frame and its continued tracks.
+    for (const point3D_t point3D_id :
+         abs_pose_refinement_config.VariablePoints()) {
+      obs_manager_->DeletePoint3D(point3D_id);
+    }
+    // Continued tracks can include a pre-existing singleton. Undo only the
+    // appended observations, without the normal short-track pruning policy.
+    for (point2D_t point2D_idx = 0; point2D_idx < num_points2D; ++point2D_idx) {
+      if (image.Point2D(point2D_idx).HasPoint3D()) {
+        obs_manager_->RemoveObservation(image_id, point2D_idx);
+      }
+    }
+    obs_manager_->DeRegisterFrame(image.FrameId());
+    camera.params = original_camera_params;
+    if (original_sensor_from_rig.has_value()) {
+      image.FramePtr()->RigPtr()->SensorFromRig(camera.SensorId()) =
+          *original_sensor_from_rig;
+    }
     return false;
   }
 
+  RegisterFrameEvent(image.FrameId());
+  for (const Point2D& point2D : image.Points2D()) {
+    if (point2D.HasPoint3D()) {
+      triangulator_->AddModifiedPoint3D(point2D.point3D_id);
+    }
+  }
   return true;
 }
 

@@ -32,6 +32,49 @@ void GenerateReconstruction(const image_t num_images,
   }
 }
 
+TEST(ObservationManager, RemoveObservationPreservesSingleton) {
+  Reconstruction reconstruction;
+  GenerateReconstruction(2, reconstruction);
+  auto graph = std::make_shared<CorrespondenceGraph>();
+  graph->AddImage(1, 10);
+  graph->AddImage(2, 10);
+  TwoViewGeometry geometry;
+  geometry.inlier_matches = {{0, 0}};
+  graph->AddTwoViewGeometry(1, 2, geometry);
+  graph->Finalize();
+  Track track;
+  track.AddElement(1, 0);
+  const point3D_t point3D_id =
+      reconstruction.AddPoint3D(Eigen::Vector3d(0, 0, 1), track);
+  ObservationManager obs_manager(reconstruction, graph);
+  const image_pair_t pair_id = ImagePairToPairId(1, 2);
+  const size_t initial_visibility_score = obs_manager.Point3DVisibilityScore(2);
+  EXPECT_EQ(obs_manager.NumVisiblePoints3D(1), 0);
+  EXPECT_EQ(obs_manager.NumVisiblePoints3D(2), 1);
+  obs_manager.AddObservation(point3D_id, TrackElement(2, 0));
+  EXPECT_EQ(obs_manager.ImagePairs().at(pair_id).num_tri_corrs, 1);
+  EXPECT_EQ(obs_manager.NumVisiblePoints3D(1), 1);
+
+  obs_manager.RemoveObservation(2, 0);
+  ASSERT_TRUE(reconstruction.ExistsPoint3D(point3D_id));
+  EXPECT_EQ(reconstruction.Point3D(point3D_id).track.Length(), 1);
+  EXPECT_EQ(reconstruction.Image(1).Point2D(0).point3D_id, point3D_id);
+  EXPECT_FALSE(reconstruction.Image(2).Point2D(0).HasPoint3D());
+  EXPECT_EQ(obs_manager.ImagePairs().at(pair_id).num_tri_corrs, 0);
+  EXPECT_EQ(obs_manager.NumVisiblePoints3D(1), 0);
+  EXPECT_EQ(obs_manager.NumVisiblePoints3D(2), 1);
+  EXPECT_EQ(obs_manager.Point3DVisibilityScore(2), initial_visibility_score);
+  EXPECT_ANY_THROW(obs_manager.RemoveObservation(1, 0));
+  EXPECT_TRUE(reconstruction.ExistsPoint3D(point3D_id));
+  EXPECT_EQ(obs_manager.NumVisiblePoints3D(2), 1);
+
+  // Ordinary deletion must retain its short-track pruning behavior.
+  obs_manager.AddObservation(point3D_id, TrackElement(2, 0));
+  obs_manager.DeleteObservation(2, 0);
+  EXPECT_FALSE(reconstruction.ExistsPoint3D(point3D_id));
+  EXPECT_EQ(obs_manager.NumVisiblePoints3D(2), 0);
+}
+
 TEST(ObservationManager, Print) {
   Reconstruction reconstruction;
   GenerateReconstruction(2, reconstruction);

@@ -64,6 +64,10 @@ class ObservationManager {
   // prior to calling this method.
   void DeleteObservation(image_t image_id, point2D_t point2D_idx);
 
+  // Remove one observation while retaining the point and its remaining track.
+  // Requires the track to retain at least one observation.
+  void RemoveObservation(image_t image_id, point2D_t point2D_idx);
+
   point3D_t MergePoints3D(point3D_t point3D_id1, point3D_t point3D_id2);
 
   // Filter 3D points with large reprojection error, negative depth, or
