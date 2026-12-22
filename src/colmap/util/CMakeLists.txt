@@ -25,7 +25,7 @@ COLMAP_ADD_LIBRARY(
         timer.h timer.cc
         timestamp.h
         types.h
-        version.h version.cc
+        version.h "${CMAKE_CURRENT_BINARY_DIR}/version.cc"
     PUBLIC_LINK_LIBS
         Eigen3::Eigen
         glog::glog
