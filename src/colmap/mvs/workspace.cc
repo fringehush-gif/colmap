@@ -167,6 +167,10 @@ CachedWorkspace::GetCachedImageWithBitmap(const int image_idx) {
   {
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
     cached_image = cache_.Get(image_idx);
+    // Loaded components are immutable and published under cache_mutex_.
+    if (cached_image->bitmap) {
+      return cached_image;
+    }
   }
   std::lock_guard<std::mutex> lock(cached_image->mutex);
   if (!cached_image->bitmap) {
@@ -177,9 +181,9 @@ CachedWorkspace::GetCachedImageWithBitmap(const int image_idx) {
       bitmap->Rescale(model_.images.at(image_idx).GetWidth(),
                       model_.images.at(image_idx).GetHeight());
     }
+    std::lock_guard<std::mutex> cache_lock(cache_mutex_);
     cached_image->bitmap = std::move(bitmap);
     cached_image->num_bytes += cached_image->bitmap->NumBytes();
-    std::lock_guard<std::mutex> cache_lock(cache_mutex_);
     // The image may have been evicted and replaced while it was loading.
     cache_.UpdateNumBytes(image_idx, cached_image);
   }
@@ -202,6 +206,9 @@ CachedWorkspace::GetCachedImageWithDepthMap(const int image_idx) {
   {
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
     cached_image = cache_.Get(image_idx);
+    if (cached_image->depth_map) {
+      return cached_image;
+    }
   }
   std::lock_guard<std::mutex> lock(cached_image->mutex);
   if (!cached_image->depth_map) {
@@ -211,9 +218,9 @@ CachedWorkspace::GetCachedImageWithDepthMap(const int image_idx) {
       depth_map->Downsize(model_.images.at(image_idx).GetWidth(),
                           model_.images.at(image_idx).GetHeight());
     }
+    std::lock_guard<std::mutex> cache_lock(cache_mutex_);
     cached_image->depth_map = std::move(depth_map);
     cached_image->num_bytes += cached_image->depth_map->GetNumBytes();
-    std::lock_guard<std::mutex> cache_lock(cache_mutex_);
     // The image may have been evicted and replaced while it was loading.
     cache_.UpdateNumBytes(image_idx, cached_image);
   }
@@ -236,6 +243,9 @@ CachedWorkspace::GetCachedImageWithNormalMap(const int image_idx) {
   {
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);
     cached_image = cache_.Get(image_idx);
+    if (cached_image->normal_map) {
+      return cached_image;
+    }
   }
   std::lock_guard<std::mutex> lock(cached_image->mutex);
   if (!cached_image->normal_map) {
@@ -245,9 +255,9 @@ CachedWorkspace::GetCachedImageWithNormalMap(const int image_idx) {
       normal_map->Downsize(model_.images.at(image_idx).GetWidth(),
                            model_.images.at(image_idx).GetHeight());
     }
+    std::lock_guard<std::mutex> cache_lock(cache_mutex_);
     cached_image->normal_map = std::move(normal_map);
     cached_image->num_bytes += cached_image->normal_map->GetNumBytes();
-    std::lock_guard<std::mutex> cache_lock(cache_mutex_);
     // The image may have been evicted and replaced while it was loading.
     cache_.UpdateNumBytes(image_idx, cached_image);
   }
