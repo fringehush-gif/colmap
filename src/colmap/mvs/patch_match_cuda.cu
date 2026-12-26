@@ -1398,15 +1398,15 @@ size_t CheckpointScratchHeight(const PatchMatchOptions& options,
     return 0;
   }
   const size_t max_size = std::numeric_limits<size_t>::max();
-  if (width > max_size / sizeof(float)) {
+  if (std::max(width, height) >
+      static_cast<size_t>(std::numeric_limits<int>::max()) / sizeof(float)) {
     return 0;
   }
   const size_t dense_pitch = width * sizeof(float);
-  if (cost_map.GetPitch() != dense_pitch ||
-      previous_probabilities.GetPitch() != dense_pitch) {
-    return 0;
-  }
-  if (height > max_size - height / 8 || sources > max_size / height) {
+  // Checkpointing uses a dense prefix of each allocation in both orientations.
+  if (cost_map.GetPitch() < dense_pitch ||
+      previous_probabilities.GetPitch() < dense_pitch ||
+      sources > max_size / dense_pitch / height) {
     return 0;
   }
   // Keep the existing small-source budget, or admit up to a quarter of the
@@ -1882,6 +1882,14 @@ NormalMap PatchMatchCuda::GetNormalMap() const {
 
 Mat<float> PatchMatchCuda::GetSelProbMap() const {
   THROW_CHECK(prev_sel_prob_map_ != nullptr);
+  if (UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size())) {
+    Mat<float> result(ref_width_, ref_height_, problem_.src_image_idxs.size());
+    CUDA_SAFE_CALL(cudaMemcpy(result.GetPtr(),
+                              prev_sel_prob_map_->GetPtr(),
+                              result.GetData().size() * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+    return result;
+  }
   return prev_sel_prob_map_->CopyToMat();
 }
 
@@ -1919,11 +1927,23 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
   CudaTimer total_timer;
   CudaTimer init_timer;
 
+#ifdef COLMAP_HIP_ENABLED
+  constexpr bool kCooperative = false;
+#else
+  constexpr bool kCooperative = kWindowSize == 11 && kWindowStep == 1;
+#endif
+
+  const bool checkpoint =
+      kCooperative &&
+      UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size());
+
   ComputeCudaConfig();
   ComputeInitialCost<kWindowSize, kWindowStep>
       <<<sweep_grid_size_, sweep_block_size_>>>(
           RefCamera(ref_K_host_[0], ref_inv_K_host_[0]),
-          cost_map_->View(),
+          checkpoint
+              ? CheckpointVolumeView(*cost_map_, ref_width_, ref_height_)
+              : cost_map_->View(),
           depth_map_->View(),
           normal_map_->View(),
           ref_image_texture_->GetObj(),
@@ -1958,16 +1978,6 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
   sweep_options.filter_min_num_consistent = options_.filter_min_num_consistent;
   sweep_options.filter_geom_consistency_max_cost =
       options_.filter_geom_consistency_max_cost;
-
-#ifdef COLMAP_HIP_ENABLED
-  constexpr bool kCooperative = false;
-#else
-  constexpr bool kCooperative = kWindowSize == 11 && kWindowStep == 1;
-#endif
-
-  const bool checkpoint =
-      kCooperative &&
-      UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size());
 
   for (int iter = 0; iter < options_.num_iterations; ++iter) {
     CudaTimer iter_timer;
@@ -2395,7 +2405,6 @@ void PatchMatchCuda::InitWorkspaceMemory() {
   const size_t sources = problem_.src_image_idxs.size();
   prev_sel_prob_map_ =
       std::make_unique<GpuMat<float>>(ref_width_, ref_height_, sources);
-  prev_sel_prob_map_->FillWithScalar(0.5f);
   cost_map_ = std::make_unique<GpuMat<float>>(ref_width_, ref_height_, sources);
 
   // The checkpoint path uses the raw scratch allocation as a dense plane.
@@ -2414,6 +2423,16 @@ void PatchMatchCuda::InitWorkspaceMemory() {
   consistency_mask_ = std::make_unique<GpuMat<uint8_t>>(0, 0, 0);
 
   ComputeCudaConfig();
+
+  if (scratch_height == 0) {
+    prev_sel_prob_map_->FillWithScalar(0.5f);
+  } else {
+    internal::FillWithScalarKernel<float>
+        <<<elem_wise_grid_size_, elem_wise_block_size_>>>(
+            CheckpointVolumeView(*prev_sel_prob_map_, ref_width_, ref_height_),
+            0.5f);
+    CUDA_SYNC_AND_CHECK();
+  }
 
   if (options_.geom_consistency) {
     const NormalMap& init_normal_map =
