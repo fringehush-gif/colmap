@@ -10,6 +10,7 @@
 #include "colmap/util/types.h"
 
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 
@@ -43,6 +44,12 @@ class Workspace {
 
   // Do nothing when we use a cache. Data is loaded as needed.
   virtual void Load(const std::vector<std::string>& image_names);
+
+  // Called on the loader thread after all three inputs are available.
+  // Distinct image IDs may run concurrently. All callbacks finish before
+  // return.
+  void LoadEager(const std::vector<std::string>& image_names,
+                 const std::function<void(int)>& on_loaded);
 
   inline const Options& GetOptions() const { return options_; }
 

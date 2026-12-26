@@ -11,6 +11,9 @@
 #include "colmap/util/threading.h"
 #include "colmap/util/timer.h"
 
+#include <algorithm>
+#include <bitset>
+#include <cstdint>
 #include <fstream>
 #include <iterator>
 
@@ -48,8 +51,80 @@ int FindNextImage(const std::vector<std::vector<int>>& overlapping_images,
 
 }  // namespace internal
 
+namespace {
+
+// Fuse rejects depth <= 0 before looking at the normal or color. For heavily
+// filtered, aligned grids, keep the exact samples it can reach. Each block
+// indexes 32 consecutive pixels into the dense list of surviving samples.
+struct PackedImage {
+  struct Block {
+    uint32_t offset;
+    uint32_t bits;
+  };
+  struct Sample {
+    float depth;
+    Eigen::Vector3f normal;
+    BitmapColor<uint8_t> color;
+  };
+  std::vector<Block> blocks;
+  std::vector<Sample> samples;
+
+  bool Pack(const DepthMap& depth, const NormalMap& normal, const Bitmap& rgb) {
+    const size_t w = depth.GetWidth();
+    const size_t h = depth.GetHeight();
+    const auto& d = depth.GetData();
+    // Unit bitmap scale and exact integer coordinates for nearest sampling.
+    if (!rgb.IsRGB() || depth.GetDepth() != 1 || normal.GetDepth() != 3 ||
+        w != normal.GetWidth() || h != normal.GetHeight() ||
+        w != static_cast<size_t>(rgb.Width()) ||
+        h != static_cast<size_t>(rgb.Height()) || w > (1u << 24) ||
+        h > (1u << 24) || d.size() > UINT32_MAX) {
+      return false;
+    }
+    // Match the rejection predicate exactly, including for NaN.
+    const size_t count =
+        std::count_if(d.begin(), d.end(), [](float z) { return !(z <= 0.0f); });
+    // Leave denser inputs alone. Conversion temporarily owns both layouts.
+    if (d.empty() || count > d.size() / 2) {
+      return false;
+    }
+
+    samples.reserve(count);
+    blocks.reserve((d.size() - 1) / 32 + 1);
+    const auto& n = normal.GetData();
+    const auto& colors = rgb.RowMajorData();
+    for (size_t i = 0; i < d.size(); ++i) {
+      if (i % 32 == 0) {
+        blocks.push_back({static_cast<uint32_t>(samples.size()), 0});
+      }
+      if (d[i] <= 0.0f) {
+        continue;
+      }
+      blocks.back().bits |= uint32_t{1} << (i % 32);
+      samples.push_back(
+          {d[i],
+           {n[i], n[i + d.size()], n[i + 2 * d.size()]},
+           {colors[3 * i], colors[3 * i + 1], colors[3 * i + 2]}});
+    }
+    return true;
+  }
+
+  const Sample* Get(size_t i) const {
+    const Block& block = blocks[i / 32];
+    const uint32_t bit = uint32_t{1} << (i % 32);
+    if (!(block.bits & bit)) {
+      return nullptr;
+    }
+    const size_t preceding = std::bitset<32>(block.bits & (bit - 1)).count();
+    return &samples[block.offset + preceding];
+  }
+};
+
+}  // namespace
+
 // Scratch belongs to one row task and retains capacity only within that task.
 struct StereoFusion::FusionBuffers {
+  const PackedImage* packed = nullptr;
   void Clear() {
     fusion_queue.clear();
     fused_point_x.clear();
@@ -162,13 +237,26 @@ void StereoFusion::Run() {
 
   const auto image_names = ReadTextFileLines(
       workspace_path_ / workspace_options.stereo_folder / "fusion.cfg");
+  std::vector<PackedImage> packed;
   int num_threads = 1;
   if (options_.use_cache) {
     workspace_ = std::make_unique<CachedWorkspace>(workspace_options);
   } else {
     workspace_ = std::make_unique<Workspace>(workspace_options);
-    workspace_->Load(image_names);
     num_threads = GetEffectiveNumThreads(options_.num_threads);
+    // Packing briefly holds both layouts. Skip it for a single loader batch.
+    if (image_names.size() / 2 < static_cast<size_t>(num_threads)) {
+      workspace_->Load(image_names);
+    } else {
+      packed.resize(workspace_->GetModel().images.size());
+      workspace_->LoadEager(image_names, [&](int i) {
+        if (packed[i].Pack(workspace_->GetDepthMap(i),
+                           workspace_->GetNormalMap(i),
+                           workspace_->GetBitmap(i))) {
+          workspace_->ReleaseEagerImageInputs(i);
+        }
+      });
+    }
   }
 
   if (CheckIfStopped()) {
@@ -214,18 +302,22 @@ void StereoFusion::Run() {
     }
 
     const auto& image = model.images.at(image_idx);
-    const auto& depth_map = workspace_->GetDepthMap(image_idx);
+    const bool is_packed = !packed.empty() && !packed[image_idx].blocks.empty();
+    const auto* depth_map =
+        is_packed ? nullptr : &workspace_->GetDepthMap(image_idx);
+    const size_t width = is_packed ? image.GetWidth() : depth_map->GetWidth();
+    const size_t height =
+        is_packed ? image.GetHeight() : depth_map->GetHeight();
 
     used_images_.at(image_idx) = true;
 
-    InitFusedPixelMask(image_idx, depth_map.GetWidth(), depth_map.GetHeight());
+    InitFusedPixelMask(image_idx, width, height);
 
-    depth_map_sizes_.at(image_idx) =
-        std::make_pair(depth_map.GetWidth(), depth_map.GetHeight());
+    depth_map_sizes_.at(image_idx) = std::make_pair(width, height);
 
-    bitmap_scales_.at(image_idx) = std::make_pair(
-        static_cast<float>(depth_map.GetWidth()) / image.GetWidth(),
-        static_cast<float>(depth_map.GetHeight()) / image.GetHeight());
+    bitmap_scales_.at(image_idx) =
+        std::make_pair(static_cast<float>(width) / image.GetWidth(),
+                       static_cast<float>(height) / image.GetHeight());
 
     Eigen::Matrix<float, 3, 3, Eigen::RowMajor> K =
         Eigen::Map<const Eigen::Matrix<float, 3, 3, Eigen::RowMajor>>(
@@ -260,6 +352,7 @@ void StereoFusion::Run() {
                                     const int image_idx) {
     const auto& fused_pixel_mask = fused_pixel_masks_[image_idx];
     FusionBuffers buffers;
+    buffers.packed = packed.empty() ? nullptr : packed.data();
     const int row_end = std::min(height, row_start + kRowStride);
     const int thread_id = thread_pool.GetThreadIndex();
     for (int row = row_start; row < row_end; ++row) {
@@ -304,7 +397,11 @@ void StereoFusion::Run() {
     fused_images_.at(image_idx) = true;
     if (!options_.use_cache && used_images_.at(image_idx)) {
       // Row tasks have joined, and later traversal skips fused images.
-      workspace_->ReleaseEagerImageInputs(image_idx);
+      if (!packed.empty() && !packed[image_idx].blocks.empty()) {
+        packed[image_idx] = {};
+      } else {
+        workspace_->ReleaseEagerImageInputs(image_idx);
+      }
     }
 
     total_fused_points = 0;
@@ -316,6 +413,7 @@ void StereoFusion::Run() {
   }
 
   // Row tasks have joined and the gather only reads worker outputs.
+  packed.clear();
   workspace_.reset();
 
   fused_points_.reserve(total_fused_points);
@@ -417,15 +515,23 @@ void StereoFusion::Fuse(const int thread_id,
 
     // Check if pixel already fused.
     const int width = depth_map_sizes_.at(image_idx).first;
-    auto& fused_pixel = fused_pixel_masks_.at(
-        image_idx)[static_cast<size_t>(row) * width + col];
+    const size_t pixel = static_cast<size_t>(row) * width + col;
+    auto& fused_pixel = fused_pixel_masks_.at(image_idx)[pixel];
     // The flag carries only its own value; it does not publish point data.
     if (fused_pixel.load(std::memory_order_relaxed) > 0) {
       continue;
     }
 
-    const auto& depth_map = workspace_->GetDepthMap(image_idx);
-    const float depth = depth_map.Get(row, col);
+    const PackedImage::Sample* sample = nullptr;
+    if (buffers.packed && !buffers.packed[image_idx].blocks.empty()) {
+      sample = buffers.packed[image_idx].Get(pixel);
+      if (!sample) {
+        continue;
+      }
+    }
+    const float depth = sample
+                            ? sample->depth
+                            : workspace_->GetDepthMap(image_idx).Get(row, col);
 
     // Pixels with negative depth are filtered.
     if (depth <= 0.0f) {
@@ -455,11 +561,15 @@ void StereoFusion::Fuse(const int thread_id,
     }
 
     // Determine normal direction in global reference frame.
-    const auto& normal_map = workspace_->GetNormalMap(image_idx);
-    const Eigen::Vector3f normal =
-        inv_R_.at(image_idx) * Eigen::Vector3f(normal_map.Get(row, col, 0),
-                                               normal_map.Get(row, col, 1),
-                                               normal_map.Get(row, col, 2));
+    Eigen::Vector3f local_normal;
+    if (sample) {
+      local_normal = sample->normal;
+    } else {
+      const auto& map = workspace_->GetNormalMap(image_idx);
+      local_normal = {
+          map.Get(row, col, 0), map.Get(row, col, 1), map.Get(row, col, 2)};
+    }
+    const Eigen::Vector3f normal = inv_R_.at(image_idx) * local_normal;
 
     // Check for consistent normal direction with reference normal.
     if (traversal_depth > 0) {
@@ -477,10 +587,11 @@ void StereoFusion::Fuse(const int thread_id,
     // Read the color of the pixel.
     const auto& bitmap_scale = bitmap_scales_.at(image_idx);
     const auto color =
-        workspace_->GetBitmap(image_idx)
-            .InterpolateNearestNeighbor(col / bitmap_scale.first,
-                                        row / bitmap_scale.second)
-            .value_or(BitmapColor<uint8_t>(0));
+        sample ? sample->color
+               : workspace_->GetBitmap(image_idx)
+                     .InterpolateNearestNeighbor(col / bitmap_scale.first,
+                                                 row / bitmap_scale.second)
+                     .value_or(BitmapColor<uint8_t>(0));
 
     // Another traversal may have claimed this pixel during the checks above.
     if (fused_pixel.exchange(1, std::memory_order_relaxed) != 0) {

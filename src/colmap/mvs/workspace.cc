@@ -3,6 +3,7 @@
 #include "colmap/mvs/workspace.h"
 
 #include "colmap/util/file.h"
+#include "colmap/util/hash_containers.h"
 #include "colmap/util/threading.h"
 
 #include <fstream>
@@ -33,6 +34,11 @@ std::string Workspace::GetFileName(const int image_idx) const {
 }
 
 void Workspace::Load(const std::vector<std::string>& image_names) {
+  LoadEager(image_names, {});
+}
+
+void Workspace::LoadEager(const std::vector<std::string>& image_names,
+                          const std::function<void(int)>& on_loaded) {
   const size_t num_images = model_.images.size();
   bitmaps_.resize(num_images);
   depth_maps_.resize(num_images);
@@ -67,6 +73,9 @@ void Workspace::Load(const std::vector<std::string>& image_names) {
       normal_map->Downsize(width, height);
     }
     normal_maps_[image_idx] = std::move(normal_map);
+    if (on_loaded) {
+      on_loaded(image_idx);
+    }
   };
 
   const int num_threads = GetEffectiveNumThreads(options_.num_threads);
@@ -76,14 +85,18 @@ void Workspace::Load(const std::vector<std::string>& image_names) {
 
   LOG(INFO) << StringPrintf("Loading workspace data with %d threads...",
                             num_threads);
-  for (size_t i = 0; i < image_names.size(); ++i) {
-    const int image_idx = model_.GetImageIdx(image_names[i]);
+  FlatHashSet<int> loaded;
+  for (const auto& name : image_names) {
+    const int image_idx = model_.GetImageIdx(name);
+    // Never let duplicate names schedule concurrent writes to the same inputs.
+    if (!loaded.insert(image_idx).second) {
+      continue;
+    }
     if (HasBitmap(image_idx) && HasDepthMap(image_idx)) {
       thread_pool.AddTask(LoadWorkspaceData, image_idx);
     } else {
       LOG(WARNING) << StringPrintf(
-          "Ignoring image %s, because input does not exist.",
-          image_names[i].c_str());
+          "Ignoring image %s, because input does not exist.", name.c_str());
     }
   }
   thread_pool.Wait();

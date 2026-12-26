@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <iterator>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -76,12 +77,34 @@ TEST(StereoFusion, ParallelTraversalsShareTargetPixels) {
   options.num_threads = 4;
   options.min_num_pixels = 2;
   options.max_num_pixels = 2;
-  StereoFusion fusion(options, dir, "COLMAP", "", "geometric");
-  fusion.Run();
+  auto check = [&]() {
+    StereoFusion fusion(options, dir, "COLMAP", "", "geometric");
+    fusion.Run();
 
-  // Each point needs one pixel from each view. Only the last target
-  // column is unreachable, and no target pixel can support two points.
-  EXPECT_EQ(fusion.GetFusedPoints().size(), (kWidth - 1) * kTargetHeight);
+    // Each point needs one pixel from each view. Only the last target
+    // column is unreachable, and no target pixel can support two points.
+    EXPECT_EQ(fusion.GetFusedPoints().size(), (kWidth - 1) * kTargetHeight);
+  };
+  check();
+
+  // Repeat with a full grid and sparse target. The duplicate names exercise
+  // loader deduplication and reach the eager packing threshold for four workers.
+  std::ofstream repeated(dir / "stereo" / "fusion.cfg", std::ios::app);
+  for (int i = 0; i < 3; ++i) {
+    repeated << "0.png\n1.png\n";
+  }
+  repeated.close();
+  Mat<float> depths(kWidth, kHeight, 1);
+  depths.Fill(-1.0f);
+  std::fill_n(depths.GetPtr(), kWidth * kTargetHeight, 1.0f);
+  depths.Write(dir / "stereo" / "depth_maps" / "1.png.geometric.bin");
+  Mat<float> normals(kWidth, kHeight, 3);
+  normals.Fill(0.0f);
+  std::fill_n(normals.GetPtr() + 2 * kWidth * kHeight,
+              kWidth * kTargetHeight,
+              1.0f);
+  normals.Write(dir / "stereo" / "normal_maps" / "1.png.geometric.bin");
+  check();
 }
 
 TEST(StereoFusion, Integration) {
@@ -200,6 +223,55 @@ TEST(StereoFusion, Integration) {
     EXPECT_EQ(partial.GetFusedPoints().size(), num_pixels);
     EXPECT_EQ(partial.GetFusedPointsVisibility(),
               std::vector<std::vector<int>>(num_pixels, std::vector<int>{0}));
+  }
+
+  // Exercise sparse, dense and empty inputs, including a partial final block.
+  const auto dir = temp_dir / "stereo";
+  const auto name = image_names[0] + ".geometric.bin";
+  const auto bitmap_path = temp_dir / "images" / image_names[0];
+  Bitmap bitmap;
+  ASSERT_TRUE(bitmap.Read(bitmap_path, true));
+  ASSERT_TRUE(bitmap.SetPixel(1, 0, BitmapColor<uint8_t>(17, 83, 201)));
+  ASSERT_TRUE(bitmap.Write(bitmap_path));
+  Mat<float> normals(bitmap.Width(), bitmap.Height(), 3);
+  normals.Read(dir / "normal_maps" / name);
+  normals.GetPtr()[1] = 0.6f;
+  normals.GetPtr()[2 * num_pixels + 1] = 0.8f;
+  normals.Write(dir / "normal_maps" / name);
+  for (const size_t live : {size_t{0}, num_pixels / 2, num_pixels / 2 + 1}) {
+    Mat<float> depth(synthetic_dataset_options.camera_width,
+                     synthetic_dataset_options.camera_height,
+                     1);
+    depth.Fill(-1.0f);
+    for (size_t i = 0; i < std::min(live, num_pixels / 2); ++i) {
+      depth.GetPtr()[2 * i + 1] = 5.0f;
+    }
+    if (live > num_pixels / 2) {
+      depth.GetPtr()[0] = 5.0f;
+    }
+    depth.Write(dir / "depth_maps" / name);
+
+    auto run = [&](bool cached) {
+      options.use_cache = cached;
+      StereoFusion f(options, temp_dir, "COLMAP", "", "geometric");
+      f.Run();
+      EXPECT_EQ(f.GetFusedPoints().size(), num_pixels + live);
+      const auto ply = temp_dir / (cached ? "cached.ply" : "eager.ply");
+      WriteBinaryPlyPoints(ply.string(), f.GetFusedPoints());
+      WritePointsVisibility(ply.string() + ".vis",
+                            f.GetFusedPointsVisibility());
+    };
+    run(true);
+    run(false);
+    for (const char* suffix : {".ply", ".ply.vis"}) {
+      auto read = [&](const std::string& prefix) {
+        std::ifstream file(temp_dir / (prefix + suffix), std::ios::binary);
+        EXPECT_TRUE(file);
+        return std::string(std::istreambuf_iterator<char>(file),
+                           std::istreambuf_iterator<char>());
+      };
+      EXPECT_EQ(read("cached"), read("eager"));
+    }
   }
 }
 
