@@ -108,6 +108,16 @@ const NormalMap& Workspace::GetNormalMap(const int image_idx) {
   return *THROW_CHECK_NOTNULL(normal_maps_.at(image_idx));
 }
 
+NormalMap Workspace::ReadNormalMap(const int image_idx) const {
+  NormalMap normal_map;
+  normal_map.Read(GetNormalMapPath(image_idx));
+  if (options_.max_image_size > 0) {
+    normal_map.Downsize(model_.images.at(image_idx).GetWidth(),
+                        model_.images.at(image_idx).GetHeight());
+  }
+  return normal_map;
+}
+
 std::filesystem::path Workspace::GetBitmapPath(const int image_idx) const {
   return model_.images.at(image_idx).GetPath();
 }
@@ -239,12 +249,7 @@ CachedWorkspace::GetCachedImageWithNormalMap(const int image_idx) {
   }
   std::lock_guard<std::mutex> lock(cached_image->mutex);
   if (!cached_image->normal_map) {
-    auto normal_map = std::make_unique<NormalMap>();
-    normal_map->Read(GetNormalMapPath(image_idx));
-    if (options_.max_image_size > 0) {
-      normal_map->Downsize(model_.images.at(image_idx).GetWidth(),
-                           model_.images.at(image_idx).GetHeight());
-    }
+    auto normal_map = std::make_unique<NormalMap>(ReadNormalMap(image_idx));
     cached_image->normal_map = std::move(normal_map);
     cached_image->num_bytes += cached_image->normal_map->GetNumBytes();
     std::lock_guard<std::mutex> cache_lock(cache_mutex_);

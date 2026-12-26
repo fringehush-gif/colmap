@@ -106,6 +106,35 @@ TEST_F(WorkspaceTest, CacheHandlesSurviveReplacement) {
   EXPECT_FLOAT_EQ(normal->Get(0, 0, 0), 1.0f);
 }
 
+TEST_F(WorkspaceTest, DirectNormalReadDoesNotPopulateCache) {
+  Workspace::Options options = GetOptions();
+  options.max_image_size = 4;
+  CachedWorkspace workspace(options);
+  const NormalMap direct = workspace.ReadNormalMap(0);
+  EXPECT_EQ(direct.GetWidth(), 4);
+  EXPECT_EQ(direct.GetHeight(), 2);
+
+  // A changed file must be read by the cache after an uncached read.
+  NormalMap changed(10, 5);
+  changed.Fill(0.0f);
+  for (size_t y = 0; y < 5; ++y) {
+    for (size_t x = 0; x < 10; ++x) changed.Set(y, x, 2, -1.0f);
+  }
+  changed.Write(workspace.GetNormalMapPath(0));
+  const auto& cached = workspace.GetNormalMap(0);
+  EXPECT_NE(direct.GetData(), cached.GetData());
+  const NormalMap updated = workspace.ReadNormalMap(0);
+  EXPECT_EQ(updated.GetWidth(), cached.GetWidth());
+  EXPECT_EQ(updated.GetHeight(), cached.GetHeight());
+  EXPECT_EQ(updated.GetData(), cached.GetData());
+
+  NormalMap original(10, 5);
+  original.Fill(1.0f);
+  original.Write(workspace.GetNormalMapPath(0));
+  EXPECT_EQ(workspace.ReadNormalMap(0).GetData(), direct.GetData());
+  EXPECT_EQ(workspace.GetNormalMap(0).GetData(), updated.GetData());
+}
+
 TEST_P(ParameterizedWorkspaceTests, GetData) {
   auto workspace = GetParam()(GetOptions());
   const auto& model = workspace->GetModel();
