@@ -23,6 +23,9 @@ class CudaArrayLayeredTexture {
       const size_t depth,
       const T* data);
 
+  // Synchronously upload one tightly packed, full-size layer.
+  void CopyHostLayer(size_t layer, const T* data);
+
   cudaTextureObject_t GetObj() const;
 
   size_t GetWidth() const;
@@ -95,6 +98,20 @@ CudaArrayLayeredTexture<T>::FromHostArray(const cudaTextureDesc& texture_desc,
   CUDA_SAFE_CALL(cudaMemcpy3D(&params));
 
   return array;
+}
+
+template <typename T>
+void CudaArrayLayeredTexture<T>::CopyHostLayer(size_t layer, const T* data) {
+  THROW_CHECK_LT(layer, depth_);
+  cudaMemcpy3DParms params{};
+  const size_t row_bytes = width_ * sizeof(T);
+  params.srcPtr =
+      make_cudaPitchedPtr(const_cast<T*>(data), row_bytes, row_bytes, height_);
+  params.dstArray = array_;
+  params.dstPos = make_cudaPos(0, 0, layer);
+  params.extent = make_cudaExtent(width_, height_, 1);
+  params.kind = cudaMemcpyHostToDevice;
+  CUDA_SAFE_CALL(cudaMemcpy3D(&params));
 }
 
 template <typename T>
