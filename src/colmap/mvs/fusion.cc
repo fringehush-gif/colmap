@@ -469,8 +469,8 @@ void StereoFusion::Fuse(const int thread_id,
     const auto& bitmap_scale = bitmap_scales_.at(image_idx);
     const auto color = workspace_->GetBitmap(image_idx)
                            .InterpolateNearestNeighbor(
-                               (col + 0.5f) / bitmap_scale.first - 0.5f,
-                               (row + 0.5f) / bitmap_scale.second - 0.5f)
+                               (col + 0.5) / bitmap_scale.first - 0.5,
+                               (row + 0.5) / bitmap_scale.second - 0.5)
                            .value_or(BitmapColor<uint8_t>(0));
 
     // Set the current pixel as visited.
