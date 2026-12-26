@@ -10,6 +10,7 @@
 #include "colmap/util/logging.h"
 #include "colmap/util/timer.h"
 
+#include <algorithm>
 #include <fstream>
 #include <vector>
 
@@ -195,7 +196,9 @@ std::vector<std::pair<image_t, image_t>> ExhaustivePairGenerator::Next() {
       const size_t block_id2 = idx2 % block_size_;
       if ((idx1 > idx2 && block_id1 <= block_id2) ||
           (idx1 < idx2 && block_id1 < block_id2)) {  // Avoid duplicate pairs
-        image_pairs_.emplace_back(image_ids_[idx1], image_ids_[idx2]);
+        // Keep the matcher input order independent of the block layout.
+        image_pairs_.emplace_back(
+            std::minmax(image_ids_[idx1], image_ids_[idx2]));
       }
     }
   }
