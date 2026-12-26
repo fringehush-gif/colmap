@@ -125,24 +125,33 @@ TEST(StereoFusion, Integration) {
   // Downscaled depth maps sample RGB at pixel centers, not integer corners.
   const std::string& name = image_names[0];
   std::ofstream(temp_dir / "stereo" / "fusion.cfg") << name << "\n";
-  Mat<float> depth_map(6, 4, 1);
-  depth_map.Set(/*row=*/1, /*col=*/2, 0, 5.0f);
-  depth_map.Write(temp_dir / "stereo" / "depth_maps" /
-                  (name + ".geometric.bin"));
-  Mat<float> normal_map(6, 4, 3);
-  normal_map.Set(/*row=*/1, /*col=*/2, 2, 1.0f);
-  normal_map.Write(temp_dir / "stereo" / "normal_maps" /
-                   (name + ".geometric.bin"));
-  Bitmap bitmap(30, 20, true);
-  bitmap.Fill(BitmapColor<uint8_t>(0));
-  bitmap.SetPixel(/*x=*/12, /*y=*/7, BitmapColor<uint8_t>(255, 128, 64));
-  ASSERT_TRUE(bitmap.Write(temp_dir / "images" / name));
-  StereoFusion scaled_fusion(options, temp_dir, "COLMAP", "", "geometric");
-  scaled_fusion.Run();
-  ASSERT_EQ(scaled_fusion.GetFusedPoints().size(), 1);
-  EXPECT_EQ(scaled_fusion.GetFusedPoints()[0].r, 255);
-  EXPECT_EQ(scaled_fusion.GetFusedPoints()[0].g, 128);
-  EXPECT_EQ(scaled_fusion.GetFusedPoints()[0].b, 64);
+  const auto check_center =
+      [&](int width, int height, int col, int row, int x, int y) {
+        Mat<float> depth_map(width, height, 1);
+        depth_map.Set(row, col, 0, 5.0f);
+        depth_map.Write(temp_dir / "stereo" / "depth_maps" /
+                        (name + ".geometric.bin"));
+        Mat<float> normal_map(width, height, 3);
+        normal_map.Set(row, col, 2, 1.0f);
+        normal_map.Write(temp_dir / "stereo" / "normal_maps" /
+                         (name + ".geometric.bin"));
+        Bitmap bitmap(30, 20, true);
+        bitmap.Fill(BitmapColor<uint8_t>(0));
+        bitmap.SetPixel(x, y, BitmapColor<uint8_t>(255, 128, 64));
+        ASSERT_TRUE(bitmap.Write(temp_dir / "images" / name));
+        StereoFusion scaled_fusion(
+            options, temp_dir, "COLMAP", "", "geometric");
+        scaled_fusion.Run();
+        ASSERT_EQ(scaled_fusion.GetFusedPoints().size(), 1);
+        const auto& point = scaled_fusion.GetFusedPoints()[0];
+        EXPECT_EQ(point.r, 255);
+        EXPECT_EQ(point.g, 128);
+        EXPECT_EQ(point.b, 64);
+      };
+  check_center(6, 4, 2, 1, 12, 7);
+  // Both axes land exactly between RGB samples.
+  check_center(9, 6, 4, 4, 15, 15);
+  check_center(3, 2, 1, 1, 15, 15);
 }
 
 TEST(ReadPointsVisibility, RoundTrip) {

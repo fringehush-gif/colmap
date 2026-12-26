@@ -407,7 +407,7 @@ void StereoFusion::Fuse(const int thread_id,
     fusion_queue.pop_back();
 
     // Check if pixel already fused.
-    const int width = depth_map_sizes_.at(image_idx).first;
+    const auto& [width, height] = depth_map_sizes_.at(image_idx);
     auto& fused_pixel = fused_pixel_masks_.at(
         image_idx)[static_cast<size_t>(row) * width + col];
     // The flag carries only its own value; it does not publish point data.
@@ -466,11 +466,18 @@ void StereoFusion::Fuse(const int thread_id,
         Eigen::Vector4f(col * depth, row * depth, depth, 1.0f);
 
     // Read the color of the pixel.
-    const auto& bitmap_scale = bitmap_scales_.at(image_idx);
+    const auto& image = workspace_->GetModel().images.at(image_idx);
+    // Map the depth pixel center directly to the nearest RGB pixel, rounding
+    // ties up without first rounding the scale to float.
+    const auto rgb_index = [](int pos, int depth_size, int rgb_size) {
+      return depth_size == rgb_size
+                 ? pos
+                 : static_cast<int>((2LL * pos + 1) * rgb_size /
+                                    (2LL * depth_size));
+    };
     const auto color = workspace_->GetBitmap(image_idx)
-                           .InterpolateNearestNeighbor(
-                               (col + 0.5f) / bitmap_scale.first - 0.5f,
-                               (row + 0.5f) / bitmap_scale.second - 0.5f)
+                           .GetPixel(rgb_index(col, width, image.GetWidth()),
+                                     rgb_index(row, height, image.GetHeight()))
                            .value_or(BitmapColor<uint8_t>(0));
 
     // Set the current pixel as visited.
