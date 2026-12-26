@@ -1881,7 +1881,8 @@ void PatchMatchCuda::Run() {
   }
 #endif
   THROW_CHECK(prev_sel_prob_map_ != nullptr);
-  if (UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size())) {
+  if (options_.probability_unorm16 ||
+      UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size())) {
     run_checkpoint(prev_sel_prob_map_);
     return;
   }

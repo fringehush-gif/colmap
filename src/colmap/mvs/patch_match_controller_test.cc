@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/mvs/patch_match.h"
+#include "colmap/mvs/consistency_graph.h"
 #include "colmap/mvs/workspace.h"
 
 #include <stdexcept>
@@ -10,6 +11,18 @@
 
 namespace colmap {
 namespace mvs {
+
+TEST(PatchMatch, FailedRunWithholdsResults) {
+  PatchMatchOptions options;
+  options.probability_unorm16 = true;
+  options.geom_consistency = false;
+  PatchMatch match(options, PatchMatch::Problem{});
+  EXPECT_THROW(match.Run(), std::invalid_argument);
+  EXPECT_THROW(match.GetDepthMap(), std::invalid_argument);
+  EXPECT_THROW(match.GetNormalMap(), std::invalid_argument);
+  EXPECT_THROW(match.GetSelProbMap(), std::invalid_argument);
+  EXPECT_THROW(match.GetConsistencyGraph(), std::invalid_argument);
+}
 
 TEST(PatchMatchController, AcceptsInferredDepthForCompactProbabilities) {
   PatchMatchOptions options;
