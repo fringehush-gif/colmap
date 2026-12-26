@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cfloat>
+#include <cstdint>
 #include <filesystem>
 #include <vector>
 
@@ -109,7 +110,7 @@ class StereoFusion : public BaseController {
   // Contains image masks of pre-masked and already fused pixels.
   // Initialized from image masks if provided in StereoFusionOptions.
   // Tasks read and mark these flags concurrently.
-  std::vector<std::vector<std::atomic<char>>> fused_pixel_masks_;
+  std::vector<std::vector<std::atomic<uint32_t>>> fused_pixel_masks_;
   std::vector<std::pair<int, int>> depth_map_sizes_;
   std::vector<std::pair<float, float>> bitmap_scales_;
   std::vector<Eigen::Matrix<float, 3, 4, Eigen::RowMajor>> P_;
