@@ -232,6 +232,7 @@ TEST(StereoFusion, Integration) {
   Bitmap bitmap;
   ASSERT_TRUE(bitmap.Read(bitmap_path, true));
   ASSERT_TRUE(bitmap.SetPixel(1, 0, BitmapColor<uint8_t>(17, 83, 201)));
+  ASSERT_TRUE(bitmap.SetPixel(29, 19, BitmapColor<uint8_t>(199, 61, 27)));
   ASSERT_TRUE(bitmap.Write(bitmap_path));
   Mat<float> normals(bitmap.Width(), bitmap.Height(), 3);
   normals.Read(dir / "normal_maps" / name);

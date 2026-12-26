@@ -64,10 +64,11 @@ struct PackedImage {
   struct Sample {
     float depth;
     Eigen::Vector3f normal;
-    BitmapColor<uint8_t> color;
   };
   std::vector<Block> blocks;
   std::vector<Sample> samples;
+  // Keep the three RGB bytes separate to avoid padding each sample.
+  std::vector<BitmapColor<uint8_t>> colors;
 
   bool Pack(const DepthMap& depth, const NormalMap& normal, const Bitmap& rgb) {
     const size_t w = depth.GetWidth();
@@ -90,9 +91,10 @@ struct PackedImage {
     }
 
     samples.reserve(count);
+    colors.reserve(count);
     blocks.reserve((d.size() - 1) / 32 + 1);
     const auto& n = normal.GetData();
-    const auto& colors = rgb.RowMajorData();
+    const auto& pixels = rgb.RowMajorData();
     for (size_t i = 0; i < d.size(); ++i) {
       if (i % 32 == 0) {
         blocks.push_back({static_cast<uint32_t>(samples.size()), 0});
@@ -103,8 +105,8 @@ struct PackedImage {
       blocks.back().bits |= uint32_t{1} << (i % 32);
       samples.push_back(
           {d[i],
-           {n[i], n[i + d.size()], n[i + 2 * d.size()]},
-           {colors[3 * i], colors[3 * i + 1], colors[3 * i + 2]}});
+           {n[i], n[i + d.size()], n[i + 2 * d.size()]}});
+      colors.push_back({pixels[3 * i], pixels[3 * i + 1], pixels[3 * i + 2]});
     }
     return true;
   }
@@ -117,6 +119,10 @@ struct PackedImage {
     }
     const size_t preceding = std::bitset<32>(block.bits & (bit - 1)).count();
     return &samples[block.offset + preceding];
+  }
+
+  BitmapColor<uint8_t> Color(const Sample* sample) const {
+    return colors[sample - samples.data()];
   }
 };
 
@@ -587,7 +593,7 @@ void StereoFusion::Fuse(const int thread_id,
     // Read the color of the pixel.
     const auto& bitmap_scale = bitmap_scales_.at(image_idx);
     const auto color =
-        sample ? sample->color
+        sample ? buffers.packed[image_idx].Color(sample)
                : workspace_->GetBitmap(image_idx)
                      .InterpolateNearestNeighbor(col / bitmap_scale.first,
                                                  row / bitmap_scale.second)
