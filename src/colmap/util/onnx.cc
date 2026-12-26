@@ -78,7 +78,11 @@ const char* FormatONNXElementType(ONNXTensorElementDataType type) {
 
 #ifdef COLMAP_CUDA_ENABLED
 void AppendCudaProviderOptions(Ort::SessionOptions* session_options,
-                               const int cuda_device_id) {
+                               const int cuda_device_id,
+                               ONNXModel::CudaMemoryPattern memory_pattern) {
+  if (memory_pattern == ONNXModel::CudaMemoryPattern::kDisabled) {
+    session_options->DisableMemPattern();
+  }
   const OrtApi& api = Ort::GetApi();
   OrtCUDAProviderOptionsV2* cuda_options = nullptr;
   Ort::ThrowOnError(api.CreateCUDAProviderOptions(&cuda_options));
@@ -252,14 +256,17 @@ ONNXModel::ONNXModel(const std::string& model_path,
                      const std::string& gpu_index,
                      std::shared_ptr<ONNXInferenceLimiter> inference_limiter,
                      const bool allow_session_replicas,
-                     const bool shrink_arena_when_memory_low)
+                     const bool shrink_arena_when_memory_low,
+                     const CudaMemoryPattern cuda_memory_pattern)
     : allow_session_replicas_(allow_session_replicas),
 #ifdef COLMAP_CUDA_ENABLED
       shrink_arena_when_memory_low_(shrink_arena_when_memory_low),
+      cuda_memory_pattern_(cuda_memory_pattern),
 #endif
       inference_limiter_(std::move(inference_limiter)) {
 #ifndef COLMAP_CUDA_ENABLED
   (void)shrink_arena_when_memory_low;
+  (void)cuda_memory_pattern;
 #endif
   {
     static std::mutex download_mutex;
@@ -304,7 +311,8 @@ void ONNXModel::InitializeSession(const std::string& model_path,
 #ifdef COLMAP_CUDA_ENABLED
   if (execution_provider_ == ONNXExecutionProvider::CUDA) {
     cuda_device_id_ = SelectONNXCudaDevice(gpu_index);
-    AppendCudaProviderOptions(&session_options_, cuda_device_id_);
+    AppendCudaProviderOptions(
+        &session_options_, cuda_device_id_, cuda_memory_pattern_);
   }
 #endif
 
@@ -386,7 +394,7 @@ std::unique_ptr<Ort::Session> ONNXModel::CreateCudaReplicaSession() const {
   opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
   opts.SetLogSeverityLevel(ORT_LOGGING_LEVEL_FATAL);
 #ifdef COLMAP_CUDA_ENABLED
-  AppendCudaProviderOptions(&opts, cuda_device_id_);
+  AppendCudaProviderOptions(&opts, cuda_device_id_, cuda_memory_pattern_);
 #endif
   return CreateOrtSession(env_, model_path_, opts);
 }

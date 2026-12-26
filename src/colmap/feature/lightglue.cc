@@ -25,7 +25,13 @@ class LightGlueONNXFeatureMatcher : public FeatureMatcher {
         model_(lightglue_options.model_path,
                options.num_threads,
                options.use_gpu,
-               options.gpu_index) {
+               options.gpu_index,
+               /*inference_limiter=*/nullptr,
+               /*allow_session_replicas=*/true,
+               /*shrink_arena_when_memory_low=*/false,
+               options.type == FeatureMatcherType::ALIKED_LIGHTGLUE
+                   ? ONNXModel::CudaMemoryPattern::kDisabled
+                   : ONNXModel::CudaMemoryPattern::kEnabled) {
     THROW_CHECK(options.Check());
 
     const size_t num_inputs = model_.input_shapes().size();
