@@ -201,6 +201,33 @@ TEST(StereoFusion, Integration) {
     EXPECT_EQ(partial.GetFusedPointsVisibility(),
               std::vector<std::vector<int>>(num_pixels, std::vector<int>{0}));
   }
+  // Check masks on both sides of word boundaries and in the final partial word.
+  const auto mask_dir = temp_dir / "masks";
+  CreateDirIfNotExists(mask_dir);
+  Bitmap mask(30, 20, true);
+  mask.Fill(BitmapColor<uint8_t>(255, 255, 255));
+  Bitmap tagged(30, 20, true);
+  tagged.Fill(BitmapColor<uint8_t>(0, 64, 128));
+  for (int pixel : {0, 31, 32, 63, 64, 599}) {
+    ASSERT_TRUE(mask.SetPixel(pixel % 30, pixel / 30, BitmapColor<uint8_t>(0)));
+    ASSERT_TRUE(tagged.SetPixel(pixel % 30, pixel / 30,
+                                BitmapColor<uint8_t>(255, 64, 128)));
+  }
+  ASSERT_TRUE(mask.Write(mask_dir / (image_names[0] + ".png")));
+  const auto tagged_path = temp_dir / "images" / image_names[0];
+  ASSERT_TRUE(tagged.Write(tagged_path));
+  options.mask_path = mask_dir;
+  options.num_threads = 4;
+  for (bool cached : {false, true}) {
+    options.use_cache = cached;
+    StereoFusion masked(options, temp_dir, "COLMAP", "", "geometric");
+    masked.Run();
+    EXPECT_EQ(masked.GetFusedPoints().size(), 2 * num_pixels - 6);
+    EXPECT_EQ(masked.GetFusedPointsVisibility().size(), 2 * num_pixels - 6);
+    for (const auto& point : masked.GetFusedPoints()) {
+      EXPECT_EQ(point.r, 0);
+    }
+  }
 }
 
 TEST(ReadPointsVisibility, RoundTrip) {

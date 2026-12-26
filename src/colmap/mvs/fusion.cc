@@ -11,6 +11,7 @@
 #include "colmap/util/threading.h"
 #include "colmap/util/timer.h"
 
+#include <cstdint>
 #include <fstream>
 #include <iterator>
 
@@ -47,6 +48,20 @@ int FindNextImage(const std::vector<std::vector<int>>& overlapping_images,
 }
 
 }  // namespace internal
+
+namespace {
+
+// One bit per pixel. Different row tasks can claim bits in the same word.
+constexpr uint32_t PixelBit(size_t pixel) {
+  return uint32_t{1} << (pixel % 32);
+}
+
+bool IsFused(const std::vector<std::atomic<uint32_t>>& mask, size_t pixel) {
+  return (mask[pixel / 32].load(std::memory_order_relaxed) &
+          PixelBit(pixel)) != 0;
+}
+
+}  // namespace
 
 // Scratch belongs to one row task and retains capacity only within that task.
 struct StereoFusion::FusionBuffers {
@@ -264,8 +279,7 @@ void StereoFusion::Run() {
     const int thread_id = thread_pool.GetThreadIndex();
     for (int row = row_start; row < row_end; ++row) {
       for (int col = 0; col < width; ++col) {
-        if (fused_pixel_mask[static_cast<size_t>(row) * width + col].load(
-                std::memory_order_relaxed) > 0) {
+        if (IsFused(fused_pixel_mask, static_cast<size_t>(row) * width + col)) {
           continue;
         }
         Fuse(thread_id, image_idx, row, col, buffers);
@@ -360,7 +374,12 @@ void StereoFusion::InitFusedPixelMask(int image_idx,
     mask_path = options_.mask_path / mask_image_name;
   }
   // Keep explicit initialization for C++17 portability.
-  fused_pixel_mask = std::vector<std::atomic<char>>(width * height);
+  const size_t num_pixels = width * height;
+  fused_pixel_mask = std::vector<std::atomic<uint32_t>>(
+      num_pixels / 32 + (num_pixels % 32 != 0));
+  for (auto& word : fused_pixel_mask) {
+    std::atomic_init(&word, uint32_t{0});
+  }
   if (!options_.mask_path.empty() && ExistsFile(mask_path) &&
       mask.Read(mask_path, false)) {
     mask.Rescale(static_cast<int>(width),
@@ -369,13 +388,12 @@ void StereoFusion::InitFusedPixelMask(int image_idx,
     for (size_t row = 0; row < height; ++row) {
       for (size_t col = 0; col < width; ++col) {
         const auto color = mask.GetPixel(col, row);
-        std::atomic_init(&fused_pixel_mask[row * width + col],
-                         static_cast<char>(!color || color->r == 0));
+        if (!color || color->r == 0) {
+          const size_t pixel = row * width + col;
+          fused_pixel_mask[pixel / 32].fetch_or(PixelBit(pixel),
+                                                std::memory_order_relaxed);
+        }
       }
-    }
-  } else {
-    for (auto& pixel : fused_pixel_mask) {
-      std::atomic_init(&pixel, char{0});
     }
   }
 }
@@ -417,10 +435,10 @@ void StereoFusion::Fuse(const int thread_id,
 
     // Check if pixel already fused.
     const int width = depth_map_sizes_.at(image_idx).first;
-    auto& fused_pixel = fused_pixel_masks_.at(
-        image_idx)[static_cast<size_t>(row) * width + col];
+    const size_t pixel = static_cast<size_t>(row) * width + col;
+    auto& fused_pixel_mask = fused_pixel_masks_.at(image_idx);
     // The flag carries only its own value; it does not publish point data.
-    if (fused_pixel.load(std::memory_order_relaxed) > 0) {
+    if (IsFused(fused_pixel_mask, pixel)) {
       continue;
     }
 
@@ -483,7 +501,9 @@ void StereoFusion::Fuse(const int thread_id,
             .value_or(BitmapColor<uint8_t>(0));
 
     // Another traversal may have claimed this pixel during the checks above.
-    if (fused_pixel.exchange(1, std::memory_order_relaxed) != 0) {
+    const uint32_t bit = PixelBit(pixel);
+    if ((fused_pixel_mask[pixel / 32].fetch_or(bit, std::memory_order_relaxed) &
+         bit) != 0) {
       continue;
     }
 
