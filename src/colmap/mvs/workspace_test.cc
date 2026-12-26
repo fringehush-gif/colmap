@@ -11,6 +11,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <stdexcept>
 
 #include <gmock/gmock.h>
@@ -90,9 +91,9 @@ TEST_F(WorkspaceTest, ReleaseEagerInputsAllowsReload) {
 
 TEST_F(WorkspaceTest, CacheHandlesSurviveReplacement) {
   CachedWorkspace workspace(GetOptions());
-  const auto bitmap = workspace.GetBitmapLease(0);
+  auto bitmap = workspace.GetBitmapLease(0);
   const auto depth = workspace.GetDepthMapLease(0);
-  const auto normal = workspace.GetNormalMapLease(0);
+  auto normal = workspace.GetNormalMapLease(0);
   EXPECT_EQ(bitmap.get(), &workspace.GetBitmap(0));
   EXPECT_EQ(depth.get(), &workspace.GetDepthMap(0));
   EXPECT_EQ(normal.get(), &workspace.GetNormalMap(0));
@@ -104,6 +105,12 @@ TEST_F(WorkspaceTest, CacheHandlesSurviveReplacement) {
   EXPECT_EQ(bitmap->Width(), 10);
   EXPECT_FLOAT_EQ(depth->Get(0, 0), 1.0f);
   EXPECT_FLOAT_EQ(normal->Get(0, 0, 0), 1.0f);
+
+  const std::weak_ptr<const Bitmap> old_bitmap = bitmap;
+  bitmap.reset();
+  normal.reset();
+  EXPECT_TRUE(old_bitmap.expired());
+  EXPECT_FLOAT_EQ(depth->Get(0, 0), 1.0f);
 }
 
 TEST_P(ParameterizedWorkspaceTests, GetData) {
