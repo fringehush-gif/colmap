@@ -118,6 +118,8 @@ class ONNXInferenceLimiter {
 // Handles model loading, input/output shape parsing, and inference.
 class ONNXModel {
  public:
+  enum class CudaMemoryPattern { kEnabled, kDisabled };
+
   // shrink_arena_when_memory_low: on CUDA, release the session's unused arena
   // memory after a run when less than a third of the device memory is free.
   // For models whose input shapes change from run to run, whose arena
@@ -128,7 +130,8 @@ class ONNXModel {
             const std::string& gpu_index,
             std::shared_ptr<ONNXInferenceLimiter> inference_limiter = nullptr,
             bool allow_session_replicas = true,
-            bool shrink_arena_when_memory_low = false);
+            bool shrink_arena_when_memory_low = false,
+            CudaMemoryPattern cuda_memory_pattern = CudaMemoryPattern::kEnabled);
 
   std::vector<Ort::Value> Run(
       const std::vector<Ort::Value>& input_tensors) const;
@@ -188,6 +191,7 @@ class ONNXModel {
   bool allow_session_replicas_ = true;
 #ifdef COLMAP_CUDA_ENABLED
   bool shrink_arena_when_memory_low_ = false;
+  CudaMemoryPattern cuda_memory_pattern_ = CudaMemoryPattern::kEnabled;
 #endif
   std::shared_ptr<ONNXInferenceLimiter> inference_limiter_;
   Ort::Env env_;
