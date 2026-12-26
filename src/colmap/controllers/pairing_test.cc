@@ -43,7 +43,8 @@ TEST(ExhaustivePairGenerator, Nominal) {
   std::set<std::pair<image_t, image_t>> pairs;
   for (int i = 0; i < num_expected_blocks; ++i) {
     for (const auto& pair : generator.Next()) {
-      pairs.insert(pair);
+      EXPECT_LT(pair.first, pair.second);
+      EXPECT_TRUE(pairs.insert(pair).second);
     }
   }
   EXPECT_EQ(pairs.size(), kNumImages * (kNumImages - 1) / 2);
