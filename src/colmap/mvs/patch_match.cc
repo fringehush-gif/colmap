@@ -506,6 +506,11 @@ void PatchMatchController::ProcessProblem(const PatchMatchOptions& options,
   PatchMatch patch_match(patch_match_options, problem);
   patch_match.Run();
 
+  // The result getters no longer need the input maps.
+  depth_maps.clear();
+  normal_maps.clear();
+  source_depth_leases.clear();
+
   LOG(INFO) << std::endl
             << StringPrintf("Writing %s output for %s",
                             output_type.c_str(),
