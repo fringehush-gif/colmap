@@ -99,6 +99,8 @@ class PatchMatchCuda {
   std::unique_ptr<GpuMat<float>> prev_sel_prob_map_;
   std::unique_ptr<GpuMat<float>> cost_map_;
   std::unique_ptr<GpuMatPRNG> rand_state_map_;
+  // Non-null only for staged CUDA checkpoints. One row, including a wrap slot.
+  std::unique_ptr<GpuMat<curandState>> sweep_border_;
   std::unique_ptr<GpuMat<uint8_t>> consistency_mask_;
 
   // Shared memory is too small to hold local state for each thread,
