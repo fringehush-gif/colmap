@@ -124,10 +124,11 @@ TEST_F(AlikedLightGlueONNXMatcherTest, SelfMatching) {
   // Orientation 6: Rotate 90 CW. Gravity points to +X.
   pose_prior.gravity = Eigen::Vector3d(1, 0, 0);
 
+  // Bypass the ID cache so the new gravity reaches preprocessing.
   const FeatureMatcher::Image image1_rotated{
-      1, &camera, keypoints, descriptors, &pose_prior};
+      kInvalidImageId, &camera, keypoints, descriptors, &pose_prior};
   const FeatureMatcher::Image image2_rotated{
-      2, &camera, keypoints, descriptors, &pose_prior};
+      kInvalidImageId, &camera, keypoints, descriptors, &pose_prior};
 
   matcher_low_->Match(image1_rotated, image2_rotated, &matches);
 
@@ -330,10 +331,11 @@ TEST_F(SiftLightGlueONNXMatcherTest, SelfMatching) {
   // Orientation 6: Rotate 90 CW. Gravity points to +X.
   pose_prior.gravity = Eigen::Vector3d(1, 0, 0);
 
+  // Bypass the ID cache so the new gravity reaches preprocessing.
   const FeatureMatcher::Image image1_rotated{
-      1, &camera, keypoints, descriptors, &pose_prior};
+      kInvalidImageId, &camera, keypoints, descriptors, &pose_prior};
   const FeatureMatcher::Image image2_rotated{
-      2, &camera, keypoints, descriptors, &pose_prior};
+      kInvalidImageId, &camera, keypoints, descriptors, &pose_prior};
 
   matcher_low_->Match(image1_rotated, image2_rotated, &matches);
 
