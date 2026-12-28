@@ -5,6 +5,10 @@
 #include "colmap/estimators/triangulation.h"
 #include "colmap/scene/projection.h"
 #include "colmap/util/hash_containers.h"
+#include "colmap/util/threading.h"
+
+#include <algorithm>
+#include <exception>
 
 namespace colmap {
 namespace {
@@ -38,6 +42,33 @@ bool TriangulateTrack(
       options_, points, cams_from_world, cameras, &inlier_mask, &xyz);
 }
 
+EstimateTriangulationOptions CreateTriangulationOptions(
+    const IncrementalTriangulator::Options& options) {
+  EstimateTriangulationOptions tri_options;
+  tri_options.min_tri_angle = DegToRad(options.min_angle);
+  tri_options.residual_type =
+      TriangulationEstimator::ResidualType::ANGULAR_ERROR;
+  tri_options.ransac_options.max_error =
+      DegToRad(options.create_max_angle_error);
+  tri_options.ransac_options.random_seed = options.random_seed;
+  return tri_options;
+}
+
+struct TrackCandidate {
+  std::vector<IncrementalTriangulator::CorrData> corrs;
+  std::vector<char> inliers;
+  Eigen::Vector3d xyz;
+  std::exception_ptr error;
+  bool estimated = false;
+
+  bool IsCurrent() const {
+    return estimated &&
+           std::none_of(corrs.begin(), corrs.end(), [](const auto& corr) {
+             return corr.point2D->HasPoint3D();
+           });
+  }
+};
+
 }  // namespace
 
 bool IncrementalTriangulator::Options::Check() const {
@@ -52,6 +83,7 @@ bool IncrementalTriangulator::Options::Check() const {
   CHECK_OPTION_GE(re_max_trials, 0);
   CHECK_OPTION_GT(min_angle, 0);
   CHECK_OPTION_GE(random_seed, -1);
+  CHECK_OPTION_GE(num_threads, -1);
   return true;
 }
 
@@ -85,43 +117,91 @@ size_t IncrementalTriangulator::TriangulateImage(const Options& options,
     return num_tris;
   }
 
-  // Correspondence data for reference observation in given image. We iterate
-  // over all observations of the image and each observation once becomes
-  // the reference correspondence.
-  CorrData ref_corr_data;
-  ref_corr_data.image_id = image_id;
-  ref_corr_data.image = &image;
-  ref_corr_data.camera = image.CameraPtr();
+  // Estimate new tracks against a read-only snapshot. Bound the scratch
+  // space even for images with many features and transitive correspondences.
+#ifdef _OPENMP
+  const int num_threads = GetEffectiveNumThreads(options.num_threads);
+  const auto tri_options = CreateTriangulationOptions(options);
+#else
+  constexpr int num_threads = 1;
+#endif
+  const size_t batch_size = num_threads > 1 ? 512 : 1;
+  std::vector<TrackCandidate> batch(batch_size);
+  std::vector<size_t> pending;
+  point2D_t idx = 0;
+  while (idx < image.NumPoints2D()) {
+    size_t count = 0;
+    pending.clear();
+    for (; idx < image.NumPoints2D() && count < batch_size; ++idx) {
+      auto& candidate = batch[count];
+      auto& corrs = candidate.corrs;
+      const size_t num_triangulated =
+          Find(options, image_id, idx, options.max_transitivity, &corrs);
+      const Point2D& point = image.Point2D(idx);
+      if (corrs.empty() ||
+          (point.HasPoint3D() && num_triangulated == corrs.size())) {
+        continue;
+      }
 
-  // Container for correspondences from reference observation to other images.
-  std::vector<CorrData> corrs_data;
-
-  // Try to triangulate all image observations.
-  for (point2D_t point2D_idx = 0; point2D_idx < image.NumPoints2D();
-       ++point2D_idx) {
-    const size_t num_triangulated =
-        Find(options,
-             image_id,
-             point2D_idx,
-             static_cast<size_t>(options.max_transitivity),
-             &corrs_data);
-    if (corrs_data.empty()) {
-      continue;
+      candidate.estimated = false;
+      candidate.error = nullptr;
+      // Only fresh tracks of at least three observations need speculative
+      // estimation. Two-view tracks have just one sample and may be ignored.
+      if (num_threads > 1 && num_triangulated == 0 && !point.HasPoint3D() &&
+          corrs.size() >= 2) {
+        pending.push_back(count);
+      }
+      corrs.push_back({image_id, idx, &image, image.CameraPtr(), &point});
+      ++count;
     }
 
-    const Point2D& point2D = image.Point2D(point2D_idx);
-    ref_corr_data.point2D_idx = point2D_idx;
-    ref_corr_data.point2D = &point2D;
+#ifdef _OPENMP
+    // Keep small batches serial. The exhaustive pair sampler makes the cost
+    // highly variable even between neighboring features.
+    const int workers =
+        std::min(num_threads, static_cast<int>(pending.size() / 8));
+    if (workers > 1) {
+#pragma omp parallel for schedule(dynamic) num_threads(workers)
+      for (int i = 0; i < static_cast<int>(pending.size()); ++i) {
+        auto& candidate = batch[pending[i]];
+        try {
+          candidate.estimated = true;
+          if (!TriangulateTrack(tri_options,
+                                candidate.corrs,
+                                candidate.inliers,
+                                candidate.xyz)) {
+            candidate.inliers.clear();
+          }
+        } catch (...) {
+          // Exceptions must not escape an OpenMP region. Report them in
+          // input order and only if the estimate is still applicable.
+          candidate.error = std::current_exception();
+        }
+      }
+    }
+#endif
 
-    if (num_triangulated == 0) {
-      corrs_data.push_back(ref_corr_data);
-      num_tris += Create(options, corrs_data);
-    } else {
-      // Continue correspondences to existing 3D points.
-      num_tris += Continue(options, ref_corr_data, corrs_data);
-      // Create points from correspondences that are not continued.
-      corrs_data.push_back(ref_corr_data);
-      num_tris += Create(options, corrs_data);
+    // Commit in feature order. An earlier track can claim any observation
+    // (including an outlier), invalidating even a failed estimate. In that
+    // case repeat continuation and creation against the current associations.
+    for (size_t i = 0; i < count; ++i) {
+      auto& candidate = batch[i];
+      auto& corrs = candidate.corrs;
+      if (candidate.IsCurrent()) {
+        if (candidate.error) {
+          std::rethrow_exception(candidate.error);
+        }
+        if (!candidate.inliers.empty()) {
+          num_tris +=
+              AddTrack(options, corrs, candidate.inliers, candidate.xyz);
+        }
+      } else {
+        const CorrData ref = corrs.back();
+        corrs.pop_back();
+        num_tris += Continue(options, ref, corrs);
+        corrs.push_back(ref);
+        num_tris += Create(options, corrs);
+      }
     }
   }
 
@@ -472,28 +552,28 @@ size_t IncrementalTriangulator::Create(
     }
   }
 
-  // Setup estimation options.
-  EstimateTriangulationOptions tri_options;
-  tri_options.min_tri_angle = DegToRad(options.min_angle);
-  tri_options.residual_type =
-      TriangulationEstimator::ResidualType::ANGULAR_ERROR;
-  tri_options.ransac_options.max_error =
-      DegToRad(options.create_max_angle_error);
-  tri_options.ransac_options.random_seed = options.random_seed;
-
   // Estimate triangulation.
+  const auto tri_options = CreateTriangulationOptions(options);
   Eigen::Vector3d xyz;
   std::vector<char> inlier_mask;
   if (!TriangulateTrack(tri_options, create_corrs_data, inlier_mask, xyz)) {
     return 0;
   }
 
+  return AddTrack(options, create_corrs_data, inlier_mask, xyz);
+}
+
+size_t IncrementalTriangulator::AddTrack(
+    const Options& options,
+    const std::vector<CorrData>& corrs_data,
+    const std::vector<char>& inlier_mask,
+    const Eigen::Vector3d& xyz) {
   // Add inliers to estimated track.
   Track track;
-  track.Reserve(create_corrs_data.size());
+  track.Reserve(corrs_data.size());
   for (size_t i = 0; i < inlier_mask.size(); ++i) {
     if (inlier_mask[i]) {
-      const CorrData& corr_data = create_corrs_data[i];
+      const CorrData& corr_data = corrs_data[i];
       track.AddElement(corr_data.image_id, corr_data.point2D_idx);
     }
   }
@@ -504,8 +584,8 @@ size_t IncrementalTriangulator::Create(
   modified_point3D_ids_.insert(point3D_id);
 
   const size_t kMinRecursiveTrackLength = 3;
-  if (create_corrs_data.size() - track_length >= kMinRecursiveTrackLength) {
-    return track_length + Create(options, create_corrs_data);
+  if (corrs_data.size() - track_length >= kMinRecursiveTrackLength) {
+    return track_length + Create(options, corrs_data);
   }
 
   return track_length;

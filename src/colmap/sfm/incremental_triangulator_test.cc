@@ -157,6 +157,62 @@ TEST(IncrementalTriangulator, TriangulateImage) {
             synthetic_options.num_points3D * reconstruction.NumRegImages());
 }
 
+TEST(IncrementalTriangulator, ParallelTriangulationPreservesOverlappingTracks) {
+  auto database = Database::Open(kInMemorySqliteDatabasePath);
+  Reconstruction serial;
+  SyntheticDatasetOptions synthetic;
+  synthetic.num_rigs = 1;
+  synthetic.num_frames_per_rig = 4;
+  synthetic.num_points3D = 550;
+  synthetic.num_points2D_without_point3D = 0;
+  SynthesizeDataset(synthetic, &serial, database.get());
+
+  // Make the first two features compete for the same observations. After
+  // creating the first point, the second feature must continue its track.
+  const image_t ref_id = serial.RegImageIds().front();
+  auto& image = serial.Image(ref_id);
+  image.Point2D(1).xy = image.Point2D(0).xy;
+  for (const image_t id : serial.RegImageIds()) {
+    if (id == ref_id) {
+      continue;
+    }
+    auto geometry = database->ReadTwoViewGeometry(ref_id, id);
+    point2D_t shared_idx = kInvalidPoint2DIdx;
+    for (const auto& match : geometry.inlier_matches) {
+      if (match.point2D_idx1 == 0) {
+        shared_idx = match.point2D_idx2;
+      }
+    }
+    ASSERT_NE(shared_idx, kInvalidPoint2DIdx);
+    for (auto& match : geometry.inlier_matches) {
+      if (match.point2D_idx1 == 1) {
+        match.point2D_idx2 = shared_idx;
+      }
+    }
+    database->UpdateTwoViewGeometry(ref_id, id, geometry);
+  }
+
+  auto cache = DatabaseCache::Create(*database, DatabaseCache::Options());
+  DeleteAllPoints3D(serial);
+  Reconstruction parallel = serial;
+  IncrementalTriangulator a(cache->CorrespondenceGraph(), serial);
+  IncrementalTriangulator b(cache->CorrespondenceGraph(), parallel);
+  IncrementalTriangulator::Options options;
+  options.num_threads = 1;
+  const size_t num_tris = a.TriangulateImage(options, ref_id);
+  options.num_threads = 4;
+  EXPECT_EQ(b.TriangulateImage(options, ref_id), num_tris);
+  ASSERT_TRUE(image.Point2D(0).HasPoint3D());
+  EXPECT_EQ(image.Point2D(0).point3D_id, image.Point2D(1).point3D_id);
+  EXPECT_EQ(a.GetModifiedPoints3D(), b.GetModifiedPoints3D());
+  ASSERT_EQ(serial.NumPoints3D(), parallel.NumPoints3D());
+  for (const auto& [id, point] : serial.Points3D()) {
+    const auto& other = parallel.Point3D(id);
+    EXPECT_EQ(point.xyz, other.xyz);
+    EXPECT_EQ(point.track.Elements(), other.track.Elements());
+  }
+}
+
 TEST(IncrementalTriangulator, CompleteImage) {
   auto database = Database::Open(kInMemorySqliteDatabasePath);
 

@@ -145,6 +145,7 @@ IncrementalMapper::Options IncrementalPipelineOptions::Mapper() const {
 IncrementalTriangulator::Options IncrementalPipelineOptions::Triangulation()
     const {
   IncrementalTriangulator::Options options = triangulation;
+  options.num_threads = num_threads;
   options.min_focal_length_ratio = min_focal_length_ratio;
   options.max_focal_length_ratio = max_focal_length_ratio;
   options.max_extra_param = max_extra_param;
