@@ -7,7 +7,9 @@
 #include "colmap/util/logging.h"
 #include "colmap/util/string.h"
 
+#include <cstdint>
 #include <fstream>
+#include <limits>
 
 namespace colmap {
 namespace mvs {
@@ -80,7 +82,15 @@ void ConsistencyGraph::Write(const std::filesystem::path& path) const {
   THROW_CHECK_FILE_OPEN(file, path);
   SetFullPrecTextStream(file);
   file << map_.cols() << "&" << map_.rows() << "&" << 1 << "&";
-  WriteBinaryLittleEndian<int>(&file, {data_.data(), data_.size()});
+  constexpr auto kMaxInts =
+      static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max()) /
+      sizeof(int);
+  if (IsLittleEndian() && !data_.empty() && data_.size() <= kMaxInts) {
+    file.write(reinterpret_cast<const char*>(data_.data()),
+               static_cast<std::streamsize>(data_.size() * sizeof(int)));
+  } else {
+    WriteBinaryLittleEndian<int>(&file, {data_.data(), data_.size()});
+  }
   file.close();
   THROW_CHECK(file.good()) << "Failed to write " << path;
 }
