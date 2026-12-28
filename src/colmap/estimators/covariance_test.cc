@@ -8,6 +8,7 @@
 #include "colmap/scene/reconstruction.h"
 #include "colmap/scene/synthetic.h"
 
+#include <ceres/autodiff_cost_function.h>
 #include <ceres/normal_prior.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -132,15 +133,44 @@ TEST(BACovariance, PointsWithNonRefImages) {
                   .has_value());
 }
 
+TEST(BACovariance, MarginalizeSharedParameter) {
+  double pose1 = 0, pose2 = 0, shared = 0;
+  ceres::Problem problem;
+  auto difference = [](const auto* pose, const auto* other, auto* residual) {
+    residual[0] = pose[0] - other[0];
+    return true;
+  };
+  using Cost = ceres::AutoDiffCostFunction<decltype(difference), 1, 1, 1>;
+  for (double* pose : {&pose1, &pose2}) {
+    problem.AddResidualBlock(
+        new Cost(new decltype(difference)(difference)), nullptr, pose, &shared);
+  }
+
+  BACovarianceOptions options;
+  options.params = BACovarianceOptions::Params::POSES;
+  options.experimental_custom_poses = {{1, &pose1}, {2, &pose2}};
+  options.damping = 0.25;
+  const auto cov =
+      EstimateBACovarianceFromProblem(options, Reconstruction(), problem);
+  ASSERT_TRUE(cov.has_value());
+  // Both poses inherit the shared variance 1 / damping, plus unit noise.
+  EXPECT_NEAR(cov->GetCamCovFromWorld(1).value()(0, 0), 5, 1e-12);
+  EXPECT_NEAR(cov->GetCamCrossCovFromWorld(1, 2).value()(0, 0), 4, 1e-12);
+  EXPECT_FALSE(cov->GetOtherParamsCov(&shared).has_value());
+}
+
 TEST(BACovariance, OtherParamsNotRequested) {
   Eigen::Vector2d pose = Eigen::Vector2d::Zero();
   Eigen::Vector2d other = Eigen::Vector2d::Zero();
   ceres::Problem problem;
+  // A weak unrelated block must not fail the pose pivot check.
   for (double* params : {pose.data(), other.data()}) {
-    problem.AddResidualBlock(new ceres::NormalPrior(Eigen::Matrix2d::Identity(),
-                                                    Eigen::Vector2d::Zero()),
-                             nullptr,
-                             params);
+    const double weight = params == pose.data() ? 1.0 : 1e-4;
+    problem.AddResidualBlock(
+        new ceres::NormalPrior(weight * Eigen::Matrix2d::Identity(),
+                               Eigen::Vector2d::Zero()),
+        nullptr,
+        params);
   }
 
   BACovarianceOptions options;
