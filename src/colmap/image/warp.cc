@@ -29,6 +29,15 @@ float GetPixelConstantBorder(const float* data,
   }
 }
 
+// Bilinear interpolation of bytes stays in [0, 255], so rounding needs
+// no clamping. Add in double: adding 0.5f to the float just below 0.5f
+// would round the sum up to 1.
+BitmapColor<uint8_t> RoundInterpolatedColor(const BitmapColor<float>& color) {
+  return BitmapColor<uint8_t>(static_cast<uint8_t>(color.r + 0.5),
+                              static_cast<uint8_t>(color.g + 0.5),
+                              static_cast<uint8_t>(color.b + 0.5));
+}
+
 template <WarpImageOptions::Interpolation interpolation>
 std::optional<BitmapColor<uint8_t>> InterpolatePixel(
     const Bitmap& image, const Eigen::Vector2d& point) {
@@ -41,7 +50,8 @@ std::optional<BitmapColor<uint8_t>> InterpolatePixel(
     static_assert(interpolation == WarpImageOptions::Interpolation::kBilinear);
     const std::optional<BitmapColor<float>> color =
         image.InterpolateBilinear(x, y);
-    return color ? std::make_optional(color->Cast<uint8_t>()) : std::nullopt;
+    return color ? std::make_optional(RoundInterpolatedColor(*color))
+                 : std::nullopt;
   }
 }
 
@@ -269,7 +279,7 @@ void WarpImageWithHomography(const Eigen::Matrix3d& H,
 
       if (const auto color = source_image.InterpolateBilinear(
               source_pixel.x() - 0.5, source_pixel.y() - 0.5)) {
-        target_image->SetPixel(x, y, color->Cast<uint8_t>());
+        target_image->SetPixel(x, y, RoundInterpolatedColor(*color));
       } else {
         target_image->SetPixel(x, y, BitmapColor<uint8_t>(0));
       }
