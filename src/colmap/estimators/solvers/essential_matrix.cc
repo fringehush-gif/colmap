@@ -12,6 +12,8 @@
 #include "colmap/util/eigen_alignment.h"
 #include "colmap/util/logging.h"
 
+#include <cmath>
+
 #include <Eigen/Geometry>
 #include <Eigen/LU>
 #include <Eigen/SVD>
@@ -25,6 +27,74 @@ namespace {
 // ([qx, qy, qz, qw, tx, ty, tz]).
 using RelativePoseManifold =
     ProductManifold<EigenQuaternionManifold, SphereManifold<3>>;
+
+// A minimal hypothesis only needs a pose that puts all five samples in
+// front of both cameras. For E = [t]_x R with unit t, the cofactor matrix
+// is t t^T R. Its longest column gives t up to sign, and the two rotations
+// are cof(E) +/- [t]_x E. Fall back to the SVD near degeneracies.
+bool CheckMinimalCheirality(const Eigen::Matrix3d& model,
+                            const std::vector<Eigen::Vector3d>& rays1,
+                            const std::vector<Eigen::Vector3d>& rays2) {
+  const auto check_with_svd = [&]() {
+    Rigid3d cam2_from_cam1;
+    std::vector<int> valid_indices;
+    PoseFromEssentialMatrix(
+        model, rays1, rays2, &cam2_from_cam1, &valid_indices);
+    return valid_indices.size() == rays1.size();
+  };
+
+  const Eigen::Matrix3d E = model * std::sqrt(2.0);
+  // PoseLib normalizes the model to unit Frobenius norm. Verify that
+  // the singular values of the scaled matrix are close to (1, 1, 0).
+  const Eigen::Matrix3d residual = E * E.transpose() * E - E;
+  const double error = residual.norm() + std::abs(E.squaredNorm() - 2.0);
+  if (!(error < 1e-6)) {
+    // Degenerate samples can yield non-finite solutions. An SVD of
+    // such a matrix cannot provide a valid pose.
+    return model.allFinite() && check_with_svd();
+  }
+
+  Eigen::Matrix3d cofactor;
+  cofactor.col(0) = E.col(1).cross(E.col(2));
+  cofactor.col(1) = E.col(2).cross(E.col(0));
+  cofactor.col(2) = E.col(0).cross(E.col(1));
+  Eigen::Index col;
+  cofactor.colwise().squaredNorm().maxCoeff(&col);
+  const Eigen::Vector3d t = cofactor.col(col).normalized();
+  const Eigen::Matrix3d offset = CrossProductMatrix(t) * E;
+
+  // Use the same unscaled depths as CheckCheirality. Require a consistent
+  // translation sign across the sample and leave uncertain signs to the SVD.
+  // The residual bounds |s^3 - s| for each singular value s. Allow for
+  // propagation through the cofactor, normalization and unit-ray dot products,
+  // plus a floor for roundoff even for an exact essential matrix.
+  const double tolerance = 100 * error + 1e-12;
+  for (const double sign : {-1.0, 1.0}) {
+    const Eigen::Matrix3d R = cofactor + sign * offset;
+    bool positive = true;
+    bool negative = true;
+    for (size_t i = 0; i < rays1.size(); ++i) {
+      const Eigen::Vector3d ray = R * rays1[i];
+      const double a = ray.dot(rays2[i]);
+      const double b = ray.dot(t);
+      const double c = rays2[i].dot(t);
+      const double depth1 = a * c - b;
+      const double depth2 = c - a * b;
+      if (!(std::abs(depth1) > tolerance && std::abs(depth2) > tolerance)) {
+        return check_with_svd();
+      }
+      positive &= depth1 > 0 && depth2 > 0;
+      negative &= depth1 < 0 && depth2 < 0;
+      if (!positive && !negative) {
+        break;
+      }
+    }
+    if (positive || negative) {
+      return true;
+    }
+  }
+  return false;
+}
 
 }  // namespace
 
@@ -43,15 +113,8 @@ void EssentialMatrixFivePointEstimator::Estimate(
     poselib::relpose_5pt(cam_rays1, cam_rays2, &candidate_models);
     // Keep only hypotheses whose minimal sample is in front of both cameras,
     // pruning geometrically invalid essential matrices before they are scored.
-    Rigid3d cam2_from_cam1;
-    std::vector<int> valid_indices;
     for (const M_t& candidate_model : candidate_models) {
-      PoseFromEssentialMatrix(candidate_model,
-                              cam_rays1,
-                              cam_rays2,
-                              &cam2_from_cam1,
-                              &valid_indices);
-      if (valid_indices.size() == kMinNumSamples) {
+      if (CheckMinimalCheirality(candidate_model, cam_rays1, cam_rays2)) {
         models->push_back(candidate_model);
       }
     }

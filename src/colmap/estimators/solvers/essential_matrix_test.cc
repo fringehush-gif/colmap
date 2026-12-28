@@ -11,6 +11,7 @@
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
+#include <PoseLib/solvers/relpose_5pt.h>
 #include <gtest/gtest.h>
 
 namespace colmap {
@@ -85,6 +86,46 @@ void ExpectAtLeastOneValidModel(const Estimator& estimator,
     return;
   }
   ADD_FAILURE() << "No essential matrix is equal up to scale.";
+}
+
+TEST(EssentialMatrixFivePointEstimator, MatchesPoseCheirality) {
+  for (int i = 0; i < 100; ++i) {
+    const Rigid3d pose = TestCam2FromCam1();
+    std::vector<Eigen::Vector3d> rays1;
+    std::vector<Eigen::Vector3d> rays2;
+    RandomEpipolarCorrespondences(
+        pose, 5, /*reject_degenerate=*/false, rays1, rays2);
+    if (i % 3 == 0) {
+      // Nearly pure rotation can produce non-finite candidate matrices.
+      for (size_t j = 0; j < rays1.size(); ++j) {
+        rays2[j] = (pose.rotation() * rays1[j] + 1e-14 * pose.translation())
+                       .normalized();
+      }
+    } else if (i % 3 == 1) {
+      // A point at infinity puts the depth sign on the decision boundary.
+      rays2[0] = pose.rotation() * rays1[0];
+    }
+
+    std::vector<Eigen::Matrix3d> candidates;
+    poselib::relpose_5pt(rays1, rays2, &candidates);
+    std::vector<Eigen::Matrix3d> expected;
+    for (const auto& candidate : candidates) {
+      if (!candidate.allFinite()) {
+        continue;
+      }
+      Rigid3d recovered;
+      std::vector<int> valid_indices;
+      PoseFromEssentialMatrix(
+          candidate, rays1, rays2, &recovered, &valid_indices);
+      if (valid_indices.size() == rays1.size()) {
+        expected.push_back(candidate);
+      }
+    }
+
+    std::vector<Eigen::Matrix3d> models;
+    EssentialMatrixFivePointEstimator::Estimate(rays1, rays2, &models);
+    EXPECT_EQ(models, expected);
+  }
 }
 
 class EssentialMatrixFivePointEstimatorTests
