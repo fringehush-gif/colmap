@@ -123,8 +123,7 @@ bool ComputeSchurComplement(bool estimate_point_covs,
   return true;
 }
 
-bool SchurEliminateOtherParams(double damping,
-                               int pose_num_params,
+bool SchurEliminateOtherParams(int pose_num_params,
                                int other_num_params,
                                Eigen::SparseMatrix<double>& S) {
   VLOG(2) << "Schur elimination of other parameters (n = " << other_num_params
@@ -136,16 +135,8 @@ bool SchurEliminateOtherParams(double damping,
   const Eigen::SparseMatrix<double> S_co =
       S.block(0, pose_num_params, pose_num_params, other_num_params);
   const Eigen::SparseMatrix<double> S_oc = S_co.transpose();
-  Eigen::SparseMatrix<double> S_oo = S.block(
+  const Eigen::SparseMatrix<double> S_oo = S.block(
       pose_num_params, pose_num_params, other_num_params, other_num_params);
-  for (int i = 0; i < other_num_params; ++i) {
-    if (S_oo.coeff(i, i) == 0.0) {
-      S_oo.coeffRef(i, i) = damping;
-    } else {
-      S_oo.coeffRef(i, i) += damping;
-    }
-  }
-
   Eigen::SimplicialLLT<Eigen::SparseMatrix<double>> llt_S_oo(S_oo);
   if (llt_S_oo.info() != Eigen::Success) {
     LOG(WARNING)
@@ -158,11 +149,14 @@ bool SchurEliminateOtherParams(double damping,
   return true;
 }
 
-bool ComputeLInverse(Eigen::SparseMatrix<double>& S, Eigen::MatrixXd& L_inv) {
+bool ComputeLInverse(const Eigen::SparseMatrix<double>& S,
+                     int num_cols,
+                     Eigen::MatrixXd& L_inv) {
   VLOG(2) << "Start sparse Cholesky decomposition (n = " << S.rows() << ")";
   Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> ldlt_S(S);
   if (ldlt_S.info() != Eigen::Success) {
-    LOG(WARNING) << "Simplicial LDLT for computing L_inv failed";
+    LOG_IF(WARNING, num_cols == S.rows())
+        << "Simplicial LDLT for computing L_inv failed";
     return false;
   }
 
@@ -170,7 +164,7 @@ bool ComputeLInverse(Eigen::SparseMatrix<double>& S, Eigen::MatrixXd& L_inv) {
 
   const int num_positive_pivots = (D_dense.array() > 1e-6).count();
   if (num_positive_pivots < S.rows()) {
-    LOG(WARNING)
+    LOG_IF(WARNING, num_cols == S.rows())
         << "Unable to compute covariance. The Schur complement on pose/other "
            "parameters is not sufficiently positive definite. Number of "
            "columns: "
@@ -182,12 +176,15 @@ bool ComputeLInverse(Eigen::SparseMatrix<double>& S, Eigen::MatrixXd& L_inv) {
   VLOG(2) << "Finish sparse Cholesky decomposition.";
 
   const Eigen::SparseMatrix<double> L_sparse = ldlt_S.matrixL();
-  L_inv = Eigen::MatrixXd::Identity(L_sparse.rows(), L_sparse.cols());
+  // Solve L X = P for just the requested columns of the permutation.
+  L_inv.setZero(S.rows(), num_cols);
+  for (int i = 0; i < num_cols; ++i) {
+    L_inv(ldlt_S.permutationP().indices()(i), i) = 1.0;
+  }
   L_sparse.triangularView<Eigen::Lower>().solveInPlace(L_inv);
   for (int i = 0; i < S.rows(); ++i) {
     L_inv.row(i) *= 1.0 / std::sqrt(D_dense(i));
   }
-  L_inv *= ldlt_S.permutationP();
   VLOG(2) << "Finish factorization.";
   return true;
 }
@@ -197,8 +194,8 @@ Eigen::MatrixXd ExtractCovFromLInverse(const Eigen::MatrixXd& L_inv,
                                        int col_start,
                                        int row_block_size,
                                        int col_block_size) {
-  return L_inv.block(0, row_start, L_inv.rows(), row_block_size).transpose() *
-         L_inv.block(0, col_start, L_inv.cols(), col_block_size);
+  return L_inv.middleCols(row_start, row_block_size).transpose() *
+         L_inv.middleCols(col_start, col_block_size);
 }
 
 }  // namespace
@@ -387,17 +384,34 @@ std::optional<BACovariance> EstimateBACovarianceFromProblem(
                         /*L_inv=*/Eigen::MatrixXd());
   }
 
-  if (!estimate_other_covs) {
-    if (!SchurEliminateOtherParams(
-            options.damping, pose_num_params, other_num_params, S)) {
-      return std::nullopt;
-    }
-  }
-
-  VLOG(2) << "Computing L inverse";
-
   Eigen::MatrixXd L_inv;
-  if (!ComputeLInverse(S, L_inv)) {
+  if (!estimate_other_covs && other_num_params > 0) {
+    for (int i = pose_num_params; i < S.rows(); ++i) {
+      S.coeffRef(i, i) += options.damping;
+    }
+
+    // Use S_co.transpose() just as in explicit elimination. The two
+    // triangles can disagree after eliminating ill-conditioned points.
+    for (int col = 0; col < pose_num_params; ++col) {
+      for (Eigen::SparseMatrix<double>::InnerIterator it(S, col); it; ++it) {
+        if (it.row() >= pose_num_params) {
+          it.valueRef() = S.coeff(col, it.row());
+        }
+      }
+    }
+
+    // The pose block of the joint inverse is the inverse Schur complement.
+    // Eliminating intrinsics first can connect every pair of poses. Let the
+    // sparse ordering choose instead, bounding the extra rows in L_inv.
+    // Fall back if weak nuisance parameters fail the joint pivot threshold.
+    if (other_num_params > pose_num_params ||
+        !ComputeLInverse(S, pose_num_params, L_inv)) {
+      if (!SchurEliminateOtherParams(pose_num_params, other_num_params, S) ||
+          !ComputeLInverse(S, pose_num_params, L_inv)) {
+        return std::nullopt;
+      }
+    }
+  } else if (!ComputeLInverse(S, S.rows(), L_inv)) {
     return std::nullopt;
   }
 
