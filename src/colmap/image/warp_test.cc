@@ -5,6 +5,7 @@
 #include "colmap/math/random.h"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 #include <tuple>
 
@@ -205,6 +206,23 @@ TEST(Warp, Interpolation) {
   options.interpolation = static_cast<WarpImageOptions::Interpolation>(-1);
   EXPECT_ANY_THROW(WarpImageBetweenCameras(
       options, source_camera, target_camera, source_image, &nearest_image));
+}
+
+TEST(Warp, BilinearByteRounding) {
+  Bitmap source(2, 2, /*as_rgb=*/true);
+  source.SetPixel(0, 0, BitmapColor<uint8_t>(0, 127, 254));
+  source.SetPixel(1, 0, BitmapColor<uint8_t>(1, 128, 255));
+
+  Bitmap target(1, 1, /*as_rgb=*/true);
+  Eigen::Matrix3d H = Eigen::Matrix3d::Identity();
+  H(0, 2) = std::nextafter(0.5f, 0.0f);
+  WarpImageWithHomography(H, source, &target);
+  // Only the red channel is still below the half after conversion to float.
+  EXPECT_EQ(target.GetPixel(0, 0).value(), BitmapColor<uint8_t>(0, 128, 255));
+
+  H(0, 2) = 0.5;
+  WarpImageWithHomography(H, source, &target);
+  EXPECT_EQ(target.GetPixel(0, 0).value(), BitmapColor<uint8_t>(1, 128, 255));
 }
 
 TEST(Warp, ShiftedCameras) {
