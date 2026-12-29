@@ -154,7 +154,8 @@ class IncrementalTriangulator {
   // Try to continue the 3D point with the given correspondences.
   size_t Continue(const Options& options,
                   const CorrData& ref_corr_data,
-                  const std::vector<CorrData>& corrs_data);
+                  const std::vector<CorrData>& corrs_data,
+                  bool retriangulate = false);
 
   // Try to merge 3D point with any of its corresponding 3D points.
   size_t Merge(const Options& options, point3D_t point3D_id);

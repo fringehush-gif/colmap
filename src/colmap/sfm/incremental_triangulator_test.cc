@@ -299,6 +299,46 @@ TEST(IncrementalTriangulator, MergeAllTracks) {
   EXPECT_EQ(reconstruction.NumPoints3D(), synthetic_options.num_points3D);
 }
 
+TEST(IncrementalTriangulator, RetriangulateDivergingRays) {
+  // At z = 10 the third image should see x = 450. Both candidate pixels
+  // are 77 pixels away, inside the 5 degree threshold. Only the second
+  // produces a track with net positive parallax.
+  for (const double x : {527.0, 373.0}) {
+    Reconstruction reconstruction;
+    reconstruction.AddCameraWithTrivialRig(Camera::CreateFromModelId(
+        1, CameraModelId::kPinhole, 1000, 1000, 1000));
+    auto graph = std::make_shared<CorrespondenceGraph>();
+    const auto add_image = [&](image_t id, double center, double pixel) {
+      Image image;
+      image.SetImageId(id);
+      image.SetCameraId(1);
+      image.SetName(std::to_string(id));
+      image.SetPoints2D(std::vector<Eigen::Vector2d>{{pixel, 500}});
+      reconstruction.AddImageWithTrivialFrame(
+          image, Rigid3d(Eigen::Quaterniond::Identity(), {-center, 0, 0}));
+      graph->AddImage(id, 1);
+    };
+    add_image(1, -0.3, 530);
+    add_image(2, 0.0, 500);
+    add_image(3, 0.5, x);
+    TwoViewGeometry geometry;
+    geometry.inlier_matches.emplace_back(0, 0);
+    graph->AddTwoViewGeometry(1, 2, geometry);
+    graph->AddTwoViewGeometry(1, 3, geometry);
+    graph->Finalize();
+    Track track;
+    track.AddElement(1, 0);
+    track.AddElement(2, 0);
+    const auto id = reconstruction.AddPoint3D({0, 0, 10}, track);
+
+    IncrementalTriangulator triangulator(graph, reconstruction);
+    const size_t added = x < 450 ? 1 : 0;
+    EXPECT_EQ(triangulator.Retriangulate({}), added);
+    EXPECT_EQ(reconstruction.Point3D(id).track.Length(), 2 + added);
+    EXPECT_EQ(reconstruction.Image(3).Point2D(0).HasPoint3D(), added == 1);
+  }
+}
+
 TEST(IncrementalTriangulator, Retriangulate) {
   auto database = Database::Open(kInMemorySqliteDatabasePath);
 

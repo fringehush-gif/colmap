@@ -38,6 +38,32 @@ bool TriangulateTrack(
       options_, points, cams_from_world, cameras, &inlier_mask, &xyz);
 }
 
+// For a common point P = C_i + depth_i * u_i with unit world rays u_i,
+// (C_i - C_j).dot(u_i - u_j) = -(depth_i + depth_j) * (1 - u_i.dot(u_j)).
+// Positive depths therefore require a non-positive sum over all pairs.
+// Accumulate it in linear time, relative to the proposed observation.
+bool HasDivergingRays(const Reconstruction& reconstruction,
+                      const Track& track,
+                      const Eigen::Vector3d& center,
+                      const Eigen::Vector3d& ray) {
+  Eigen::Vector3d sum_centers = Eigen::Vector3d::Zero();
+  Eigen::Vector3d sum_rays = Eigen::Vector3d::Zero();
+  double sum_dots = 0.0;
+  for (const auto& el : track.Elements()) {
+    const Image& image = reconstruction.Image(el.image_id);
+    const auto cam_ray =
+        image.CameraPtr()->CamRayFromImg(image.Point2D(el.point2D_idx).xy);
+    if (!cam_ray) return false;
+    const Rigid3d pose = image.CamFromWorld();
+    const Eigen::Vector3d dc = pose.TgtOriginInSrc() - center;
+    const Eigen::Vector3d du = pose.rotation().inverse() * *cam_ray - ray;
+    sum_centers += dc;
+    sum_rays += du;
+    sum_dots += dc.dot(du);
+  }
+  return (track.Length() + 1) * sum_dots > sum_centers.dot(sum_rays);
+}
+
 }  // namespace
 
 bool IncrementalTriangulator::Options::Check() const {
@@ -283,9 +309,6 @@ size_t IncrementalTriangulator::Retriangulate(const Options& options) {
 
   ClearCaches();
 
-  Options re_options = options;
-  re_options.continue_max_angle_error = options.re_max_angle_error;
-
   FeatureMatches matches;
   for (const auto& image_pair : obs_manager_->ImagePairs()) {
     // Only perform retriangulation for under-reconstructed image pairs.
@@ -359,14 +382,16 @@ size_t IncrementalTriangulator::Retriangulate(const Options& options) {
 
       if (point2D1.HasPoint3D() && !point2D2.HasPoint3D()) {
         const std::vector<CorrData> corrs_data1 = {corr_data1};
-        num_tris += Continue(re_options, corr_data2, corrs_data1);
+        num_tris +=
+            Continue(options, corr_data2, corrs_data1, /*retriangulate=*/true);
       } else if (!point2D1.HasPoint3D() && point2D2.HasPoint3D()) {
         const std::vector<CorrData> corrs_data2 = {corr_data2};
-        num_tris += Continue(re_options, corr_data1, corrs_data2);
+        num_tris +=
+            Continue(options, corr_data1, corrs_data2, /*retriangulate=*/true);
       } else if (!point2D1.HasPoint3D() && !point2D2.HasPoint3D()) {
         const std::vector<CorrData> corrs_data = {corr_data1, corr_data2};
         // Do not use larger triangulation threshold as this causes
-        // significant drift when creating points (options vs. re_options).
+        // significant drift when creating points.
         num_tris += Create(options, corrs_data);
       }
       // Else both points have a 3D point, but we do not want to
@@ -514,7 +539,8 @@ size_t IncrementalTriangulator::Create(
 size_t IncrementalTriangulator::Continue(
     const Options& options,
     const CorrData& ref_corr_data,
-    const std::vector<CorrData>& corrs_data) {
+    const std::vector<CorrData>& corrs_data,
+    bool retriangulate) {
   // No need to continue, if the reference observation is triangulated.
   if (ref_corr_data.point2D->HasPoint3D()) {
     return 0;
@@ -552,10 +578,22 @@ size_t IncrementalTriangulator::Continue(
     }
   }
 
-  const double max_angle_error = DegToRad(options.continue_max_angle_error);
+  const double max_angle_error =
+      DegToRad(retriangulate ? options.re_max_angle_error
+                             : options.continue_max_angle_error);
   if (best_angle_error <= max_angle_error &&
       best_idx != std::numeric_limits<size_t>::max()) {
     const CorrData& corr_data = corrs_data[best_idx];
+    // Retriangulation admits larger errors just before global BA. A
+    // divergent track can send a point to infinity in the unrobustified solve.
+    if (retriangulate && ref_cam_ray &&
+        HasDivergingRays(
+            reconstruction_,
+            reconstruction_.Point3D(corr_data.point2D->point3D_id).track,
+            ref_cam_from_world->TgtOriginInSrc(),
+            ref_cam_from_world->rotation().inverse() * *ref_cam_ray)) {
+      return 0;
+    }
     const TrackElement track_el(ref_corr_data.image_id,
                                 ref_corr_data.point2D_idx);
     obs_manager_->AddObservation(corr_data.point2D->point3D_id, track_el);
