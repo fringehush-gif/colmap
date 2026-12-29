@@ -632,8 +632,12 @@ __device__ inline float ComputeGeomConsistencyCost(
                        P[6] * forward_point[2] + P[7]);
 
   // Extract depth in source image.
-  const float src_depth = tex2DLayered<float>(
-      src_depth_maps_texture, src_col + 0.5f, src_row + 0.5f, image_idx);
+  const bool transposed = tex2D<float>(poses_texture, 43, image_idx) != 0;
+  const float src_depth =
+      tex2DLayered<float>(src_depth_maps_texture,
+                          (transposed ? src_row : src_col) + 0.5f,
+                          (transposed ? src_col : src_row) + 0.5f,
+                          image_idx);
 
   // Projection outside of source image.
   if (src_depth == 0.0f) {
@@ -1613,8 +1617,11 @@ void PatchMatchCuda::InitSourceImages() {
   // Determine maximum image size.
   size_t max_width = 0;
   size_t max_height = 0;
+  size_t max_short_side = 0;
   for (const auto image_idx : problem_.src_image_idxs) {
     const Image& image = problem_.images->at(image_idx);
+    max_short_side = std::max(max_short_side,
+                              std::min(image.GetWidth(), image.GetHeight()));
     if (image.GetWidth() > max_width) {
       max_width = image.GetWidth();
     }
@@ -1683,6 +1690,13 @@ void PatchMatchCuda::InitSourceImages() {
 
   // Upload source depth maps to device.
   if (options_.geom_consistency) {
+    // Keep the longer extent. Only layers that exceed the new shorter
+    // extent need transposing. Point sampling preserves the exact texel.
+    if (max_width >= max_height) {
+      max_height = max_short_side;
+    } else {
+      max_width = max_short_side;
+    }
     const float kDefaultValue = 0.0f;
     std::vector<float> src_depth_maps_host_data(
         static_cast<size_t>(max_width * max_height *
@@ -1693,6 +1707,19 @@ void PatchMatchCuda::InitSourceImages() {
           problem_.depth_maps->at(problem_.src_image_idxs[i]);
       float* dest =
           src_depth_maps_host_data.data() + max_width * max_height * i;
+      if (depth_map.GetWidth() > max_width ||
+          depth_map.GetHeight() > max_height) {
+        constexpr size_t kTile = 32;
+        for (size_t y = 0; y < depth_map.GetHeight(); y += kTile) {
+          const size_t end = std::min(y + kTile, depth_map.GetHeight());
+          for (size_t x = 0; x < depth_map.GetWidth(); ++x) {
+            for (size_t r = y; r < end; ++r) {
+              dest[x * max_width + r] = depth_map.Get(r, x);
+            }
+          }
+        }
+        continue;
+      }
       for (size_t r = 0; r < depth_map.GetHeight(); ++r) {
         memcpy(dest,
                depth_map.GetPtr() + r * depth_map.GetWidth(),
@@ -1778,7 +1805,7 @@ void PatchMatchCuda::InitTransforms() {
   texture_desc.normalizedCoords = false;
 
   for (size_t i = 0; i < 4; ++i) {
-    const size_t kNumTformParams = 4 + 9 + 3 + 3 + 12 + 12;
+    const size_t kNumTformParams = 4 + 9 + 3 + 3 + 12 + 12 + 1;
     std::vector<float> poses_host_data(kNumTformParams *
                                        problem_.src_image_idxs.size());
     int offset = 0;
@@ -1817,6 +1844,10 @@ void PatchMatchCuda::InitTransforms() {
       ComposeInverseProjectionMatrix(src_K, rel_R, rel_T, inv_P);
       memcpy(poses_host_data.data() + offset, inv_P, 12 * sizeof(float));
       offset += 12;
+      poses_host_data[offset++] =
+          src_depth_maps_texture_ &&
+          (image.GetWidth() > src_depth_maps_texture_->GetWidth() ||
+           image.GetHeight() > src_depth_maps_texture_->GetHeight());
     }
 
     poses_texture_[i] = CudaArrayLayeredTexture<float>::FromHostArray(
