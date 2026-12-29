@@ -34,7 +34,11 @@ class PatchMatchCuda {
  private:
   template <int kWindowSize,
             int kWindowStep,
+#ifdef COLMAP_HIP_ENABLED
             bool kCooperative = kWindowSize == 11 && kWindowStep == 1>
+#else
+            bool kCooperative = kWindowSize == 11>
+#endif
   void RunWithWindowSizeAndStep();
 
   void ComputeCudaConfig();
