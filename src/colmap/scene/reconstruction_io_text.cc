@@ -13,6 +13,9 @@
 #include "colmap/util/string.h"
 #include "colmap/util/types.h"
 
+#include <cfenv>
+#include <charconv>
+#include <cmath>
 #include <fstream>
 
 namespace colmap {
@@ -503,6 +506,32 @@ void WriteImagesText(const Reconstruction& reconstruction,
   std::ostringstream line;
   SetFullPrecTextStream(line);
 
+  // Use the classic stream path on libraries without floating-point
+  // to_chars and when the caller uses a different rounding mode.
+#if defined(__cpp_lib_to_chars) && defined(FE_TONEAREST) && \
+    (!defined(_GLIBCXX_RELEASE) || _GLIBCXX_RELEASE >= 11)
+  const bool round_to_nearest = std::fegetround() == FE_TONEAREST;
+  const auto write_coordinate = [&](const double value) {
+    if (round_to_nearest && std::isfinite(value)) {
+      char buffer[32];
+      const auto [end, error] =
+          std::to_chars(buffer,
+                        buffer + sizeof(buffer) - 1,
+                        value,
+                        std::chars_format::general,
+                        static_cast<int>(line.precision()));
+      if (error == std::errc{}) {
+        *end = ' ';
+        line.write(buffer, end + 1 - buffer);
+        return;
+      }
+    }
+    line << value << " ";
+  };
+#else
+  const auto write_coordinate = [&line](double value) { line << value << " "; };
+#endif
+
   for (const image_t image_id : reconstruction.RegImageIds()) {
     const Image& image = reconstruction.Image(image_id);
 
@@ -530,8 +559,8 @@ void WriteImagesText(const Reconstruction& reconstruction,
     line.clear();
 
     for (const Point2D& point2D : image.Points2D()) {
-      line << point2D.xy(0) << " ";
-      line << point2D.xy(1) << " ";
+      write_coordinate(point2D.xy(0));
+      write_coordinate(point2D.xy(1));
       if (point2D.HasPoint3D()) {
         line << point2D.point3D_id << " ";
       } else {
