@@ -1171,6 +1171,25 @@ TEST(Bitmap, ReadWriteUnicodePath) {
   EXPECT_EQ(read_bitmap.RowMajorData(), bitmap.RowMajorData());
 }
 
+TEST(Bitmap, ReadJpegAndMisnamedPng) {
+  const auto dir = CreateTestDir();
+  const auto path = dir / std::filesystem::u8path(u8"\u00e9.JpEg");
+  Bitmap src(20, 10, true);
+  src.Fill(BitmapColor<uint8_t>(42, 84, 126));
+  src.SetMetaData("Make", "Canon");
+  ASSERT_TRUE(src.Write(path));
+
+  Bitmap image;
+  ASSERT_TRUE(image.Read(path));
+  EXPECT_EQ(image.GetMetaData("Make"), "Canon");
+  const auto png = dir / "image.png";
+  ASSERT_TRUE(src.Write(png));
+  const auto renamed = dir / "image.jpg";
+  std::filesystem::rename(png, renamed);
+  ASSERT_TRUE(image.Read(renamed));
+  EXPECT_EQ(image.RowMajorData(), src.RowMajorData());
+}
+
 TEST(Bitmap, ReadWriteAsGrey) {
   Bitmap bitmap(2, 3, /*as_rgb=*/false);
   bitmap.SetPixel(0, 0, BitmapColor<uint8_t>(0));

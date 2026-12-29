@@ -8,11 +8,15 @@
 #include "colmap/util/oiio_utils.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <optional>
 
 #include <OpenImageIO/color.h>
+#include <OpenImageIO/filesystem.h>
 #include <OpenImageIO/imagebufalgo.h>
 #include <OpenImageIO/imageio.h>
+#include <OpenImageIO/strutil.h>
 
 namespace colmap {
 namespace {
@@ -441,7 +445,30 @@ bool Bitmap::Read(const std::filesystem::path& path,
   // is discarded below, so automatic premultiplication would darken pixels.
   config["oiio:UnassociatedAlpha"] = 1;
 
-  const auto input = OIIO::ImageInput::open(PathToUtf8(path), &config);
+  // Amortize small JPEG reads on high-latency filesystems. The stream
+  // borrows the buffer and the decoder borrows the stream.
+  const std::string filename = PathToUtf8(path);
+  std::vector<char> buf;
+  std::optional<OIIO::Filesystem::IOFile> file;
+  OIIO::ImageInput::unique_ptr input;
+  if (OIIO::Strutil::iends_with(filename, ".jpg") ||
+      OIIO::Strutil::iends_with(filename, ".jpeg")) {
+    file.emplace(filename, OIIO::Filesystem::IOProxy::Read);
+    buf.resize(256 * 1024);
+    if (file->handle() &&
+        std::setvbuf(file->handle(), buf.data(), _IOFBF, buf.size()) == 0) {
+      auto jpeg = OIIO::ImageInput::create("jpeg");
+      OIIO::ImageSpec spec;
+      if (jpeg && jpeg->set_ioproxy(&*file) &&
+          jpeg->open(filename, spec, config)) {
+        input = std::move(jpeg);
+      }
+    }
+  }
+  if (!input) {
+    // Preserve format discovery for files with a misleading extension.
+    input = OIIO::ImageInput::open(filename, &config);
+  }
   if (!input) {
     // Always retrieve the error to clear OIIO's pending error state.
     const std::string error = OIIO::geterror();
