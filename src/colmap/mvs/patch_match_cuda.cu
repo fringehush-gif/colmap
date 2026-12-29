@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <limits>
 #include <sstream>
+#include <type_traits>
 
 // The number of threads per Cuda thread block. Warning: Do not change this
 // value, since the templated window sizes rely on this value.
@@ -1475,27 +1476,47 @@ GpuMatView<float> CheckpointVolumeView(GpuMat<float>& storage,
           storage.GetDepth()};
 }
 
-void RotateCheckpointVolume(GpuMatView<float> storage,
-                            float* host,
+// Codes 0..254 preserve 0, 0.5 and 1 exactly. A degenerate posterior
+// can be NaN, which must not turn into a valid probability.
+constexpr uint8_t kHalfProbability = 127;
+
+__host__ __device__ float DecodeProbability(uint8_t code) {
+  return code == 255 ? std::numeric_limits<float>::quiet_NaN()
+                     : code * (1.0f / 254.0f);
+}
+
+__device__ float DecodeProbability(float value) { return value; }
+
+__device__ uint8_t EncodeProbability(float value) {
+  if (!isfinite(value)) {
+    return 255;
+  }
+  return static_cast<uint8_t>(__float2uint_rn(254.0f * __saturatef(value)));
+}
+
+template <typename T>
+void RotateCheckpointVolume(GpuMatView<T> storage,
+                            T* host,
                             GpuMat<float>& scratch,
                             const size_t width,
                             const size_t height) {
-  const size_t src_pitch = width * sizeof(float);
-  const size_t dst_pitch = height * sizeof(float);
+  const size_t src_pitch = width * sizeof(T);
+  const size_t dst_pitch = height * sizeof(T);
   const size_t plane_elements = width * height;
   THROW_CHECK_EQ(plane_elements, storage.GetWidth() * storage.GetHeight());
   for (size_t source = 0; source < storage.GetDepth(); ++source) {
-    float* const plane = storage.GetPtr() + source * plane_elements;
+    T* const plane = storage.GetPtr() + source * plane_elements;
+    auto* rotated = reinterpret_cast<T*>(scratch.GetPtr());
     CudaRotate(plane,
-               scratch.GetPtr(),
+               rotated,
                static_cast<int>(width),
                static_cast<int>(height),
                static_cast<int>(src_pitch),
                static_cast<int>(dst_pitch));
     CUDA_SAFE_CALL(cudaGetLastError());
     CUDA_SAFE_CALL(cudaMemcpy(host ? host + source * plane_elements : plane,
-                              scratch.GetPtr(),
-                              plane_elements * sizeof(float),
+                              rotated,
+                              plane_elements * sizeof(T),
                               host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice));
   }
   CUDA_SYNC_AND_CHECK();
@@ -1516,7 +1537,7 @@ __global__ void SweepFromTopToBottomCooperative(
     GpuMatView<float> normal_map,
     GpuMatView<uint8_t> consistency_mask,
     GpuMatView<float> sel_prob_map,
-    const GpuMatView<float> prev_sel_prob_map,
+    GpuMatView<std::conditional_t<kCheckpoint, uint8_t, float>> history,
     const cudaTextureObject_t ref_image_texture,
     const GpuMatView<float> ref_sum_image,
     const GpuMatView<float> ref_squared_sum_image,
@@ -1545,8 +1566,6 @@ __global__ void SweepFromTopToBottomCooperative(
       kCheckpointStripeRows,
       cost_map.GetDepth()};
   const GpuMatView<float> betas = kCheckpoint ? stripe : sel_prob_map;
-  GpuMatView<float> probabilities =
-      kCheckpoint ? prev_sel_prob_map : sel_prob_map;
   LikelihoodComputer likelihood_computer(options.ncc_sigma,
                                          options.min_triangulation_angle,
                                          options.incident_angle_sigma);
@@ -1664,7 +1683,8 @@ __global__ void SweepFromTopToBottomCooperative(
         const float alpha = likelihood_computer.ComputeForwardMessage(
             cost, forward_message[source]);
         const float beta = betas.Get(beta_row, col, source);
-        const float prev_prob = prev_sel_prob_map.Get(row, col, source);
+        const float prev_prob =
+            DecodeProbability(history.Get(row, col, source));
         const float sel_prob = likelihood_computer.ComputeSelProb(
             alpha, beta, prev_prob, options.prev_sel_prob_weight);
         float cos_triangulation_angle;
@@ -1758,11 +1778,20 @@ __global__ void SweepFromTopToBottomCooperative(
         const float alpha = likelihood_computer.ComputeForwardMessage(
             cost, forward_message[source]);
         const float beta = betas.Get(beta_row, col, source);
-        const float prev_prob = prev_sel_prob_map.Get(row, col, source);
+        const float prev_prob =
+            DecodeProbability(history.Get(row, col, source));
         const float prob = likelihood_computer.ComputeSelProb(
             alpha, beta, prev_prob, options.prev_sel_prob_weight);
         forward_message[source] = alpha;
-        probabilities.Set(row, col, source, prob);
+        if constexpr (kCheckpoint) {
+          history.Set(row, col, source, EncodeProbability(prob));
+          if constexpr (kFilterPhotoConsistency) {
+            // Sampling has finished. Filter this row before rounding.
+            sampling_probs[source] = prob;
+          }
+        } else {
+          sel_prob_map.Set(row, col, source, prob);
+        }
       }
     }
     __syncthreads();
@@ -1791,7 +1820,8 @@ __global__ void SweepFromTopToBottomCooperative(
             continue;
           }
           if ((!kFilterPhotoConsistency ||
-               probabilities.Get(row, col, source) >= min_ncc_prob) &&
+               (kCheckpoint ? sampling_probs[source]
+                            : sel_prob_map.Get(row, col, source)) >= min_ncc_prob) &&
               (!kFilterGeomConsistency ||
                ComputeGeomConsistencyCost(ref_camera,
                                           poses_texture,
@@ -1842,7 +1872,7 @@ std::atomic<bool> history_in_use{false};
 }
 #endif
 
-void PatchMatchCuda::FreePinned::operator()(float* p) const noexcept {
+void PatchMatchCuda::FreePinned::operator()(uint8_t* p) const noexcept {
 #ifndef COLMAP_HIP_ENABLED
   const auto status = cudaFreeHost(p);
   if (status == cudaSuccess) history_in_use.store(false);
@@ -1854,7 +1884,7 @@ void PatchMatchCuda::FreePinned::operator()(float* p) const noexcept {
 }
 
 void PatchMatchCuda::Run() {
-  THROW_CHECK(sel_prob_map_ && (prev_sel_prob_map_ || history_));
+  THROW_CHECK(sel_prob_map_ && (prev_sel_prob_map_ || history_device_));
   if (UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size())) {
     THROW_CHECK_EQ(rotation_in_half_pi_, 0);
     try {
@@ -1863,7 +1893,7 @@ void PatchMatchCuda::Run() {
       // Reject retries and probability export after a partial checkpoint sweep.
       history_device_ = nullptr;
       history_.reset();
-      prev_sel_prob_map_.reset();
+      device_history_.reset();
       sel_prob_map_.reset();
       throw;
     }
@@ -1929,18 +1959,25 @@ NormalMap PatchMatchCuda::GetNormalMap() const {
 }
 
 Mat<float> PatchMatchCuda::GetSelProbMap() const {
-  THROW_CHECK(prev_sel_prob_map_ || history_);
+  THROW_CHECK(prev_sel_prob_map_ || history_device_);
   if (UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size())) {
     Mat<float> result(ref_width_, ref_height_, problem_.src_image_idxs.size());
-    if (history_) {
-      std::memcpy(result.GetPtr(), history_.get(),
-                  result.GetData().size() * sizeof(float));
-      return result;
+    const size_t pixels = ref_width_ * ref_height_;
+    std::vector<uint8_t> plane(history_ ? 0 : pixels);
+    for (size_t s = 0; s < problem_.src_image_idxs.size(); ++s) {
+      if (!history_) {
+        CUDA_SAFE_CALL(cudaMemcpy(plane.data(),
+                                  history_device_ + s * pixels,
+                                  pixels,
+                                  cudaMemcpyDeviceToHost));
+      }
+      const uint8_t* codes =
+          history_ ? history_.get() + s * pixels : plane.data();
+      std::transform(codes,
+                     codes + pixels,
+                     result.GetPtr() + s * pixels,
+                     [](uint8_t code) { return DecodeProbability(code); });
     }
-    CUDA_SAFE_CALL(cudaMemcpy(result.GetPtr(),
-                              prev_sel_prob_map_->GetPtr(),
-                              result.GetData().size() * sizeof(float),
-                              cudaMemcpyDeviceToHost));
     return result;
   }
   return prev_sel_prob_map_->CopyToMat();
@@ -2068,11 +2105,8 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
       const auto cost_view =
           checkpoint ? CheckpointVolumeView(*cost_map_, width, height)
                      : cost_map_->View();
-      const auto previous_view =
-          history_ ? GpuMatView<float>{history_device_, width * sizeof(float),
-                                      width, height, problem_.src_image_idxs.size()}
-          : checkpoint ? CheckpointVolumeView(*prev_sel_prob_map_, width, height)
-                       : prev_sel_prob_map_->View();
+      const GpuMatView<uint8_t> history{
+          history_device_, width, width, height, problem_.src_image_idxs.size()};
       const auto rand_view =
           sweep_border_ ? SweepBorderView(*sweep_border_,
                                          ref_width_,
@@ -2080,7 +2114,7 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
                                          rotation_in_half_pi_)
                         : rand_state_map_->View();
 
-#define CALL_SWEEP_FUNC_IMPL(kernel, grid, block, ...)                        \
+#define CALL_SWEEP_FUNC_IMPL(kernel, grid, block, prev, ...)                  \
   kernel<kWindowSize,                                                         \
          kWindowStep,                                                         \
          kGeomConsistencyTerm,                                                \
@@ -2095,7 +2129,7 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
       normal_map_->View(),                                                    \
       consistency_mask_->View(),                                              \
       sel_prob_map_->View(),                                                  \
-      previous_view,                                                          \
+      prev,                                                                   \
       ref_image_texture_->GetObj(),                                           \
       ref_image_->sum_image->View(),                                          \
       ref_image_->squared_sum_image->View(),                                  \
@@ -2113,18 +2147,21 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
       CALL_SWEEP_FUNC_IMPL(SweepFromTopToBottomCooperative,                \
                            grid,                                           \
                            block,                                          \
+                           history,                                        \
                            kFilterGeomConsistency,                         \
                            true)                                           \
     } else {                                                               \
       CALL_SWEEP_FUNC_IMPL(SweepFromTopToBottomCooperative,                \
                            grid,                                           \
                            block,                                          \
+                           prev_sel_prob_map_->View(),                     \
                            kFilterGeomConsistency)                         \
     }                                                                      \
   } else {                                                                 \
     CALL_SWEEP_FUNC_IMPL(SweepFromTopToBottom,                             \
                          sweep_grid_size_,                                 \
                          sweep_block_size_,                                \
+                         prev_sel_prob_map_->View(),                       \
                          kFilterGeomConsistency)                           \
   }
 
@@ -2504,20 +2541,20 @@ void PatchMatchCuda::InitWorkspaceMemory() {
   }
 #ifndef COLMAP_HIP_ENABLED
   if (scratch_height) {
-    const size_t bytes = pitch * ref_height_ * sources;
+    const size_t bytes = ref_width_ * ref_height_ * sources;
     int device = 0, can_map = 0;
     CUDA_SAFE_CALL(cudaGetDevice(&device));
     CUDA_SAFE_CALL(cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, device));
     if (can_map && bytes <= (size_t{4} << 30) &&
         !history_in_use.exchange(true)) {
-      float* raw = nullptr;
+      uint8_t* raw = nullptr;
       const auto result = cudaHostAlloc(&raw, bytes, cudaHostAllocMapped);
       if (result != cudaSuccess) history_in_use.store(false);
       if (result == cudaSuccess) {
         history_.reset(raw);
         const auto mapping = cudaHostGetDevicePointer(&history_device_, raw, 0);
         if (mapping == cudaSuccess) {
-          std::fill_n(raw, bytes / sizeof(float), 0.5f);
+          std::fill_n(raw, bytes, kHalfProbability);
           std::fprintf(stderr, "MAPPED_BYTES %zu\n", bytes);
         } else if (mapping == cudaErrorNotSupported) {
           const auto status = cudaGetLastError();
@@ -2536,8 +2573,14 @@ void PatchMatchCuda::InitWorkspaceMemory() {
     }
   }
 #endif
-  if (!history_) {
-    if (scratch_height) std::fprintf(stderr, "DEVICE_HISTORY\n");
+  if (scratch_height && !history_) {
+    std::fprintf(stderr, "DEVICE_HISTORY\n");
+    device_history_ =
+        std::make_unique<GpuMat<uint8_t>>(ref_width_, ref_height_, sources);
+    history_device_ = device_history_->GetPtr();
+    CUDA_SAFE_CALL(cudaMemset(
+        history_device_, kHalfProbability, ref_width_ * ref_height_ * sources));
+  } else if (!scratch_height) {
     prev_sel_prob_map_ =
         std::make_unique<GpuMat<float>>(ref_width_, ref_height_, sources);
   }
@@ -2554,16 +2597,8 @@ void PatchMatchCuda::InitWorkspaceMemory() {
 
   ComputeCudaConfig();
 
-  if (!history_) {
-    if (scratch_height == 0) {
-      prev_sel_prob_map_->FillWithScalar(0.5f);
-    } else {
-      internal::FillWithScalarKernel<float>
-          <<<elem_wise_grid_size_, elem_wise_block_size_>>>(
-              CheckpointVolumeView(*prev_sel_prob_map_, ref_width_, ref_height_),
-              0.5f);
-      CUDA_SYNC_AND_CHECK();
-    }
+  if (prev_sel_prob_map_) {
+    prev_sel_prob_map_->FillWithScalar(0.5f);
   }
 
   if (options_.geom_consistency) {
@@ -2646,17 +2681,12 @@ void PatchMatchCuda::Rotate() {
 
   if (checkpoint) {
     // The checkpoint/stripe storage is dead after the completed sweep.
-    if (history_) {
-      RotateCheckpointVolume(
-          {history_device_, ref_width_ * sizeof(float), ref_width_, ref_height_,
-           problem_.src_image_idxs.size()},
-          history_.get(), *sel_prob_map_, height, width);
-    } else {
-      RotateCheckpointVolume(prev_sel_prob_map_->View(), nullptr,
-                             *sel_prob_map_, height, width);
-    }
+    RotateCheckpointVolume<uint8_t>(
+        {history_device_, height, height, width, problem_.src_image_idxs.size()},
+        history_.get(), *sel_prob_map_, height, width);
     if (cost_map_) {
-      RotateCheckpointVolume(cost_map_->View(), nullptr, *sel_prob_map_, height, width);
+      RotateCheckpointVolume<float>(
+          cost_map_->View(), nullptr, *sel_prob_map_, height, width);
     }
     ComputeCudaConfig();
     return;

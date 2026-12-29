@@ -98,10 +98,11 @@ class PatchMatchCuda {
   std::unique_ptr<GpuMat<float>> sel_prob_map_;
   std::unique_ptr<GpuMat<float>> prev_sel_prob_map_;
   struct FreePinned {
-    void operator()(float* p) const noexcept;
+    void operator()(uint8_t* p) const noexcept;
   };
-  std::unique_ptr<float, FreePinned> history_;
-  float* history_device_ = nullptr;
+  std::unique_ptr<uint8_t, FreePinned> history_;
+  std::unique_ptr<GpuMat<uint8_t>> device_history_;
+  uint8_t* history_device_ = nullptr;
   std::unique_ptr<GpuMat<float>> cost_map_;
   std::unique_ptr<GpuMatPRNG> rand_state_map_;
   // Non-null only for staged CUDA checkpoints. One row, including a wrap slot.
