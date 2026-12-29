@@ -15,7 +15,10 @@
 #include "colmap/scene/reconstruction.h"
 #include "colmap/util/file.h"
 #include "colmap/util/ply.h"
+#include "colmap/util/threading.h"
 
+#include <algorithm>
+#include <functional>
 #include <utility>
 
 namespace colmap {
@@ -151,7 +154,7 @@ int RunMeshTexturer(int argc, char** argv) {
   model.ReadFromCOLMAP(workspace_path);
 
   LOG(INFO) << "Loading " << model.images.size() << " images...";
-  for (auto& image : model.images) {
+  const auto load_image = [](mvs::Image& image) {
     Bitmap bitmap;
     THROW_CHECK(bitmap.Read(image.GetPath(), /*as_rgb=*/true))
         << "Failed to read image: " << image.GetPath();
@@ -161,6 +164,20 @@ int RunMeshTexturer(int argc, char** argv) {
                      static_cast<int>(image.GetHeight()));
     }
     image.SetBitmap(std::move(bitmap));
+  };
+  const int num_threads = std::min<size_t>(
+      model.images.size(),
+      GetEffectiveNumThreads(options.mesh_texture_mapping->num_threads));
+  if (num_threads <= 1) {
+    for (auto& image : model.images) {
+      load_image(image);
+    }
+  } else {
+    ThreadPool thread_pool(num_threads);
+    for (auto& image : model.images) {
+      thread_pool.AddTask(load_image, std::ref(image));
+    }
+    thread_pool.Wait();
   }
 
   LOG(INFO) << "Reading input mesh from " << input_path << "...";
