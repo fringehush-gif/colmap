@@ -13,6 +13,9 @@
 #include "colmap/util/string.h"
 #include "colmap/util/types.h"
 
+#include <algorithm>
+#include <cfenv>
+#include <charconv>
 #include <fstream>
 
 namespace colmap {
@@ -184,6 +187,44 @@ void ReadFramesText(Reconstruction& reconstruction,
   ReadFramesText(reconstruction, file);
 }
 
+namespace {
+
+// Parse the usual space-separated observation rows without locale facets.
+// Leave other spellings and malformed input to the original stream parser.
+bool TryReadPoints2D(const std::string& line, std::vector<Point2D>& points) {
+#if defined(__cpp_lib_to_chars) && defined(FE_TONEAREST) && \
+    (!defined(_GLIBCXX_RELEASE) || _GLIBCXX_RELEASE >= 11)
+  if (std::fegetround() != FE_TONEAREST) return false;
+  // Each triple uses at least five characters and a separator.
+  const size_t spaces = std::count(line.begin(), line.end(), ' ');
+  points.reserve(std::min(1 + spaces / 3, 1 + line.size() / 6));
+  const char* next = line.data();
+  const char* const end = next + line.size();
+  const auto read = [&](auto& value) {
+    const auto [ptr, error] = std::from_chars(next, end, value);
+    if (error != std::errc{} || (ptr != end && *ptr != ' ')) return false;
+    next = ptr == end ? end : ptr + 1;
+    return true;
+  };
+
+  while (next != end) {
+    Eigen::Vector2d point;
+    int64_t id;
+    if (!read(point.x()) || !read(point.y()) || !read(id) ||
+        !point.allFinite()) {
+      return false;
+    }
+    // The signed sentinel -1 converts to kInvalidPoint3DId.
+    points.push_back({point, static_cast<point3D_t>(id)});
+  }
+  return true;
+#else
+  return false;
+#endif
+}
+
+}  // namespace
+
 void ReadImagesText(Reconstruction& reconstruction, std::istream& stream) {
   THROW_CHECK(stream.good());
   SetFullPrecTextStream(stream);
@@ -199,9 +240,6 @@ void ReadImagesText(Reconstruction& reconstruction, std::istream& stream) {
       ExtractImageToFramePtr(reconstruction);
 
   std::string line;
-  std::vector<Eigen::Vector2d> points2D;
-  std::vector<point3D_t> point3D_ids;
-
   while (std::getline(stream, line)) {
     StringTrim(&line);
 
@@ -242,35 +280,19 @@ void ReadImagesText(Reconstruction& reconstruction, std::istream& stream) {
     }
 
     StringTrim(&line);
-    std::stringstream line_stream2(line);
-    SetFullPrecTextStream(line_stream2);
-
-    points2D.clear();
-    point3D_ids.clear();
-
-    if (!line.empty()) {
+    std::vector<Point2D> points2D;
+    if (!TryReadPoints2D(line, points2D)) {
+      points2D.clear();
+      std::stringstream line_stream2(line);
+      SetFullPrecTextStream(line_stream2);
       Eigen::Vector2d point;
       while (line_stream2 >> point.x() >> point.y()) {
-        points2D.push_back(point);
-
-        int64_t point3D_id_signed;
-        THROW_CHECK(line_stream2 >> point3D_id_signed);
-        if (point3D_id_signed == -1) {
-          point3D_ids.push_back(kInvalidPoint3DId);
-        } else {
-          point3D_ids.push_back(static_cast<point3D_t>(point3D_id_signed));
-        }
+        int64_t id;
+        THROW_CHECK(line_stream2 >> id);
+        points2D.push_back({point, static_cast<point3D_t>(id)});
       }
     }
-
-    image.SetPoints2D(points2D);
-
-    for (point2D_t point2D_idx = 0; point2D_idx < image.NumPoints2D();
-         ++point2D_idx) {
-      if (point3D_ids[point2D_idx] != kInvalidPoint3DId) {
-        image.SetPoint3DForPoint2D(point2D_idx, point3D_ids[point2D_idx]);
-      }
-    }
+    image.SetPoints2D(std::move(points2D));
 
     if (is_legacy_reconstruction) {
       reconstruction.AddImageWithTrivialFrame(std::move(image), cam_from_world);
