@@ -126,6 +126,27 @@ void RigVerification(const std::shared_ptr<Database>& database,
   thread_pool.Wait();
 }
 
+// Match drains the verification queue before returning. Submit several
+// consecutive images together so one slow pair does not stall the next image.
+// Keep the public generator's one-image-at-a-time interface unchanged.
+class BatchedSequentialPairGenerator final : public SequentialPairGenerator {
+ public:
+  using SequentialPairGenerator::SequentialPairGenerator;
+
+  std::vector<std::pair<image_t, image_t>> Next() override {
+    constexpr size_t kMaxImages = 8;
+    constexpr size_t kTargetNumPairs = 64;
+    auto pairs = SequentialPairGenerator::Next();
+    for (size_t i = 1;
+         i < kMaxImages && pairs.size() < kTargetNumPairs && !HasFinished();
+         ++i) {
+      const auto next = SequentialPairGenerator::Next();
+      pairs.insert(pairs.end(), next.begin(), next.end());
+    }
+    return pairs;
+  }
+};
+
 class FeatureMatcherThread : public Thread {
  public:
   template <typename PairGeneratorType>
@@ -323,7 +344,12 @@ std::unique_ptr<Thread> CreateSequentialFeatureMatcher(
     const FeatureMatchingOptions& matching_options,
     const TwoViewGeometryOptions& geometry_options,
     const std::filesystem::path& database_path) {
-  return FeatureMatcherThread::Create<SequentialPairGenerator>(
+  // Loop detection also produces asynchronous vocabulary tree queries.
+  if (pairing_options.loop_detection) {
+    return FeatureMatcherThread::Create<SequentialPairGenerator>(
+        pairing_options, matching_options, geometry_options, database_path);
+  }
+  return FeatureMatcherThread::Create<BatchedSequentialPairGenerator>(
       pairing_options, matching_options, geometry_options, database_path);
 }
 

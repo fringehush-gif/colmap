@@ -101,7 +101,8 @@ TEST(CreateSequentialFeatureMatcher, Nominal) {
   const auto test_dir = CreateTestDir();
   const auto database_path = test_dir / "database.db";
   auto database = Database::Open(database_path);
-  CreateTestDatabase(/*num_images=*/5, *database);
+  constexpr int kNumImages = 11;
+  CreateTestDatabase(kNumImages, *database);
   database->ClearMatches();
   database->ClearTwoViewGeometries();
 
@@ -111,7 +112,7 @@ TEST(CreateSequentialFeatureMatcher, Nominal) {
 
   FeatureMatchingOptions matching_options;
   matching_options.use_gpu = false;
-  matching_options.num_threads = 1;
+  matching_options.num_threads = 2;
 
   TwoViewGeometryOptions geometry_options;
 
@@ -121,10 +122,14 @@ TEST(CreateSequentialFeatureMatcher, Nominal) {
   matcher->Start();
   matcher->Wait();
 
-  // With 5 images and overlap=2:
-  // (0,1), (0,2), (1,2), (1,3), (2,3), (2,4), (3,4)
-  EXPECT_EQ(database->ReadAllMatches().size(), 7);
-  EXPECT_EQ(database->ReadTwoViewGeometries().size(), 7);
+  // Check pairs spanning consecutive batches and the partial final batch.
+  for (image_t i = 1; i <= kNumImages; ++i) {
+    for (image_t j = i + 1; j <= kNumImages; ++j) {
+      const bool expected = j - i <= 2;
+      EXPECT_EQ(database->ExistsMatches(i, j), expected);
+      EXPECT_EQ(database->ExistsTwoViewGeometry(i, j), expected);
+    }
+  }
 }
 
 TEST(CreateSpatialFeatureMatcher, Nominal) {
