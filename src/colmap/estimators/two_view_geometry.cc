@@ -20,9 +20,11 @@
 #include "colmap/scene/camera.h"
 #include "colmap/util/hash_containers.h"
 #include "colmap/util/logging.h"
+#include "colmap/util/threading.h"
 #include "colmap/util/timer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 #include <Eigen/Geometry>
@@ -1805,7 +1807,8 @@ bool MaybeFitMissingTwoViewGeometryMatrix(
 
 }  // namespace
 
-void MaybeDecomposeRelativePoses(DatabaseCache* database_cache) {
+void MaybeDecomposeRelativePoses(DatabaseCache* database_cache,
+                                 const int num_threads) {
   Timer timer;
   timer.Start();
   LOG(INFO) << "Decomposing relative poses...";
@@ -1814,10 +1817,12 @@ void MaybeDecomposeRelativePoses(DatabaseCache* database_cache) {
   const auto& images = database_cache->Images();
   auto correspondence_graph = database_cache->CorrespondenceGraph();
 
-  size_t decompose_count = 0;
-  size_t decompose_failed_count = 0;
+  std::atomic<size_t> decompose_count{0};
+  std::atomic<size_t> decompose_failed_count{0};
 
-  for (const image_pair_t pair_id : correspondence_graph->ImagePairs()) {
+  // Each pair occurs once. Workers update distinct geometries without
+  // changing graph topology or the shared correspondence lists.
+  auto decompose = [&](const image_pair_t pair_id) {
     const auto [image_id1, image_id2] = PairIdToImagePair(pair_id);
 
     TwoViewGeometry two_view_geometry =
@@ -1825,7 +1830,7 @@ void MaybeDecomposeRelativePoses(DatabaseCache* database_cache) {
             image_id1, image_id2, /*extract_inlier_matches=*/false);
 
     if (two_view_geometry.cam2_from_cam1.has_value()) {
-      continue;
+      return;
     }
 
     const bool is_invalid =
@@ -1835,7 +1840,7 @@ void MaybeDecomposeRelativePoses(DatabaseCache* database_cache) {
         two_view_geometry.config == TwoViewGeometry::MULTIPLE;
 
     if (is_invalid) {
-      continue;
+      return;
     }
 
     correspondence_graph->ExtractMatchesBetweenImages(
@@ -1843,7 +1848,7 @@ void MaybeDecomposeRelativePoses(DatabaseCache* database_cache) {
     if (two_view_geometry.inlier_matches.empty()) {
       decompose_count++;
       decompose_failed_count++;
-      continue;
+      return;
     }
 
     const Image& image1 = images.at(image_id1);
@@ -1889,7 +1894,7 @@ void MaybeDecomposeRelativePoses(DatabaseCache* database_cache) {
                                               inlier_cam_rays2,
                                               &two_view_geometry)) {
       decompose_failed_count++;
-      continue;
+      return;
     }
 
     const bool success =
@@ -1906,15 +1911,39 @@ void MaybeDecomposeRelativePoses(DatabaseCache* database_cache) {
         two_view_geometry.cam2_from_cam1->translation() /= norm;
       }
       correspondence_graph->UpdateTwoViewGeometry(
-          image_id1, image_id2, two_view_geometry);
+          image_id1, image_id2, std::move(two_view_geometry));
     } else {
       decompose_failed_count++;
     }
+  };
+
+  const auto pair_ids = correspondence_graph->ImagePairs();
+  const size_t num_workers =
+      std::min<size_t>(GetEffectiveNumThreads(num_threads), pair_ids.size());
+  if (num_workers <= 1) {
+    for (const auto pair_id : pair_ids) {
+      decompose(pair_id);
+    }
+  } else {
+    std::atomic<size_t> next{0};
+    ThreadPool pool(num_workers);
+    for (size_t i = 0; i < num_workers; ++i) {
+      pool.AddTask([&]() {
+        while (true) {
+          const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= pair_ids.size()) {
+            break;
+          }
+          decompose(pair_ids[idx]);
+        }
+      });
+    }
+    pool.Wait();
   }
 
-  LOG(INFO) << StringPrintf("Decomposed %d relative poses (%d failed) in %.3fs",
-                            decompose_count,
-                            decompose_failed_count,
+  LOG(INFO) << StringPrintf("Decomposed %zu relative poses (%zu failed) in %.3fs",
+                            decompose_count.load(),
+                            decompose_failed_count.load(),
                             timer.ElapsedSeconds());
 }
 

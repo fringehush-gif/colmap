@@ -1747,7 +1747,7 @@ TEST(MaybeDecomposeRelativePoses, Nominal) {
 
   Reconstruction reconstruction;
   SyntheticDatasetOptions synthetic_dataset_options;
-  synthetic_dataset_options.num_rigs = 2;
+  synthetic_dataset_options.num_rigs = 3;
   synthetic_dataset_options.num_cameras_per_rig = 1;
   synthetic_dataset_options.num_frames_per_rig = 1;
   synthetic_dataset_options.num_points3D = 50;
@@ -1764,19 +1764,22 @@ TEST(MaybeDecomposeRelativePoses, Nominal) {
       1, 2, /*extract_inlier_matches=*/false);
   EXPECT_FALSE(geometry_before.cam2_from_cam1.has_value());
 
-  // Decompose poses - should update cache without throwing.
-  MaybeDecomposeRelativePoses(cache.get());
+  MaybeDecomposeRelativePoses(cache.get(), /*num_threads=*/2);
 
-  // Verify the geometry was updated with a decomposed pose.
-  TwoViewGeometry geometry_after = corr_graph->ExtractTwoViewGeometry(
+  const auto geometry_after = corr_graph->ExtractTwoViewGeometry(
       1, 2, /*extract_inlier_matches=*/false);
-  EXPECT_TRUE(geometry_after.cam2_from_cam1.has_value());
+  ASSERT_TRUE(geometry_after.cam2_from_cam1.has_value());
+  EXPECT_TRUE(corr_graph->ExtractTwoViewGeometry(1, 3, false)
+                  .cam2_from_cam1.has_value());
+  EXPECT_TRUE(corr_graph->ExtractTwoViewGeometry(2, 3, false)
+                  .cam2_from_cam1.has_value());
 
   // Calling again should skip already decomposed geometries.
   MaybeDecomposeRelativePoses(cache.get());
 
   TwoViewGeometry geometry_second = corr_graph->ExtractTwoViewGeometry(
       1, 2, /*extract_inlier_matches=*/false);
+  ASSERT_TRUE(geometry_second.cam2_from_cam1.has_value());
   EXPECT_EQ(geometry_after.cam2_from_cam1->rotation().coeffs(),
             geometry_second.cam2_from_cam1->rotation().coeffs());
   EXPECT_EQ(geometry_after.cam2_from_cam1->translation(),
