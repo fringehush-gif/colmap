@@ -134,27 +134,25 @@ void FeatureMatcherWorker::Run() {
 
   SignalValidSetup();
 
+  // Drain accepted pairs until the controller closes the input queue.
   while (true) {
-    if (IsStopped()) {
+    auto input_job = input_queue_->Pop();
+    if (!input_job.IsValid()) {
       break;
     }
+    auto& data = input_job.Data();
 
-    auto input_job = input_queue_->Pop();
-    if (input_job.IsValid()) {
-      auto& data = input_job.Data();
-
-      // Propagate errors (e.g., an unreadable image) to the controller
-      // instead of terminating the process from this thread.
-      if (!data.error) {
-        try {
-          MatchPair(*matcher, data);
-        } catch (...) {
-          data.error = std::current_exception();
-        }
+    // Propagate errors (e.g., an unreadable image) to the controller
+    // instead of terminating the process from this thread.
+    if (!data.error) {
+      try {
+        MatchPair(*matcher, data);
+      } catch (...) {
+        data.error = std::current_exception();
       }
-
-      THROW_CHECK(output_queue_->Push(std::move(data)));
     }
+
+    THROW_CHECK(output_queue_->Push(std::move(data)));
   }
 }
 
@@ -224,27 +222,25 @@ class VerifierWorker : public Thread {
 
  protected:
   void Run() override {
+    // Drain accepted pairs until the controller closes the input queue.
     while (true) {
-      if (IsStopped()) {
+      auto input_job = input_queue_->Pop();
+      if (!input_job.IsValid()) {
         break;
       }
+      auto& data = input_job.Data();
 
-      auto input_job = input_queue_->Pop();
-      if (input_job.IsValid()) {
-        auto& data = input_job.Data();
-
-        // Propagate errors (e.g., a corrupt database) to the controller
-        // instead of terminating the process from this thread.
-        if (!data.error) {
-          try {
-            Verify(data);
-          } catch (...) {
-            data.error = std::current_exception();
-          }
+      // Propagate errors (e.g., a corrupt database) to the controller
+      // instead of terminating the process from this thread.
+      if (!data.error) {
+        try {
+          Verify(data);
+        } catch (...) {
+          data.error = std::current_exception();
         }
-
-        THROW_CHECK(output_queue_->Push(std::move(data)));
       }
+
+      THROW_CHECK(output_queue_->Push(std::move(data)));
     }
   }
 

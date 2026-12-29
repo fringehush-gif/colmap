@@ -10,9 +10,11 @@
 #include "colmap/scene/synthetic.h"
 #include "colmap/sensor/bitmap.h"
 #include "colmap/sensor/models.h"
+#include "colmap/util/cancellation.h"
 #include "colmap/util/cuda.h"
 #include "colmap/util/testing.h"
 
+#include <csignal>
 #include <functional>
 #include <random>
 #include <string>
@@ -58,6 +60,7 @@ TestData CreateTestData(int num_images) {
   data.test_dir = CreateTestDir();
   const auto database_path = data.test_dir / "database.db";
   data.database = Database::Open(database_path);
+  data.database->ClearAllTables();
 
   Reconstruction reconstruction;
   SyntheticDatasetOptions options;
@@ -337,6 +340,23 @@ TEST(FeatureMatcherController, MatchMultiplePairs) {
   controller.Match(pairs);
 
   // 4 choose 2 = 6 pairs
+  EXPECT_EQ(data.database->ReadAllMatches().size(), 6);
+  EXPECT_EQ(data.database->ReadTwoViewGeometries().size(), 6);
+}
+
+TEST(FeatureMatcherController, DrainsBlockAfterInterrupt) {
+  auto data = CreateTestData(4);
+  data.database->ClearMatches();
+  data.database->ClearTwoViewGeometries();
+  auto options = DefaultMatchingOptions();
+  options.num_threads = 1;
+  ScopedSignalHandler signal_handler;
+  FeatureMatcherController controller(
+      options, TwoViewGeometryOptions(), data.cache);
+  ASSERT_TRUE(controller.Setup());
+  // An interrupt can arrive between the outer loop's stop check and Match.
+  ASSERT_EQ(std::raise(SIGINT), 0);
+  controller.Match(AllPairs(data.image_ids));
   EXPECT_EQ(data.database->ReadAllMatches().size(), 6);
   EXPECT_EQ(data.database->ReadTwoViewGeometries().size(), 6);
 }
