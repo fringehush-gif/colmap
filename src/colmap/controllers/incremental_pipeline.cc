@@ -52,12 +52,39 @@ DatabaseCache::Options CreateDatabaseCacheOptions(
   return database_cache_options;
 }
 
+// Implicit Schur revisits every observation on each CG iteration. Forming
+// the complement instead costs quadratic work per track. Extend the direct
+// solver range only when there are many observations relative to the camera
+// system and the observation-weighted mean track length is small.
+bool PreferDirectSparseSolver(const Reconstruction& reconstruction,
+                              const size_t default_limit) {
+  constexpr size_t kMaxNumImages = 2000;
+  const size_t num_images = reconstruction.NumRegImages();
+  if (num_images <= default_limit || num_images > kMaxNumImages) {
+    return false;
+  }
+
+  const size_t num_observations = reconstruction.ComputeNumObservations();
+  if (num_observations < num_images * num_images) {
+    return false;
+  }
+
+  constexpr size_t kMaxWeightedTrackLength = 12;
+  size_t sum_squared_lengths = 0;
+  for (const auto& [_, point] : reconstruction.Points3D()) {
+    const size_t length = point.track.Length();
+    sum_squared_lengths += length * length;
+  }
+  return sum_squared_lengths <= kMaxWeightedTrackLength * num_observations;
+}
+
 void IterativeGlobalRefinement(const IncrementalPipelineOptions& options,
                                const IncrementalMapper::Options& mapper_options,
                                IncrementalMapper& mapper,
                                std::function<bool()> check_if_stopped) {
   LOG(INFO) << "Retriangulation and Global bundle adjustment";
-  BundleAdjustmentOptions ba_options = options.GlobalBundleAdjustment();
+  BundleAdjustmentOptions ba_options =
+      options.GlobalBundleAdjustment(mapper.Reconstruction().get());
   ba_options.check_if_stopped = std::move(check_if_stopped);
   mapper.IterativeGlobalRefinement(options.ba_global_max_refinements,
                                    options.ba_global_max_refinement_change,
@@ -186,8 +213,10 @@ BundleAdjustmentOptions IncrementalPipelineOptions::LocalBundleAdjustment()
     options.ceres->min_num_images_gpu_solver = ba_min_num_images_gpu_solver;
     options.ceres->max_num_images_direct_dense_cpu_solver =
         ba_max_num_images_direct_dense_cpu_solver;
-    options.ceres->max_num_images_direct_sparse_cpu_solver =
-        ba_max_num_images_direct_sparse_cpu_solver;
+    if (ba_max_num_images_direct_sparse_cpu_solver >= 0) {
+      options.ceres->max_num_images_direct_sparse_cpu_solver =
+          ba_max_num_images_direct_sparse_cpu_solver;
+    }
     options.ceres->max_num_images_direct_dense_gpu_solver =
         ba_max_num_images_direct_dense_gpu_solver;
     options.ceres->max_num_images_direct_sparse_gpu_solver =
@@ -206,8 +235,8 @@ BundleAdjustmentOptions IncrementalPipelineOptions::LocalBundleAdjustment()
   return options;
 }
 
-BundleAdjustmentOptions IncrementalPipelineOptions::GlobalBundleAdjustment()
-    const {
+BundleAdjustmentOptions IncrementalPipelineOptions::GlobalBundleAdjustment(
+    const Reconstruction* reconstruction) const {
   BundleAdjustmentOptions options;
   options.print_summary = false;
   options.backend = ba_global_backend;
@@ -254,8 +283,17 @@ BundleAdjustmentOptions IncrementalPipelineOptions::GlobalBundleAdjustment()
     options.ceres->min_num_images_gpu_solver = ba_min_num_images_gpu_solver;
     options.ceres->max_num_images_direct_dense_cpu_solver =
         ba_max_num_images_direct_dense_cpu_solver;
-    options.ceres->max_num_images_direct_sparse_cpu_solver =
-        ba_max_num_images_direct_sparse_cpu_solver;
+    if (ba_max_num_images_direct_sparse_cpu_solver >= 0) {
+      options.ceres->max_num_images_direct_sparse_cpu_solver =
+          ba_max_num_images_direct_sparse_cpu_solver;
+    } else if (reconstruction && !ba_use_gpu &&
+               ba_global_backend == BundleAdjustmentBackend::CERES &&
+               PreferDirectSparseSolver(
+                   *reconstruction,
+                   options.ceres->max_num_images_direct_sparse_cpu_solver)) {
+      options.ceres->max_num_images_direct_sparse_cpu_solver =
+          static_cast<int>(reconstruction->NumRegImages());
+    }
     options.ceres->max_num_images_direct_dense_gpu_solver =
         ba_max_num_images_direct_dense_gpu_solver;
     options.ceres->max_num_images_direct_sparse_gpu_solver =
@@ -319,11 +357,15 @@ bool IncrementalPipelineOptions::Check() const {
   CHECK_OPTION_GE(ba_global_max_refinement_change, 0);
   CHECK_OPTION_GE(ba_min_num_images_gpu_solver, 0);
   CHECK_OPTION_GE(ba_max_num_images_direct_dense_cpu_solver, 0);
-  CHECK_OPTION_GE(ba_max_num_images_direct_sparse_cpu_solver, 0);
+  CHECK_OPTION_GE(ba_max_num_images_direct_sparse_cpu_solver, -1);
   CHECK_OPTION_GE(ba_max_num_images_direct_dense_gpu_solver, 0);
   CHECK_OPTION_GE(ba_max_num_images_direct_sparse_gpu_solver, 0);
-  CHECK_OPTION_LT(ba_max_num_images_direct_dense_cpu_solver,
-                  ba_max_num_images_direct_sparse_cpu_solver);
+  const int sparse_cpu_limit =
+      ba_max_num_images_direct_sparse_cpu_solver >= 0
+          ? ba_max_num_images_direct_sparse_cpu_solver
+          : CeresBundleAdjustmentOptions()
+                .max_num_images_direct_sparse_cpu_solver;
+  CHECK_OPTION_LT(ba_max_num_images_direct_dense_cpu_solver, sparse_cpu_limit);
   CHECK_OPTION_LT(ba_max_num_images_direct_dense_gpu_solver,
                   ba_max_num_images_direct_sparse_gpu_solver);
   CHECK_OPTION_GE(snapshot_frames_freq, 0);
@@ -886,7 +928,8 @@ void IncrementalPipeline::TriangulateReconstruction(
 
   if (!CheckIfStopped()) {
     LOG(INFO) << "Retriangulation and Global bundle adjustment";
-    BundleAdjustmentOptions ba_options = options_->GlobalBundleAdjustment();
+    BundleAdjustmentOptions ba_options =
+        options_->GlobalBundleAdjustment(reconstruction.get());
     ba_options.check_if_stopped = [this]() { return CheckIfStopped(); };
     mapper.IterativeGlobalRefinement(options_->ba_global_max_refinements,
                                      options_->ba_global_max_refinement_change,

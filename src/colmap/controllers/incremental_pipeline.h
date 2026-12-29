@@ -136,11 +136,11 @@ struct IncrementalPipelineOptions {
 
   // Image-count thresholds for automatic Ceres solver selection in both local
   // and global bundle adjustment. These do not affect the Caspar backend.
-  // The defaults mirror CeresBundleAdjustmentOptions; the
-  // DefaultSolverThresholds test guards against drift.
   int ba_min_num_images_gpu_solver = 50;
   int ba_max_num_images_direct_dense_cpu_solver = 50;
-  int ba_max_num_images_direct_sparse_cpu_solver = 1000;
+  // -1 keeps the Ceres default for local BA and adapts the global CPU
+  // threshold to the number and length of tracks.
+  int ba_max_num_images_direct_sparse_cpu_solver = -1;
   int ba_max_num_images_direct_dense_gpu_solver = 200;
   int ba_max_num_images_direct_sparse_gpu_solver = 4000;
 
@@ -210,7 +210,8 @@ struct IncrementalPipelineOptions {
   IncrementalMapper::Options Mapper() const;
   IncrementalTriangulator::Options Triangulation() const;
   BundleAdjustmentOptions LocalBundleAdjustment() const;
-  BundleAdjustmentOptions GlobalBundleAdjustment() const;
+  BundleAdjustmentOptions GlobalBundleAdjustment(
+      const Reconstruction* reconstruction = nullptr) const;
 
   // Returns the effective maximum number of local/global bundle adjustment
   // iterations. If the respective option is set to -1, the default of the

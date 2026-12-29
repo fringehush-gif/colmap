@@ -665,6 +665,13 @@ The following describes practical ways to reduce bundle adjustment runtime.
   In PyCOLMAP, set the corresponding ``ba_*`` fields on
   ``IncrementalPipelineOptions`` before calling ``incremental_mapping``.
 
+  The default ``--Mapper.ba_max_num_images_direct_sparse_cpu_solver -1``
+  keeps the 1,000-image CPU limit for local BA. For global CPU BA with
+  1,001 to 2,000 registered images, it also tries sparse direct solving
+  when there are at least as many observations as the square of the image
+  count and the observation-weighted mean track length is at most 12.
+  Set the option to ``1000`` to keep the previous fixed limit.
+
   .. Attention:: COLMAP's official CUDA-enabled binaries are not distributed with
      ceres[cuda] until Ceres 2.3 is officially released. To use the GPU solvers you
      must compile Ceres with the CUDA/cuDSS support and link that build to COLMAP.

@@ -190,7 +190,8 @@ void BindIncrementalPipeline(py::module& m) {
       .def_readwrite("ba_max_num_images_direct_sparse_cpu_solver",
                      &Opts::ba_max_num_images_direct_sparse_cpu_solver,
                      "Maximum number of images to use a Ceres direct sparse "
-                     "CPU solver in local and global BA.")
+                     "CPU solver in local and global BA. With -1, adapt the "
+                     "global limit to the reconstruction.")
       .def_readwrite("ba_max_num_images_direct_dense_gpu_solver",
                      &Opts::ba_max_num_images_direct_dense_gpu_solver,
                      "Maximum number of images to use a Ceres direct dense "
@@ -285,6 +286,7 @@ void BindIncrementalPipeline(py::module& m) {
            "Get local bundle adjustment options.")
       .def("get_global_bundle_adjustment",
            &Opts::GlobalBundleAdjustment,
+           "reconstruction"_a = py::none(),
            "Get global bundle adjustment options.")
       .def("is_initial_pair_provided",
            &Opts::IsInitialPairProvided,
