@@ -13,6 +13,8 @@
 #include "colmap/util/hash_containers.h"
 #include "colmap/util/types.h"
 
+#include <algorithm>
+#include <array>
 #include <fstream>
 #include <string>
 
@@ -157,8 +159,15 @@ void ReadImagesBinary(Reconstruction& reconstruction, std::istream& stream) {
   const NodeHashMap<image_t, Frame*> image_to_frame =
       ExtractImageToFramePtr(reconstruction);
 
-  std::vector<Eigen::Vector2d> points2D;
-  std::vector<point3D_t> point3D_ids;
+  // The file stores consecutive x, y, id triples. Point2D may contain
+  // padding for Eigen alignment, so read into a bounded buffer first.
+  struct BinaryPoint2D {
+    double x;
+    double y;
+    point3D_t point3D_id;
+  };
+  static_assert(sizeof(BinaryPoint2D) == 2 * sizeof(double) + sizeof(point3D_t));
+  std::array<BinaryPoint2D, 1024> buffer;
 
   const size_t num_reg_images = ReadBinaryLittleEndian<uint64_t>(&stream);
   for (size_t i = 0; i < num_reg_images; ++i) {
@@ -186,27 +195,28 @@ void ReadImagesBinary(Reconstruction& reconstruction, std::istream& stream) {
     std::getline(stream, image.Name(), '\0');
     THROW_CHECK(stream.good()) << "Image name must be null-terminated";
 
-    const size_t num_points2D = ReadBinaryLittleEndian<uint64_t>(&stream);
-
-    points2D.clear();
+    uint64_t num_points2D;
+    stream.read(reinterpret_cast<char*>(&num_points2D), sizeof(num_points2D));
+    THROW_CHECK(stream.good()) << "Missing binary image observation count";
+    num_points2D = LittleEndianToNative(num_points2D);
+    THROW_CHECK_LE(num_points2D, kInvalidPoint2DIdx);
+    std::vector<Point2D> points2D;
     points2D.reserve(num_points2D);
-    point3D_ids.clear();
-    point3D_ids.reserve(num_points2D);
-    for (size_t j = 0; j < num_points2D; ++j) {
-      const double x = ReadBinaryLittleEndian<double>(&stream);
-      const double y = ReadBinaryLittleEndian<double>(&stream);
-      points2D.emplace_back(x, y);
-      point3D_ids.push_back(ReadBinaryLittleEndian<point3D_t>(&stream));
-    }
-
-    image.SetPoints2D(points2D);
-
-    for (point2D_t point2D_idx = 0; point2D_idx < image.NumPoints2D();
-         ++point2D_idx) {
-      if (point3D_ids[point2D_idx] != kInvalidPoint3DId) {
-        image.SetPoint3DForPoint2D(point2D_idx, point3D_ids[point2D_idx]);
+    while (points2D.size() < num_points2D) {
+      const size_t count =
+          std::min<size_t>(buffer.size(), num_points2D - points2D.size());
+      stream.read(reinterpret_cast<char*>(buffer.data()),
+                  count * sizeof(BinaryPoint2D));
+      THROW_CHECK(stream.good()) << "Truncated binary image observations";
+      for (size_t j = 0; j < count; ++j) {
+        const auto& point = buffer[j];
+        const double x = LittleEndianToNative(point.x);
+        const double y = LittleEndianToNative(point.y);
+        points2D.push_back({Eigen::Vector2d(x, y),
+                            LittleEndianToNative(point.point3D_id)});
       }
     }
+    image.SetPoints2D(std::move(points2D));
 
     if (is_legacy_reconstruction) {
       reconstruction.AddImageWithTrivialFrame(std::move(image), cam_from_world);

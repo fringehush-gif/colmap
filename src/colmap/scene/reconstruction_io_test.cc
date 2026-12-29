@@ -353,6 +353,30 @@ TEST_P(ParameterizedReaderWriterTests, RoundtripImageNamesWithWhitespace) {
   EXPECT_EQ(orig.Images(), test.Images());
 }
 
+TEST(ReconstructionBinary, ReadImagesRejectsTruncatedObservations) {
+  Reconstruction original;
+  SyntheticDatasetOptions options;
+  options.num_rigs = 1;
+  options.num_cameras_per_rig = 1;
+  options.num_frames_per_rig = 1;
+  options.num_points3D = 0;
+  options.num_points2D_without_point3D = 1025;
+  SynthesizeDataset(options, &original);
+
+  std::stringstream cameras;
+  std::stringstream images;
+  WriteCamerasBinary(original, cameras);
+  WriteImagesBinary(original, images);
+  Reconstruction reconstruction;
+  ReadCamerasBinary(reconstruction, cameras);
+  std::string bytes = images.str();
+  bytes.pop_back();
+  images.str(bytes);
+  EXPECT_THAT([&] { ReadImagesBinary(reconstruction, images); },
+              testing::ThrowsMessage<std::invalid_argument>(
+                  testing::HasSubstr("Truncated binary image observations")));
+}
+
 TEST(ReconstructionBinary, ReadImagesRejectsUnterminatedNames) {
   std::stringstream stream;
   WriteBinaryLittleEndian<uint64_t>(&stream, 1);  // num_reg_images
