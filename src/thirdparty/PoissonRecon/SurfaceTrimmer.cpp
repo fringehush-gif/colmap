@@ -440,6 +440,7 @@ int Execute( AuxDataFactories ... auxDataFactories )
 	if( Verbose.set ) printf( "Value Range: [%f,%f]\n" , min , max );
 
 	double t=Time();
+	const size_t originalVertexCount = vertices.size();
 	for( size_t i=0 ; i<polygons.size() ; i++ ) SplitPolygon( polygons[i] , vertices , &ltPolygons , &gtPolygons , &ltFlags , &gtFlags , vertexTable , Trim.value );
 
 	if( IslandAreaRatio.value>0 )
@@ -460,80 +461,87 @@ int Execute( AuxDataFactories ... auxDataFactories )
 			_components.insert( _components.end() , ltComponents.begin() , ltComponents.end() );
 			_components.insert( _components.end() , gtComponents.begin() , gtComponents.end() );
 		}
-		std::vector< typename ComponentGraph< Index >::Node > nodes( _components.size() );
-
-		// Set the polygons within each component and compute areas
-		for( unsigned int i=0 ; i<_components.size() ; i++ )
+		std::vector< typename ComponentGraph< Index >::Node > nodes;
+		double area;
+		auto MergeComponents = [&]( size_t firstVertex )
 		{
-			nodes[i].polygonIndices.insert( nodes[i].polygonIndices.end() , _components[i].begin() , _components[i].end() );
-			for( auto iter=nodes[i].polygonIndices.begin() ; iter!=nodes[i].polygonIndices.end() ; iter++ ) nodes[i].area += PolygonArea< Real , Dim , Index , Vertex >( vertices , _polygons[ *iter ] );
-		}
-
-		// Compute the connectivity
-
-		// A map identifying half-edges along the boundaries of components and associating them with the component
-		std::unordered_map< HalfEdgeKey< Index > , Index , typename HalfEdgeKey< Index >::Hasher > componentBoundaryHalfEdges;
-		for( unsigned int i=0 ; i<_components.size() ; i++ )
-		{
-			// All the half-edges for a given component
-			std::unordered_set< HalfEdgeKey< Index > , typename HalfEdgeKey< Index >::Hasher > componentHalfEdges;
-			for( unsigned int j=0 ; j<_components[i].size() ; j++ )
+			nodes.clear();
+			nodes.resize( _components.size() );
+			// Set the polygons within each component and compute areas
+			for( unsigned int i=0 ; i<_components.size() ; i++ )
 			{
-				const std::vector< Index > &poly = _polygons[ _components[i][j] ];
-				for( unsigned int k=0 ; k<poly.size() ; k++ )
+				nodes[i].polygonIndices.insert( nodes[i].polygonIndices.end() , _components[i].begin() , _components[i].end() );
+				for( auto iter=nodes[i].polygonIndices.begin() ; iter!=nodes[i].polygonIndices.end() ; iter++ ) nodes[i].area += PolygonArea< Real , Dim , Index , Vertex >( vertices , _polygons[ *iter ] );
+			}
+
+			// Compute the connectivity
+
+			// A map identifying half-edges along the boundaries of components and associating them with the component
+			std::unordered_map< HalfEdgeKey< Index > , Index , typename HalfEdgeKey< Index >::Hasher > componentBoundaryHalfEdges;
+			for( unsigned int i=0 ; i<_components.size() ; i++ )
+			{
+				// All the half-edges for a given component
+				std::unordered_set< HalfEdgeKey< Index > , typename HalfEdgeKey< Index >::Hasher > componentHalfEdges;
+				for( unsigned int j=0 ; j<_components[i].size() ; j++ )
 				{
-					Index v1 = poly[k] , v2 = poly[ (k+1)%poly.size() ];
-					HalfEdgeKey< Index > eKey = HalfEdgeKey< Index >(v1,v2);
-					componentHalfEdges.insert( eKey );
+					const std::vector< Index > &poly = _polygons[ _components[i][j] ];
+					for( unsigned int k=0 ; k<poly.size() ; k++ )
+					{
+						Index v1 = poly[k] , v2 = poly[ (k+1)%poly.size() ];
+						if( v1<firstVertex || v2<firstVertex ) continue;
+						HalfEdgeKey< Index > eKey = HalfEdgeKey< Index >(v1,v2);
+						componentHalfEdges.insert( eKey );
+					}
+				}
+				for( auto iter=componentHalfEdges.begin() ; iter!=componentHalfEdges.end() ; iter++ )
+				{
+					HalfEdgeKey< Index > key = *iter;
+					HalfEdgeKey< Index > _key = key.opposite();
+					if( componentHalfEdges.find( _key )==componentHalfEdges.end() ) componentBoundaryHalfEdges[ key ] = (Index)i;
 				}
 			}
-			for( auto iter=componentHalfEdges.begin() ; iter!=componentHalfEdges.end() ; iter++ )
+
+			// A set identify the dual edges of the component graph
+			std::unordered_set< EdgeKey< Index > , typename EdgeKey< Index >::Hasher > componentEdges;
+			for( auto iter=componentBoundaryHalfEdges.begin() ; iter!=componentBoundaryHalfEdges.end() ; iter++ )
 			{
-				HalfEdgeKey< Index > key = *iter;
+				HalfEdgeKey< Index > key = iter->first;
 				HalfEdgeKey< Index > _key = key.opposite();
-				if( componentHalfEdges.find( _key )==componentHalfEdges.end() ) componentBoundaryHalfEdges[ key ] = (Index)i;
+				auto _iter = componentBoundaryHalfEdges.find( _key );
+				if( _iter!=componentBoundaryHalfEdges.end() ) componentEdges.insert( EdgeKey< Index >( iter->second , _iter->second ) );
 			}
-		}
-
-		// A set identify the dual edges of the component graph
-		std::unordered_set< EdgeKey< Index > , typename EdgeKey< Index >::Hasher > componentEdges;
-		for( auto iter=componentBoundaryHalfEdges.begin() ; iter!=componentBoundaryHalfEdges.end() ; iter++ )
-		{
-			HalfEdgeKey< Index > key = iter->first;
-			HalfEdgeKey< Index > _key = key.opposite();
-			auto _iter = componentBoundaryHalfEdges.find( _key );
-			if( _iter!=componentBoundaryHalfEdges.end() ) componentEdges.insert( EdgeKey< Index >( iter->second , _iter->second ) );
-		}
-		for( auto iter=componentEdges.begin() ; iter!=componentEdges.end() ; iter++ )
-		{
-			nodes[ iter->key1 ].neighbors.push_back( &nodes[ iter->key2 ] );
-			nodes[ iter->key2 ].neighbors.push_back( &nodes[ iter->key1 ] );
-		}
-		if( Debug.set ) ComponentGraph< Index >::SanityCheck( nodes.size() , [&]( size_t i ){ return &nodes[i]; } );
-
-		auto ComponentCount = [&]( void )
-		{
-			unsigned int count = 0;
-			for( unsigned int i=0 ; i<nodes.size() ; i++ ) if( nodes[i].polygonIndices.size() ) count++;
-			return count;
-		};
-
-		double area = 0;
-		for( unsigned int i=0 ; i<nodes.size() ; i++ ) area += nodes[i].area;
-
-		bool done = false;
-		while( !done )
-		{
-			done = true;
-			unsigned int idx = -1;
-			for( unsigned int i=0 ; i<nodes.size() ; i++ ) if( nodes[i].polygonIndices.size() && nodes[i].neighbors.size() ) if( idx==-1 || nodes[i].area<nodes[idx].area ) idx = i;
-			if( idx!=-1 && nodes[idx].area<area*IslandAreaRatio.value )
+			for( auto iter=componentEdges.begin() ; iter!=componentEdges.end() ; iter++ )
 			{
-				nodes[idx].merge();
-				done = false;
-				if( Debug.set ) ComponentGraph< Index >::SanityCheck( nodes.size() , [&]( size_t i ){ return &nodes[i]; } );
+				nodes[ iter->key1 ].neighbors.push_back( &nodes[ iter->key2 ] );
+				nodes[ iter->key2 ].neighbors.push_back( &nodes[ iter->key1 ] );
 			}
-		}
+			if( Debug.set ) ComponentGraph< Index >::SanityCheck( nodes.size() , [&]( size_t i ){ return &nodes[i]; } );
+
+			area = 0;
+			for( const auto &node : nodes ) area += node.area;
+
+			bool done = false;
+			while( !done )
+			{
+				done = true;
+				unsigned int idx = -1;
+				for( unsigned int i=0 ; i<nodes.size() ; i++ ) if( nodes[i].polygonIndices.size() && nodes[i].neighbors.size() ) if( idx==-1 || nodes[i].area<nodes[idx].area ) idx = i;
+				if( idx!=-1 && nodes[idx].area<area*IslandAreaRatio.value )
+				{
+					// Filtering changes hash iteration order. If a merge can
+					// choose among neighbors, retry with the original order.
+					if( firstVertex && nodes[idx].neighbors.size()>1 ) return false;
+					nodes[idx].merge();
+					done = false;
+					if( Debug.set ) ComponentGraph< Index >::SanityCheck( nodes.size() , [&]( size_t i ){ return &nodes[i]; } );
+				}
+			}
+
+			return true;
+		};
+		// SplitPolygon appends the vertices shared by both sides of the cut.
+		// Edges within one side already belong to a single connected component.
+		if( !MergeComponents( originalVertexCount ) ) MergeComponents( 0 );
 
 		ltPolygons.clear() , gtPolygons.clear();
 
