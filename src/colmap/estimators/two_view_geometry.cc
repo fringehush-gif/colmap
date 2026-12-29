@@ -1137,24 +1137,43 @@ TwoViewGeometry EstimateCalibratedTwoViewGeometry(
   const auto [matched_cam_rays1_with_jac, matched_cam_rays2_with_jac] =
       ExtractMatchedCamRaysWithJac(camera1, points1, camera2, points2, matches);
 
-  // Estimate epipolar models.
-
-  // The tangent Sampson residual is in pixels, matching the fundamental matrix
-  // and homography paths below, so all three share the same unscaled pixel
-  // threshold. This also removes the former CamFromImgThreshold conversion,
-  // whose single per-camera focal length is only exact at the principal point.
-  const RANSACOptions ransac_options = RansacOptionsWithMinInlierRatio(options);
-  LORANSAC<EssentialMatrixTangentSampsonEstimator,
-           EssentialMatrixTangentSampsonEstimator,
-           MEstimatorSupportMeasurer>
-      E_ransac(ransac_options);
-  const auto E_report =
-      E_ransac.Estimate(matched_cam_rays1_with_jac, matched_cam_rays2_with_jac);
-  geometry.E = E_report.model;
-
+  // Fit F first. Only use its support as a guide where the pixel
+  // epipolar model is applicable.
+  const bool undistorted_pinhole =
+      camera1.IsPerspectivePinhole() && camera1.IsUndistorted() &&
+      camera2.IsPerspectivePinhole() && camera2.IsUndistorted();
+  auto ransac_options = RansacOptionsWithMinInlierRatio(options);
   const auto F_report = EstimateFundamentalMatrix(
       options, ransac_options, matched_img_points1, matched_img_points2);
   geometry.F = F_report.model;
+
+  // F needs two more matches per sample than E. Keep the full E search
+  // for close calls within that margin. Otherwise budget for the smallest
+  // acceptable E support, accounting for sampling without replacement.
+  using Estimator = EssentialMatrixTangentSampsonEstimator;
+  constexpr int kMargin = FundamentalMatrixSevenPointEstimator::kMinNumSamples -
+                          Estimator::kMinNumSamples;
+  if (undistorted_pinhole && ransac_options.min_num_trials >= 0 &&
+      min_num_inliers >= Estimator::kMinNumSamples &&
+      F_report.support.num_inliers + kMargin < min_num_inliers) {
+    const size_t num_trials = RANSAC<Estimator>::ComputeNumTrials(
+        min_num_inliers,
+        matches.size(),
+        ransac_options.confidence,
+        ransac_options.dyn_num_trials_multiplier);
+    ransac_options.max_num_trials =
+        std::clamp<size_t>(num_trials,
+                           ransac_options.min_num_trials,
+                           ransac_options.max_num_trials);
+  }
+
+  // The tangent Sampson residual is in pixels, so all three models share
+  // the same unscaled threshold.
+  LORANSAC<Estimator, Estimator, MEstimatorSupportMeasurer> E_ransac(
+      ransac_options);
+  const auto E_report =
+      E_ransac.Estimate(matched_cam_rays1_with_jac, matched_cam_rays2_with_jac);
+  geometry.E = E_report.model;
 
   // Estimate planar or panoramic model.
   // Budget the estimation as above. The competing model depends on the branch
@@ -1167,8 +1186,7 @@ TwoViewGeometry EstimateCalibratedTwoViewGeometry(
   const RANSACOptions H_ransac_options =
       HomographyRansacOptions(options, competing_num_inliers, matches.size());
   HomographyMatrixReport H_report;
-  if (camera1.IsPerspectivePinhole() && camera1.IsUndistorted() &&
-      camera2.IsPerspectivePinhole() && camera2.IsUndistorted()) {
+  if (undistorted_pinhole) {
     auto pixel_report = LORANSAC<HomographyMatrixCheiralityEstimator,
                                  HomographyMatrixEstimator,
                                  MEstimatorSupportMeasurer>(H_ransac_options)
