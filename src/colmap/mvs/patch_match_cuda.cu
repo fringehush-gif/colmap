@@ -1297,6 +1297,7 @@ __global__ void SweepFromTopToBottom(
     }
 
     if (kFilterPhotoConsistency || kFilterGeomConsistency) {
+      const bool valid_depth = best_depth > 0.0f && isfinite(best_depth);
       int num_consistent = 0;
 
       float best_point[3];
@@ -1307,7 +1308,7 @@ __global__ void SweepFromTopToBottom(
       const float cos_min_triangulation_angle =
           cos(options.filter_min_triangulation_angle);
 
-      for (int image_idx = 0; image_idx < cost_map.GetDepth(); ++image_idx) {
+      for (int image_idx = 0; valid_depth && image_idx < cost_map.GetDepth(); ++image_idx) {
         float cos_triangulation_angle;
         float cos_incident_angle;
         ComputeViewingAngles(poses_texture,
@@ -1316,7 +1317,8 @@ __global__ void SweepFromTopToBottom(
                              image_idx,
                              &cos_triangulation_angle,
                              &cos_incident_angle);
-        if (cos_triangulation_angle > cos_min_triangulation_angle ||
+        if (!isfinite(cos_triangulation_angle) || !isfinite(cos_incident_angle) ||
+            cos_triangulation_angle > cos_min_triangulation_angle ||
             cos_incident_angle <= 0.0f) {
           continue;
         }
@@ -1356,7 +1358,7 @@ __global__ void SweepFromTopToBottom(
         }
       }
 
-      if (num_consistent < options.filter_min_num_consistent) {
+      if (!valid_depth || num_consistent < options.filter_min_num_consistent) {
         depth_map.Set(row, col, 0.0f);
         normal_map.Set(row, col, 0, 0.0f);
         normal_map.Set(row, col, 1, 0.0f);
@@ -1855,6 +1857,7 @@ __global__ void SweepFromTopToBottomCooperative(
     if (owner && valid) {
       const auto& best = data.hypotheses[lane][data.winner[lane]];
       if constexpr (kFilterPhotoConsistency || kFilterGeomConsistency) {
+        const bool valid_depth = best.depth > 0.0f && isfinite(best.depth);
         int num_consistent = 0;
         float point[3];
         ComputePointAtDepth(ref_camera, row, col, best.depth, point);
@@ -1862,7 +1865,7 @@ __global__ void SweepFromTopToBottomCooperative(
             likelihood_computer.ComputeNCCProb(1.0f - options.filter_min_ncc);
         const float cos_min_triangulation_angle =
             cos(options.filter_min_triangulation_angle);
-        for (int source = 0; source < cost_map.GetDepth(); ++source) {
+        for (int source = 0; valid_depth && source < cost_map.GetDepth(); ++source) {
           float cos_triangulation_angle;
           float cos_incident_angle;
           ComputeViewingAngles(poses_texture,
@@ -1871,7 +1874,8 @@ __global__ void SweepFromTopToBottomCooperative(
                                source,
                                &cos_triangulation_angle,
                                &cos_incident_angle);
-          if (cos_triangulation_angle > cos_min_triangulation_angle ||
+          if (!isfinite(cos_triangulation_angle) || !isfinite(cos_incident_angle) ||
+              cos_triangulation_angle > cos_min_triangulation_angle ||
               cos_incident_angle <= 0.0f) {
             continue;
           }
@@ -1891,7 +1895,7 @@ __global__ void SweepFromTopToBottomCooperative(
             ++num_consistent;
           }
         }
-        if (num_consistent < options.filter_min_num_consistent) {
+        if (!valid_depth || num_consistent < options.filter_min_num_consistent) {
           depth_map.Set(row, col, 0.0f);
           for (int axis = 0; axis < 3; ++axis) {
             normal_map.Set(row, col, axis, 0.0f);
