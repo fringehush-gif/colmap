@@ -17,7 +17,7 @@ namespace colmap {
 namespace mvs {
 namespace {
 
-TEST(StereoFusion, Integration) {
+void CheckFusionIntegration(const double cache_size) {
   const auto temp_dir = CreateTestDir();
   CreateDirIfNotExists(temp_dir / "sparse");
   CreateDirIfNotExists(temp_dir / "images");
@@ -79,7 +79,10 @@ TEST(StereoFusion, Integration) {
   options.max_num_pixels = 100;
   options.max_traversal_depth = 10;
   options.check_num_images = 10;
-  options.use_cache = false;
+  if (cache_size > 0) {
+    options.use_cache = true;
+    options.cache_size = cache_size;
+  }
 
   StereoFusion fusion(options, temp_dir, "COLMAP", "", "geometric");
   fusion.Run();
@@ -118,6 +121,14 @@ TEST(StereoFusion, Integration) {
   cancelled_fusion.Run();
   EXPECT_TRUE(stop_checked);
   EXPECT_TRUE(cancelled_fusion.GetFusedPoints().empty());
+}
+
+TEST(StereoFusion, Integration) { CheckFusionIntegration(0); }
+
+TEST(StereoFusion, CachedIntegration) {
+  CheckFusionIntegration(1);
+  // One KiB forces eviction even between the two small images.
+  CheckFusionIntegration(1.0 / (1024 * 1024));
 }
 
 TEST(ReadPointsVisibility, RoundTrip) {

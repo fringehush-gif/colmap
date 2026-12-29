@@ -48,6 +48,29 @@ int FindNextImage(const std::vector<std::vector<int>>& overlapping_images,
 
 }  // namespace internal
 
+// Cached fusion loads inputs on the calling thread, then hands the workspace
+// to one worker. Touch the same LRU on hits and leave loading and accounting
+// to CachedWorkspace on misses. A reference is used before the next lookup.
+class SingleReaderFusionWorkspace final : public CachedWorkspace {
+ public:
+  using CachedWorkspace::CachedWorkspace;
+
+  const DepthMap& GetDepthMap(const int image_idx) override {
+    const auto* map = cache_.Get(image_idx)->depth_map.get();
+    return map ? *map : CachedWorkspace::GetDepthMap(image_idx);
+  }
+
+  const NormalMap& GetNormalMap(const int image_idx) override {
+    const auto* map = cache_.Get(image_idx)->normal_map.get();
+    return map ? *map : CachedWorkspace::GetNormalMap(image_idx);
+  }
+
+  const Bitmap& GetBitmap(const int image_idx) override {
+    const auto* bitmap = cache_.Get(image_idx)->bitmap.get();
+    return bitmap ? *bitmap : CachedWorkspace::GetBitmap(image_idx);
+  }
+};
+
 // Scratch belongs to one row task and retains capacity only within that task.
 struct StereoFusion::FusionBuffers {
   void Clear() {
@@ -164,7 +187,8 @@ void StereoFusion::Run() {
       workspace_path_ / workspace_options.stereo_folder / "fusion.cfg");
   int num_threads = 1;
   if (options_.use_cache) {
-    workspace_ = std::make_unique<CachedWorkspace>(workspace_options);
+    workspace_ =
+        std::make_unique<SingleReaderFusionWorkspace>(workspace_options);
   } else {
     workspace_ = std::make_unique<Workspace>(workspace_options);
     workspace_->Load(image_names);

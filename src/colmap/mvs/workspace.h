@@ -93,6 +93,8 @@ class CachedWorkspace : public Workspace {
   const NormalMap& GetNormalMap(int image_idx) override;
 
  private:
+  friend class SingleReaderFusionWorkspace;
+
   class CachedImage {
    public:
     CachedImage() = default;
