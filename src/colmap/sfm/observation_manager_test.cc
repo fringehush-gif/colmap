@@ -679,6 +679,45 @@ TEST(ObservationManager, Point3DVisibilityScore) {
   EXPECT_EQ(obs_manager.NumVisiblePoints3D(kImageId1), 0);
 }
 
+TEST(ObservationManager, MergeClosesTrack) {
+  Reconstruction reconstruction;
+  GenerateReconstruction(4, reconstruction);
+  auto graph = std::make_shared<CorrespondenceGraph>();
+  for (image_t i = 1; i <= 4; ++i) {
+    graph->AddImage(i, 10);
+    if (i > 1) {
+      TwoViewGeometry geometry;
+      geometry.inlier_matches = {{0, 0}};
+      graph->AddTwoViewGeometry(i - 1, i, geometry);
+    }
+  }
+  graph->Finalize();
+  ObservationManager manager(reconstruction, graph);
+  Track left, right;
+  left.AddElement(1, 0);
+  left.AddElement(2, 0);
+  right.AddElement(3, 0);
+  right.AddElement(4, 0);
+  const auto a = manager.AddPoint3D(Eigen::Vector3d::UnitZ(), left);
+  const auto b = manager.AddPoint3D(Eigen::Vector3d::UnitZ(), right);
+  EXPECT_FALSE(manager.IsTrackClosed(a, *graph));
+  EXPECT_FALSE(manager.IsTrackClosed(b, *graph));
+  const auto merged = manager.MergePoints3D(a, b);
+  EXPECT_FALSE(manager.IsTrackClosed(a, *graph));
+  EXPECT_TRUE(manager.IsTrackClosed(merged, *graph));
+  EXPECT_FALSE(manager.IsTrackClosed(merged, CorrespondenceGraph()));
+
+  // Removing 2 exposes two edges. Removing 1 takes one of them away.
+  manager.DeleteObservation(2, 0);
+  EXPECT_FALSE(manager.IsTrackClosed(merged, *graph));
+  manager.DeleteObservation(1, 0);
+  EXPECT_FALSE(manager.IsTrackClosed(merged, *graph));
+  manager.AddObservation(merged, TrackElement(2, 0));
+  EXPECT_FALSE(manager.IsTrackClosed(merged, *graph));
+  manager.AddObservation(merged, TrackElement(1, 0));
+  EXPECT_TRUE(manager.IsTrackClosed(merged, *graph));
+}
+
 TEST(ObservationManager, AddImage) {
   // Images 1,2 start registered with a triangulated point. Image 3 arrives
   // incrementally with a match on a previously-unmatched point in image 1,
@@ -703,6 +742,7 @@ TEST(ObservationManager, AddImage) {
   const point3D_t point3D_id =
       obs_manager.AddPoint3D(Eigen::Vector3d(0, 0, 1), track);
 
+  EXPECT_TRUE(obs_manager.IsTrackClosed(point3D_id, *graph));
   // Image 3 arrives. Match {2, 1} hits image1:2 which had no prior
   // correspondences, so image 1's num_observations in the correspondence graph
   // goes 2 -> 3.
@@ -726,6 +766,7 @@ TEST(ObservationManager, AddImage) {
   obs_manager.AddImage(3);
   EXPECT_EQ(obs_manager.NumVisibleCorrespondences(3), 3);
 
+  EXPECT_FALSE(obs_manager.IsTrackClosed(point3D_id, *graph));
   // Image 3 sees the triangulated point via retroactive visibility.
   EXPECT_EQ(obs_manager.NumVisiblePoints3D(3), 1);
   EXPECT_EQ(obs_manager.NumObservations(3), 2);
@@ -753,11 +794,13 @@ TEST(ObservationManager, AddImage) {
   track2.AddElement(3, 1);
   const point3D_t point3D_id2 =
       obs_manager.AddPoint3D(Eigen::Vector3d(1, 0, 1), track2);
+  EXPECT_TRUE(obs_manager.IsTrackClosed(point3D_id, *graph));
   // Both visible features occupy the same image-3 pyramid cell.
   EXPECT_EQ(obs_manager.NumVisiblePoints3D(3), 2);
   EXPECT_EQ(obs_manager.Point3DVisibilityScore(3), visibility_score);
   {
     ObservationManager rebuilt(reconstruction, graph);
+    EXPECT_TRUE(rebuilt.IsTrackClosed(point3D_id, *graph));
     EXPECT_EQ(rebuilt.NumVisiblePoints3D(3), 2);
     EXPECT_EQ(rebuilt.Point3DVisibilityScore(3), visibility_score);
   }
@@ -765,6 +808,7 @@ TEST(ObservationManager, AddImage) {
   obs_manager.DeleteObservation(1, 0);
   EXPECT_EQ(obs_manager.NumVisiblePoints3D(3), 2);
   EXPECT_EQ(obs_manager.Point3DVisibilityScore(3), visibility_score);
+  EXPECT_FALSE(obs_manager.IsTrackClosed(point3D_id, *graph));
   obs_manager.DeletePoint3D(point3D_id);
   EXPECT_EQ(obs_manager.NumVisiblePoints3D(3), 1);
   EXPECT_EQ(obs_manager.Point3DVisibilityScore(3), visibility_score);

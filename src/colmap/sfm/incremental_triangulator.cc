@@ -568,7 +568,8 @@ size_t IncrementalTriangulator::Continue(
 
 size_t IncrementalTriangulator::Merge(const Options& options,
                                       const point3D_t point3D_id) {
-  if (!reconstruction_.ExistsPoint3D(point3D_id)) {
+  if (obs_manager_->IsTrackClosed(point3D_id, *correspondence_graph_) ||
+      !reconstruction_.ExistsPoint3D(point3D_id)) {
     return 0;
   }
 
@@ -666,7 +667,8 @@ size_t IncrementalTriangulator::Complete(const Options& options,
                                          const point3D_t point3D_id) {
   size_t num_completed = 0;
 
-  if (!reconstruction_.ExistsPoint3D(point3D_id)) {
+  if (obs_manager_->IsTrackClosed(point3D_id, *correspondence_graph_) ||
+      !reconstruction_.ExistsPoint3D(point3D_id)) {
     return num_completed;
   }
 

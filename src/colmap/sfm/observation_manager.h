@@ -150,6 +150,16 @@ class ObservationManager {
   // triangulated point in another image.
   inline point2D_t NumVisiblePoints3D(image_t image_id) const;
 
+  // A track with no outgoing matches can neither grow nor merge.
+  // Like visibility statistics, this assumes that changes to observations
+  // and additions to the graph go through this manager.
+  bool IsTrackClosed(point3D_t point3D_id,
+                     const CorrespondenceGraph& graph) const {
+    const auto it = num_external_corrs_.find(point3D_id);
+    return &graph == correspondence_graph_.get() &&
+           it != num_external_corrs_.end() && it->second == 0;
+  }
+
   // Get the score of triangulated observations. In contrast to
   // `NumVisiblePoints3D`, this score also captures the distribution
   // of triangulated observations in the image. This is useful to select
@@ -220,6 +230,9 @@ class ObservationManager {
   FlatHashMap<image_pair_t, ImagePairStat> image_pair_stats_;
   FlatHashMap<image_t, ImageStat> image_stats_;
   FlatHashSet<frame_t> reg_frame_ids_;
+  // Number of matches from each track to observations outside it, including
+  // observations in images that have not been registered yet.
+  FlatHashMap<point3D_t, size_t> num_external_corrs_;
 };
 
 std::ostream& operator<<(std::ostream& stream,
