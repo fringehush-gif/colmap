@@ -9,6 +9,7 @@ COLMAP_ADD_LIBRARY(
         consistency_graph.h consistency_graph.cc
         delaunay_meshing.h delaunay_meshing.cc
         depth_map.h depth_map.cc
+        source_depth_table.h
         fusion.h fusion.cc
         image.h image.cc
         mat.h mat.cc

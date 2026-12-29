@@ -10,6 +10,7 @@
 #define _USE_MATH_DEFINES
 
 #include "colmap/mvs/patch_match_cuda.h"
+#include "colmap/mvs/source_depth_table.h"
 #include "colmap/util/cuda.h"
 #include "colmap/util/cudacc.h"
 #include "colmap/util/logging.h"
@@ -19,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <sstream>
+#include <type_traits>
 
 // The number of threads per Cuda thread block. Warning: Do not change this
 // value, since the templated window sizes rely on this value.
@@ -44,6 +46,18 @@ struct RefCamera {
 
   float K[4];      // fx, cx, fy, cy
   float inv_K[4];  // 1/fx, -cx/fx, 1/fy, -cy/fy
+};
+
+struct SourceDepths {
+  cudaTextureObject_t texture;
+  GpuMatView<float> table;
+
+  __device__ float Read(float x, float y, int layer) const {
+    if (table.ptr == nullptr) {
+      return tex2DLayered<float>(texture, x, y, layer);
+    }
+    return table.Get(layer, tex2DLayered<uint16_t>(texture, x, y, layer));
+  }
 };
 
 }  // namespace
@@ -600,7 +614,7 @@ struct PhotoConsistencyCostComputer {
 __device__ inline float ComputeGeomConsistencyCost(
     const RefCamera& ref_camera,
     const cudaTextureObject_t poses_texture,
-    const cudaTextureObject_t src_depth_maps_texture,
+    const SourceDepths src_depth_maps_texture,
     const float row,
     const float col,
     const float depth,
@@ -634,10 +648,9 @@ __device__ inline float ComputeGeomConsistencyCost(
   // Extract depth in source image.
   const bool transposed = tex2D<float>(poses_texture, 43, image_idx) != 0;
   const float src_depth =
-      tex2DLayered<float>(src_depth_maps_texture,
-                          (transposed ? src_row : src_col) + 0.5f,
-                          (transposed ? src_col : src_row) + 0.5f,
-                          image_idx);
+      src_depth_maps_texture.Read((transposed ? src_row : src_col) + 0.5f,
+                                  (transposed ? src_col : src_row) + 0.5f,
+                                  image_idx);
 
   // Projection outside of source image.
   if (src_depth == 0.0f) {
@@ -956,7 +969,7 @@ __global__ void SweepFromTopToBottom(
     const GpuMatView<float> ref_sum_image,
     const GpuMatView<float> ref_squared_sum_image,
     const cudaTextureObject_t src_images_texture,
-    const cudaTextureObject_t src_depth_maps_texture,
+    const SourceDepths src_depth_maps_texture,
     const cudaTextureObject_t poses_texture,
     const SweepOptions options) {
   const int col = blockDim.x * blockIdx.x + threadIdx.x;
@@ -1436,6 +1449,13 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
 
   const float total_num_steps = options_.num_iterations * 4;
 
+  const SourceDepths depths{
+      src_depth_codes_ ? src_depth_codes_->GetObj()
+                       : (src_depth_maps_texture_
+                              ? src_depth_maps_texture_->GetObj()
+                              : 0),
+      src_depth_table_ ? src_depth_table_->View() : GpuMatView<float>{}};
+
   SweepOptions sweep_options;
   sweep_options.depth_min = options_.depth_min;
   sweep_options.depth_max = options_.depth_max;
@@ -1492,9 +1512,7 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
           ref_image_->sum_image->View(),                    \
           ref_image_->squared_sum_image->View(),            \
           src_images_texture_->GetObj(),                    \
-          src_depth_maps_texture_ == nullptr                \
-              ? 0                                           \
-              : src_depth_maps_texture_->GetObj(),          \
+          depths,                                           \
           poses_texture_[rotation_in_half_pi_]->GetObj(),   \
           sweep_options);
 
@@ -1697,37 +1715,6 @@ void PatchMatchCuda::InitSourceImages() {
     } else {
       max_width = max_short_side;
     }
-    const float kDefaultValue = 0.0f;
-    std::vector<float> src_depth_maps_host_data(
-        static_cast<size_t>(max_width * max_height *
-                            problem_.src_image_idxs.size()),
-        kDefaultValue);
-    for (size_t i = 0; i < problem_.src_image_idxs.size(); ++i) {
-      const DepthMap& depth_map =
-          problem_.depth_maps->at(problem_.src_image_idxs[i]);
-      float* dest =
-          src_depth_maps_host_data.data() + max_width * max_height * i;
-      if (depth_map.GetWidth() > max_width ||
-          depth_map.GetHeight() > max_height) {
-        constexpr size_t kTile = 32;
-        for (size_t y = 0; y < depth_map.GetHeight(); y += kTile) {
-          const size_t end = std::min(y + kTile, depth_map.GetHeight());
-          for (size_t x = 0; x < depth_map.GetWidth(); ++x) {
-            for (size_t r = y; r < end; ++r) {
-              dest[x * max_width + r] = depth_map.Get(r, x);
-            }
-          }
-        }
-        continue;
-      }
-      for (size_t r = 0; r < depth_map.GetHeight(); ++r) {
-        memcpy(dest,
-               depth_map.GetPtr() + r * depth_map.GetWidth(),
-               depth_map.GetWidth() * sizeof(float));
-        dest += max_width;
-      }
-    }
-
     // Create source depth maps texture.
     cudaTextureDesc texture_desc;
     memset(&texture_desc, 0, sizeof(texture_desc));
@@ -1737,12 +1724,71 @@ void PatchMatchCuda::InitSourceImages() {
     texture_desc.filterMode = cudaFilterModePoint;
     texture_desc.readMode = cudaReadModeElementType;
     texture_desc.normalizedCoords = false;
-    src_depth_maps_texture_ = CudaArrayLayeredTexture<float>::FromHostArray(
-        texture_desc,
-        max_width,
-        max_height,
-        problem_.src_image_idxs.size(),
-        src_depth_maps_host_data.data());
+
+    const size_t layers = problem_.src_image_idxs.size();
+    const size_t pixels = max_width * max_height;
+    const auto upload = [&](auto value, auto& texture) {
+      using T = decltype(value);
+      std::vector<T> padded(pixels * layers);
+      std::vector<uint16_t> codes;
+      std::vector<float> tables;
+      if constexpr (std::is_same_v<T, uint16_t>) {
+        tables.resize(layers * internal::kDepthTableSize);
+      }
+      for (size_t i = 0; i < layers; ++i) {
+        const DepthMap& depth_map =
+            problem_.depth_maps->at(problem_.src_image_idxs[i]);
+        const T* data;
+        if constexpr (std::is_same_v<T, uint16_t>) {
+          if (!internal::EncodeSourceDepth(
+                  depth_map.GetData(),
+                  &codes,
+                  tables.data() + i * internal::kDepthTableSize)) {
+            return false;
+          }
+          data = codes.data();
+        } else {
+          data = depth_map.GetPtr();
+        }
+        T* dest = padded.data() + pixels * i;
+        if (depth_map.GetWidth() > max_width ||
+            depth_map.GetHeight() > max_height) {
+          constexpr size_t kTile = 32;
+          for (size_t y = 0; y < depth_map.GetHeight(); y += kTile) {
+            const size_t end = std::min(y + kTile, depth_map.GetHeight());
+            for (size_t x = 0; x < depth_map.GetWidth(); ++x) {
+              for (size_t r = y; r < end; ++r) {
+                dest[x * max_width + r] = data[r * depth_map.GetWidth() + x];
+              }
+            }
+          }
+          continue;
+        }
+        for (size_t r = 0; r < depth_map.GetHeight(); ++r) {
+          memcpy(dest,
+                 data + r * depth_map.GetWidth(),
+                 depth_map.GetWidth() * sizeof(T));
+          dest += max_width;
+        }
+      }
+      texture = CudaArrayLayeredTexture<T>::FromHostArray(
+          texture_desc, max_width, max_height, layers, padded.data());
+      if constexpr (std::is_same_v<T, uint16_t>) {
+        src_depth_table_ = std::make_unique<GpuMat<float>>(
+            internal::kDepthTableSize, layers);
+        src_depth_table_->CopyToDevice(
+            tables.data(), internal::kDepthTableSize * sizeof(float));
+      }
+      return true;
+    };
+    if (options_.compress_source_depth &&
+        pixels > 2 * internal::kDepthTableSize) {
+      if (upload(uint16_t{}, src_depth_codes_)) {
+        return;
+      }
+      LOG(WARNING) << "Source depth table full, using float depths";
+    }
+    upload(float{}, src_depth_maps_texture_);
   }
 }
 
@@ -1844,10 +1890,12 @@ void PatchMatchCuda::InitTransforms() {
       ComposeInverseProjectionMatrix(src_K, rel_R, rel_T, inv_P);
       memcpy(poses_host_data.data() + offset, inv_P, 12 * sizeof(float));
       offset += 12;
-      poses_host_data[offset++] =
-          src_depth_maps_texture_ &&
-          (image.GetWidth() > src_depth_maps_texture_->GetWidth() ||
-           image.GetHeight() > src_depth_maps_texture_->GetHeight());
+      const auto transposed = [&](const auto& texture) {
+        return texture && (image.GetWidth() > texture->GetWidth() ||
+                           image.GetHeight() > texture->GetHeight());
+      };
+      poses_host_data[offset++] = transposed(src_depth_maps_texture_) ||
+                                  transposed(src_depth_codes_);
     }
 
     poses_texture_[i] = CudaArrayLayeredTexture<float>::FromHostArray(

@@ -166,6 +166,10 @@ void BindMVS(py::module& m) {
           .def_readwrite("write_consistency_graph",
                          &PMOpts::write_consistency_graph,
                          "Whether to write the consistency graph.")
+          .def_readwrite("compress_source_depth",
+                         &PMOpts::compress_source_depth,
+                         "Use lossy source depth tables for geometric "
+                         "consistency when they fit and save memory.")
           .def_readwrite("num_threads",
                          &PMOpts::num_threads,
                          "Number of threads for processing. "

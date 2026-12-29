@@ -12,6 +12,7 @@
 #include "colmap/mvs/patch_match.h"
 #include "colmap/util/cuda_to_hip.h"
 
+#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <vector>
@@ -69,6 +70,8 @@ class PatchMatchCuda {
   std::unique_ptr<CudaArrayLayeredTexture<uint8_t>> ref_image_texture_;
   std::unique_ptr<CudaArrayLayeredTexture<uint8_t>> src_images_texture_;
   std::unique_ptr<CudaArrayLayeredTexture<float>> src_depth_maps_texture_;
+  std::unique_ptr<CudaArrayLayeredTexture<uint16_t>> src_depth_codes_;
+  std::unique_ptr<GpuMat<float>> src_depth_table_;
 
   // Relative poses from rotated versions of reference image to source images
   // corresponding to _rotationInHalfPi:

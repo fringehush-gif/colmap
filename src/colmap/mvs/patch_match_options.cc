@@ -37,6 +37,7 @@ void PatchMatchOptions::Print() const {
   PrintOption(filter_min_num_consistent);
   PrintOption(filter_geom_consistency_max_cost);
   PrintOption(write_consistency_graph);
+  PrintOption(compress_source_depth);
   PrintOption(allow_missing_files);
   PrintOption(num_threads);
 }
