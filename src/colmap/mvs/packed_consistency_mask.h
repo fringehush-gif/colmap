@@ -3,7 +3,9 @@
 #pragma once
 
 #include "colmap/mvs/gpu_mat.h"
+#include "colmap/util/logging.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -43,28 +45,45 @@ struct PackedConsistencyMaskView {
 
 inline std::vector<int> DecodePackedConsistencyMask(
     const Mat<uint8_t>& mask, const std::vector<int>& source_image_idxs) {
-  std::vector<int> consistent_image_idxs;
-  std::vector<int> pixel_consistent_image_idxs;
-  pixel_consistent_image_idxs.reserve(source_image_idxs.size());
-  for (size_t r = 0; r < mask.GetHeight(); ++r) {
-    for (size_t c = 0; c < mask.GetWidth(); ++c) {
-      pixel_consistent_image_idxs.clear();
-      for (size_t source = 0; source < source_image_idxs.size(); ++source) {
-        if (mask.Get(r, c, source / 8) & PackedConsistencyMaskBit(source)) {
-          pixel_consistent_image_idxs.push_back(source_image_idxs[source]);
-        }
-      }
-      if (!pixel_consistent_image_idxs.empty()) {
-        consistent_image_idxs.push_back(c);
-        consistent_image_idxs.push_back(r);
-        consistent_image_idxs.push_back(pixel_consistent_image_idxs.size());
-        consistent_image_idxs.insert(consistent_image_idxs.end(),
-                                     pixel_consistent_image_idxs.begin(),
-                                     pixel_consistent_image_idxs.end());
-      }
+  const size_t num_pixels = mask.GetWidth() * mask.GetHeight();
+  if (num_pixels == 0 || source_image_idxs.empty()) {
+    return {};
+  }
+  // Count flags in contiguous planes before allocating the output records.
+  const auto& data = mask.GetData();
+  THROW_CHECK_GE(data.size() / num_pixels,
+                 PackedConsistencyMaskDepth(source_image_idxs.size()));
+  std::vector<uint8_t> occupied(num_pixels, 0);
+  size_t num_ids = 0;
+  for (size_t d = 0; d < source_image_idxs.size(); ++d) {
+    const auto* plane = data.data() + (d / 8) * num_pixels;
+    for (size_t i = 0; i < num_pixels; ++i) {
+      const bool valid = (plane[i] & PackedConsistencyMaskBit(d)) != 0;
+      occupied[i] |= valid;
+      num_ids += valid;
     }
   }
-  return consistent_image_idxs;
+  std::vector<int> result;
+  result.reserve(num_ids + 3 * std::count(occupied.begin(), occupied.end(), 1));
+  std::vector<int> record(3 + source_image_idxs.size());
+  for (size_t r = 0; r < mask.GetHeight(); ++r) {
+    for (size_t c = 0; c < mask.GetWidth(); ++c) {
+      if (!occupied[r * mask.GetWidth() + c]) {
+        continue;
+      }
+      size_t count = 0;
+      for (size_t d = 0; d < source_image_idxs.size(); ++d) {
+        // Rejected sources leave the next slot available for reuse.
+        record[3 + count] = source_image_idxs[d];
+        count += (mask.Get(r, c, d / 8) & PackedConsistencyMaskBit(d)) != 0;
+      }
+      record[0] = c;
+      record[1] = r;
+      record[2] = count;
+      result.insert(result.end(), record.begin(), record.begin() + 3 + count);
+    }
+  }
+  return result;
 }
 
 }  // namespace mvs

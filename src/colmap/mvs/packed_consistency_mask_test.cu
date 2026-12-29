@@ -47,6 +47,24 @@ TEST(PackedConsistencyMask, PackRotateDecodeSourceOrder) {
             expected);
 }
 
+TEST(PackedConsistencyMask, EmptyAndUnaligned) {
+  const std::vector<int> ids = {77, 9, 2, 31, 8, 999, 44, 66, 0};
+  for (const Mat<uint8_t>& mask : {Mat<uint8_t>(), Mat<uint8_t>(0, 3, 2),
+                                    Mat<uint8_t>(3, 0, 2),
+                                    Mat<uint8_t>(3, 2, 2)}) {
+    EXPECT_TRUE(DecodePackedConsistencyMask(mask, ids).empty());
+  }
+  Mat<uint8_t> mask(3, 2, 2);
+  mask.Set(0, 0, 1, 0xfe);
+  mask.Set(0, 1, 0, 0x81);
+  mask.Set(0, 1, 1, 0xff);
+  mask.Set(1, 2, 0, 0x42);
+  EXPECT_EQ(DecodePackedConsistencyMask(mask, ids),
+            (std::vector<int>{1, 0, 3, 77, 66, 0, 2, 1, 2, 9, 44}));
+  EXPECT_TRUE(DecodePackedConsistencyMask(mask, {}).empty());
+  EXPECT_ANY_THROW(DecodePackedConsistencyMask(Mat<uint8_t>(3, 2, 1), ids));
+}
+
 }  // namespace
 }  // namespace mvs
 }  // namespace colmap
