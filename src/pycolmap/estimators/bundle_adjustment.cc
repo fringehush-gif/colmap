@@ -244,9 +244,8 @@ void BindBundleAdjuster(py::module& m) {
           .def_readwrite(
               "min_num_residuals_for_cpu_multi_threading",
               &CeresBAOpts::min_num_residuals_for_cpu_multi_threading,
-              "Minimum number of residuals to enable multi-threading. Note "
-              "that single-threaded is typically better for small bundle "
-              "adjustment problems due to the overhead of threading.")
+              "Minimum residual count for multi-threading. Use -1 to scale "
+              "the thread count with the number of residuals.")
           .def_readwrite("max_num_images_direct_dense_cpu_solver",
                          &CeresBAOpts::max_num_images_direct_dense_cpu_solver,
                          "Threshold to switch between direct, sparse, and "

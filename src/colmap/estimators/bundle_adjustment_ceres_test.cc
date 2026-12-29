@@ -117,6 +117,43 @@ PosePriorScene SynthesizePosePriorScene(int num_cameras_per_rig,
   return scene;
 }
 
+TEST(CeresBundleAdjustmentOptions, ScaleThreadsWithProblemSize) {
+  CeresBundleAdjustmentOptions options;
+  options.solver_options.num_threads = 8;
+  options.min_num_residuals_for_cpu_multi_threading = -1;
+  double x = 0;
+  ceres::Problem problem;
+  const auto num_threads = [&]() {
+    return options.CreateSolverOptions(BundleAdjustmentConfig(), problem)
+        .num_threads;
+  };
+  EXPECT_EQ(num_threads(), 1);
+  problem.AddResidualBlock(
+      new ceres::NormalPrior(Eigen::MatrixXd::Ones(24000, 1),
+                             Eigen::VectorXd::Zero(1)),
+      nullptr,
+      &x);
+  EXPECT_EQ(num_threads(), 3);
+  options.solver_options.num_threads = 2;
+  EXPECT_EQ(num_threads(), 1);
+
+  // Explicit thresholds retain the all-or-one behavior.
+  options.min_num_residuals_for_cpu_multi_threading = 24001;
+  EXPECT_EQ(num_threads(), 1);
+  options.min_num_residuals_for_cpu_multi_threading = 24000;
+  EXPECT_EQ(num_threads(), 2);
+
+  options.min_num_residuals_for_cpu_multi_threading = -1;
+  problem.AddResidualBlock(
+      new ceres::NormalPrior(Eigen::MatrixXd::Ones(32000, 1),
+                             Eigen::VectorXd::Zero(1)),
+      nullptr,
+      &x);
+  EXPECT_EQ(num_threads(), 2);
+  options.solver_options.num_threads = 4;
+  EXPECT_EQ(num_threads(), 4);
+}
+
 #ifdef COLMAP_CUDA_ENABLED
 TEST(CeresBundleAdjustmentOptions, FallsBackToCpuWithoutCudaDevice) {
   if (GetNumCudaDevices() > 0) {

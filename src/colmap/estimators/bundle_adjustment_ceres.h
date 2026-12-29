@@ -47,8 +47,11 @@ struct CeresBundleAdjustmentOptions {
 
   // Heuristic threshold on the minimum number of residuals to enable
   // multi-threading. Note that single-threaded is typically better for small
-  // bundle adjustment problems due to the overhead of threading.
-  int min_num_residuals_for_cpu_multi_threading = 50000;
+  // bundle adjustment problems due to the overhead of threading. Set to -1
+  // to scale the thread count with the number of residuals instead.
+  static constexpr int kDefaultMinNumResidualsForThreading = 50000;
+  int min_num_residuals_for_cpu_multi_threading =
+      kDefaultMinNumResidualsForThreading;
 
   // Heuristic thresholds to switch between direct, sparse, and iterative
   // solvers. These thresholds may not be optimal for all types of problems.

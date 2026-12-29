@@ -175,11 +175,23 @@ ceres::Solver::Options CeresBundleAdjustmentOptions::CreateSolverOptions(
     }
   }
 
-  if (problem.NumResiduals() < min_num_residuals_for_cpu_multi_threading) {
-    custom_solver_options.num_threads = 1;
+  const int num_threads =
+      GetEffectiveNumThreads(custom_solver_options.num_threads);
+  const bool auto_threads = min_num_residuals_for_cpu_multi_threading == -1;
+  if (auto_threads && num_threads > 2) {
+    // Local BA can benefit from a few threads even when it is too small
+    // to amortize scheduling and Schur accumulation across all cores.
+    constexpr int kResidualsPerThread = 8000;
+    custom_solver_options.num_threads = std::min(
+        num_threads, std::max(1, problem.NumResiduals() / kResidualsPerThread));
   } else {
+    // With only two workers the overhead can outweigh the additional
+    // parallelism on medium problems. Keep the standalone BA threshold.
+    const int threshold = auto_threads
+                              ? kDefaultMinNumResidualsForThreading
+                              : min_num_residuals_for_cpu_multi_threading;
     custom_solver_options.num_threads =
-        GetEffectiveNumThreads(custom_solver_options.num_threads);
+        problem.NumResiduals() < threshold ? 1 : num_threads;
   }
 
   std::string solver_error;
