@@ -261,12 +261,10 @@ ONNXModel::ONNXModel(const std::string& model_path,
     : allow_session_replicas_(allow_session_replicas),
 #ifdef COLMAP_CUDA_ENABLED
       shrink_arena_when_memory_low_(shrink_arena_when_memory_low),
-      cuda_memory_pattern_(cuda_memory_pattern),
 #endif
       inference_limiter_(std::move(inference_limiter)) {
 #ifndef COLMAP_CUDA_ENABLED
   (void)shrink_arena_when_memory_low;
-  (void)cuda_memory_pattern;
 #endif
   {
     static std::mutex download_mutex;
@@ -274,10 +272,12 @@ ONNXModel::ONNXModel(const std::string& model_path,
     model_path_ = MaybeDownloadAndCacheFile(model_path).string();
   }
 
-  num_eff_threads_ = GetEffectiveNumThreads(num_threads);
-
   try {
-    InitializeSession(model_path_, num_eff_threads_, use_gpu, gpu_index);
+    InitializeSession(model_path_,
+                      GetEffectiveNumThreads(num_threads),
+                      use_gpu,
+                      gpu_index,
+                      cuda_memory_pattern);
   } catch (...) {
     RethrowONNXException();
   }
@@ -304,7 +304,11 @@ void ONNXModel::ConfigureSessionOptions(int num_threads) {
 void ONNXModel::InitializeSession(const std::string& model_path,
                                   int num_threads,
                                   bool use_gpu,
-                                  const std::string& gpu_index) {
+                                  const std::string& gpu_index,
+                                  CudaMemoryPattern cuda_memory_pattern) {
+#ifndef COLMAP_CUDA_ENABLED
+  (void)cuda_memory_pattern;
+#endif
   ConfigureSessionOptions(num_threads);
   execution_provider_ = SelectONNXExecutionProvider(use_gpu);
 
@@ -312,7 +316,7 @@ void ONNXModel::InitializeSession(const std::string& model_path,
   if (execution_provider_ == ONNXExecutionProvider::CUDA) {
     cuda_device_id_ = SelectONNXCudaDevice(gpu_index);
     AppendCudaProviderOptions(
-        &session_options_, cuda_device_id_, cuda_memory_pattern_);
+        &session_options_, cuda_device_id_, cuda_memory_pattern);
   }
 #endif
 
@@ -387,16 +391,7 @@ void ONNXModel::InitializeSession(const std::string& model_path,
 }
 
 std::unique_ptr<Ort::Session> ONNXModel::CreateCudaReplicaSession() const {
-  Ort::SessionOptions opts;
-  opts.SetInterOpNumThreads(1);
-  opts.SetIntraOpNumThreads(num_eff_threads_);
-  opts.SetExecutionMode(ORT_SEQUENTIAL);
-  opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-  opts.SetLogSeverityLevel(ORT_LOGGING_LEVEL_FATAL);
-#ifdef COLMAP_CUDA_ENABLED
-  AppendCudaProviderOptions(&opts, cuda_device_id_, cuda_memory_pattern_);
-#endif
-  return CreateOrtSession(env_, model_path_, opts);
+  return CreateOrtSession(env_, model_path_, session_options_);
 }
 
 Ort::Session& ONNXModel::GetOrCreateSession(const int slot) const {

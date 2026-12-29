@@ -164,7 +164,8 @@ class ONNXModel {
   void InitializeSession(const std::string& model_path,
                          int num_threads,
                          bool use_gpu,
-                         const std::string& gpu_index);
+                         const std::string& gpu_index,
+                         CudaMemoryPattern cuda_memory_pattern);
 
   // Apply the common, provider-independent session options (threading,
   // execution mode, graph optimization). Resets any previously appended
@@ -184,14 +185,12 @@ class ONNXModel {
   Ort::RunOptions CreateRunOptions() const;
 
   std::string model_path_;
-  int num_eff_threads_ = 1;
 #ifdef COLMAP_CUDA_ENABLED
   int cuda_device_id_ = 0;
 #endif
   bool allow_session_replicas_ = true;
 #ifdef COLMAP_CUDA_ENABLED
   bool shrink_arena_when_memory_low_ = false;
-  CudaMemoryPattern cuda_memory_pattern_ = CudaMemoryPattern::kEnabled;
 #endif
   std::shared_ptr<ONNXInferenceLimiter> inference_limiter_;
   Ort::Env env_;
