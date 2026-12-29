@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -88,7 +89,8 @@ TEST(StereoFusion, ParallelTraversalsShareTargetPixels) {
   check();
 
   // Repeat with a full grid and sparse target. The duplicate names exercise
-  // loader deduplication and reach the eager packing threshold for four workers.
+  // loader deduplication and reach the eager packing threshold for four
+  // workers.
   std::ofstream repeated(dir / "stereo" / "fusion.cfg", std::ios::app);
   for (int i = 0; i < 3; ++i) {
     repeated << "0.png\n1.png\n";
@@ -100,11 +102,17 @@ TEST(StereoFusion, ParallelTraversalsShareTargetPixels) {
   depths.Write(dir / "stereo" / "depth_maps" / "1.png.geometric.bin");
   Mat<float> normals(kWidth, kHeight, 3);
   normals.Fill(0.0f);
-  std::fill_n(normals.GetPtr() + 2 * kWidth * kHeight,
-              kWidth * kTargetHeight,
-              1.0f);
+  std::fill_n(
+      normals.GetPtr() + 2 * kWidth * kHeight, kWidth * kTargetHeight, 1.0f);
   normals.Write(dir / "stereo" / "normal_maps" / "1.png.geometric.bin");
   check();
+
+  // Tiled reads must keep a sampled block alive across concurrent evictions.
+  options.cache_size = 0.008;
+  StereoFusion tiled(options, dir, "COLMAP", "", "geometric");
+  std::stringstream scratch;
+  tiled.RunWithTileCache(scratch);
+  EXPECT_EQ(tiled.GetFusedPoints().size(), (kWidth - 1) * kTargetHeight);
 }
 
 TEST(StereoFusion, Integration) {
@@ -120,8 +128,8 @@ TEST(StereoFusion, Integration) {
   synthetic_dataset_options.num_rigs = 1;
   synthetic_dataset_options.num_cameras_per_rig = 1;
   synthetic_dataset_options.num_frames_per_rig = 2;
-  synthetic_dataset_options.camera_width = 30;
-  synthetic_dataset_options.camera_height = 20;
+  synthetic_dataset_options.camera_width = 70;
+  synthetic_dataset_options.camera_height = 66;
   Reconstruction reconstruction;
   SynthesizeDataset(synthetic_dataset_options, &reconstruction);
   reconstruction.Write(temp_dir / "sparse");
@@ -232,12 +240,16 @@ TEST(StereoFusion, Integration) {
   Bitmap bitmap;
   ASSERT_TRUE(bitmap.Read(bitmap_path, true));
   ASSERT_TRUE(bitmap.SetPixel(1, 0, BitmapColor<uint8_t>(17, 83, 201)));
-  ASSERT_TRUE(bitmap.SetPixel(29, 19, BitmapColor<uint8_t>(199, 61, 27)));
+  ASSERT_TRUE(bitmap.SetPixel(bitmap.Width() - 1,
+                              bitmap.Height() - 1,
+                              BitmapColor<uint8_t>(199, 61, 27)));
   ASSERT_TRUE(bitmap.Write(bitmap_path));
   Mat<float> normals(bitmap.Width(), bitmap.Height(), 3);
   normals.Read(dir / "normal_maps" / name);
   normals.GetPtr()[1] = 0.6f;
   normals.GetPtr()[2 * num_pixels + 1] = 0.8f;
+  normals.GetPtr()[2 * num_pixels - 1] = -0.8f;
+  normals.GetPtr()[3 * num_pixels - 1] = 0.6f;
   normals.Write(dir / "normal_maps" / name);
   const size_t limit = num_pixels * 3 / 4;
   for (const size_t live : {size_t{0}, num_pixels / 2, limit, limit + 1}) {
@@ -265,6 +277,19 @@ TEST(StereoFusion, Integration) {
     };
     run(true);
     run(false);
+    StereoFusion tiled(options, temp_dir, "COLMAP", "", "geometric");
+    std::stringstream scratch;
+    tiled.RunWithTileCache(scratch);
+    const auto path = (temp_dir / "tiled.ply").string();
+    WriteBinaryPlyPoints(path, tiled.GetFusedPoints());
+    WritePointsVisibility(path + ".vis", tiled.GetFusedPointsVisibility());
+    if (live == limit) {
+      EXPECT_THROW(tiled.RunWithTileCache(scratch), std::exception);
+      std::stringstream write_only(std::ios::out);
+      EXPECT_THROW(tiled.RunWithTileCache(write_only), std::exception);
+      tiled.Run();
+      EXPECT_EQ(tiled.GetFusedPoints().size(), num_pixels + live);
+    }
     for (const char* suffix : {".ply", ".ply.vis"}) {
       auto read = [&](const std::string& prefix) {
         std::ifstream file(temp_dir / (prefix + suffix), std::ios::binary);
@@ -273,6 +298,7 @@ TEST(StereoFusion, Integration) {
                            std::istreambuf_iterator<char>());
       };
       EXPECT_EQ(read("cached"), read("eager"));
+      EXPECT_EQ(read("tiled"), read("eager"));
     }
   }
 }

@@ -3,6 +3,7 @@
 #include "colmap/mvs/fusion.h"
 
 #include "colmap/math/math.h"
+#include "colmap/util/cache.h"
 #include "colmap/util/eigen_alignment.h"
 #include "colmap/util/endian.h"
 #include "colmap/util/file.h"
@@ -12,10 +13,14 @@
 #include "colmap/util/timer.h"
 
 #include <algorithm>
+#include <array>
 #include <bitset>
 #include <cstdint>
 #include <fstream>
 #include <iterator>
+#include <limits>
+#include <mutex>
+#include <type_traits>
 
 #include <Eigen/Geometry>
 
@@ -63,14 +68,22 @@ struct PackedImage {
   };
   struct Sample {
     float depth;
-    Eigen::Vector3f normal;
+    float normal[3];
   };
   std::vector<Block> blocks;
   std::vector<Sample> samples;
   // Keep the three RGB bytes separate to avoid padding each sample.
   std::vector<BitmapColor<uint8_t>> colors;
 
-  bool Pack(const DepthMap& depth, const NormalMap& normal, const Bitmap& rgb) {
+  size_t NumBytes() const {
+    return blocks.capacity() * sizeof(Block) +
+           samples.capacity() * sizeof(Sample) +
+           colors.capacity() * sizeof(BitmapColor<uint8_t>);
+  }
+
+  static bool Aligned(const DepthMap& depth,
+                      const NormalMap& normal,
+                      const Bitmap& rgb) {
     const size_t w = depth.GetWidth();
     const size_t h = depth.GetHeight();
     const auto& d = depth.GetData();
@@ -82,34 +95,58 @@ struct PackedImage {
         h > (1u << 24) || d.size() > UINT32_MAX) {
       return false;
     }
+    return !d.empty() && w * h == d.size() &&
+           normal.GetData().size() == 3 * d.size() &&
+           rgb.RowMajorData().size() == 3 * d.size();
+  }
+
+  bool Pack(const DepthMap& depth, const NormalMap& normal, const Bitmap& rgb) {
+    if (!Aligned(depth, normal, rgb)) return false;
+    const auto& d = depth.GetData();
     // Match the rejection predicate exactly, including for NaN.
     const size_t count =
         std::count_if(d.begin(), d.end(), [](float z) { return !(z <= 0.0f); });
     // Require at least a quarter of the pixels to be empty since conversion
     // temporarily holds both layouts.
-    if (d.empty() || count > d.size() * uint64_t{3} / 4) {
+    if (count > d.size() * uint64_t{3} / 4) {
       return false;
     }
 
     samples.reserve(count);
     colors.reserve(count);
-    blocks.reserve((d.size() - 1) / 32 + 1);
+    PackRegion(depth, normal, rgb, 0, 0, depth.GetWidth(), depth.GetHeight());
+    return true;
+  }
+
+  void PackRegion(const DepthMap& depth,
+                  const NormalMap& normal,
+                  const Bitmap& rgb,
+                  size_t x,
+                  size_t y,
+                  size_t width,
+                  size_t height) {
+    samples.clear();
+    colors.clear();
+    blocks.clear();
+    blocks.reserve((width * height + 31) / 32);
+    const auto& d = depth.GetData();
     const auto& n = normal.GetData();
     const auto& pixels = rgb.RowMajorData();
-    for (size_t i = 0; i < d.size(); ++i) {
-      if (i % 32 == 0) {
-        blocks.push_back({static_cast<uint32_t>(samples.size()), 0});
+    for (size_t row = 0; row < height; ++row) {
+      for (size_t col = 0; col < width; ++col) {
+        const size_t i = (row + y) * depth.GetWidth() + x + col;
+        const size_t bit = (row * width + col) % 32;
+        if (bit == 0) {
+          blocks.push_back({static_cast<uint32_t>(samples.size()), 0});
+        }
+        if (d[i] <= 0.0f) {
+          continue;
+        }
+        blocks.back().bits |= uint32_t{1} << bit;
+        samples.push_back({d[i], {n[i], n[i + d.size()], n[i + 2 * d.size()]}});
+        colors.push_back({pixels[3 * i], pixels[3 * i + 1], pixels[3 * i + 2]});
       }
-      if (d[i] <= 0.0f) {
-        continue;
-      }
-      blocks.back().bits |= uint32_t{1} << (i % 32);
-      samples.push_back(
-          {d[i],
-           {n[i], n[i + d.size()], n[i + 2 * d.size()]}});
-      colors.push_back({pixels[3 * i], pixels[3 * i + 1], pixels[3 * i + 2]});
     }
-    return true;
   }
 
   const Sample* Get(size_t i) const {
@@ -119,7 +156,7 @@ struct PackedImage {
       return nullptr;
     }
     const size_t preceding = std::bitset<32>(block.bits & (bit - 1)).count();
-    return &samples[block.offset + preceding];
+    return &samples.at(block.offset + preceding);
   }
 
   BitmapColor<uint8_t> Color(const Sample* sample) const {
@@ -127,11 +164,176 @@ struct PackedImage {
   }
 };
 
+// A tile stays pinned while a row task reads its sample and color. The local
+// slots are indexed by image because adjacent projections often revisit it.
+class FusionTileCache {
+  static constexpr size_t kEdge = 64;
+  static constexpr size_t kShards = 32;
+  static constexpr size_t kMaxTileBytes =
+      kEdge * kEdge *
+          (sizeof(PackedImage::Sample) + sizeof(BitmapColor<uint8_t>)) +
+      kEdge * kEdge / 32 * sizeof(PackedImage::Block);
+
+  struct Entry {
+    std::streamoff offset = 0;
+    uint32_t samples = 0;
+    uint32_t blocks = 0;
+  };
+  struct Grid {
+    size_t width = 0;
+    std::vector<Entry> entries;
+  };
+  using Cache = MemoryConstrainedLRUCache<size_t, PackedImage>;
+  struct Shard {
+    std::mutex mutex;
+    std::unique_ptr<Cache> cache;
+  };
+
+ public:
+  struct Slot {
+    size_t key = 0;
+    std::shared_ptr<const PackedImage> tile;
+  };
+
+  FusionTileCache(std::iostream& scratch,
+                  size_t images,
+                  size_t workers,
+                  double cache_size)
+      : scratch_(scratch), grids_(images) {
+    THROW_CHECK(scratch.seekp(0, std::ios::end));
+    THROW_CHECK(scratch.tellp() == std::streampos(0));
+    const double bytes = cache_size * (size_t{1} << 30);
+    THROW_CHECK(bytes > 0 && bytes < std::numeric_limits<size_t>::max());
+    const size_t budget = static_cast<size_t>(bytes);
+    // Allow each worker to keep evicted tiles alive and load one more.
+    THROW_CHECK_GE(budget / kMaxTileBytes, kShards + 2 * workers);
+    slots_ =
+        std::min<size_t>(256, (budget / kMaxTileBytes - kShards) / workers - 1);
+    const size_t reserved = workers * (slots_ + 1) * kMaxTileBytes;
+    for (auto& shard : shards_) {
+      shard.cache =
+          std::make_unique<Cache>((budget - reserved) / kShards,
+                                  [this](size_t key) { return Read(key); });
+    }
+  }
+
+  void Stage(size_t i,
+             const DepthMap& depth,
+             const NormalMap& normal,
+             const Bitmap& rgb) {
+    THROW_CHECK(PackedImage::Aligned(depth, normal, rgb));
+    THROW_CHECK_LE(((depth.GetWidth() + kEdge - 1) / kEdge) *
+                       ((depth.GetHeight() + kEdge - 1) / kEdge),
+                   std::numeric_limits<size_t>::max() / grids_.size());
+    Grid& grid = grids_.at(i);
+    grid.width = depth.GetWidth();
+    PackedImage tile;
+    for (size_t y = 0; y < depth.GetHeight(); y += kEdge) {
+      for (size_t x = 0; x < grid.width; x += kEdge) {
+        tile.PackRegion(depth,
+                        normal,
+                        rgb,
+                        x,
+                        y,
+                        std::min(kEdge, grid.width - x),
+                        std::min(kEdge, depth.GetHeight() - y));
+        Entry& entry = grid.entries.emplace_back();
+        if (tile.samples.empty()) continue;
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        entry.offset = scratch_.tellp();
+        THROW_CHECK_GE(entry.offset, 0);
+        entry.samples = static_cast<uint32_t>(tile.samples.size());
+        entry.blocks = static_cast<uint32_t>(tile.blocks.size());
+        Write(tile.blocks);
+        Write(tile.samples);
+        Write(tile.colors);
+      }
+    }
+  }
+
+  bool Ready(size_t i) const { return !grids_.at(i).entries.empty(); }
+
+  const PackedImage* Get(size_t i,
+                         size_t row,
+                         size_t col,
+                         std::vector<Slot>& local,
+                         size_t& pixel) {
+    const Grid& grid = grids_[i];
+    const size_t index =
+        row / kEdge * ((grid.width + kEdge - 1) / kEdge) + col / kEdge;
+    if (grid.entries.at(index).samples == 0) return nullptr;
+    const size_t key = index * grids_.size() + i;
+    if (local.empty()) local.resize(slots_);
+    Slot& slot = local[i % slots_];
+    if (!slot.tile || slot.key != key) {
+      slot.tile.reset();
+      auto& shard = GetShard(key);
+      std::lock_guard<std::mutex> lock(shard.mutex);
+      slot.tile = shard.cache->Get(key);
+      slot.key = key;
+    }
+    const size_t width = std::min(kEdge, grid.width - col / kEdge * kEdge);
+    pixel = row % kEdge * width + col % kEdge;
+    return slot.tile.get();
+  }
+
+  // Called only after joining all row tasks for the current image.
+  void Retire(size_t i) {
+    auto& grid = grids_[i];
+    for (size_t j = 0; j < grid.entries.size(); ++j) {
+      const size_t key = j * grids_.size() + i;
+      GetShard(key).cache->Evict(key);
+    }
+    grid = {};
+  }
+
+ private:
+  Shard& GetShard(size_t key) {
+    // Mix both the image and tile indices, even for power-of-two image counts.
+    return shards_[((key * uint64_t{11400714819323198485ull}) >> 32) % kShards];
+  }
+
+  template <typename T>
+  void Write(const std::vector<T>& values) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    THROW_CHECK(scratch_.write(reinterpret_cast<const char*>(values.data()),
+                               values.size() * sizeof(T)));
+  }
+
+  template <typename T>
+  void Read(std::vector<T>& values, size_t count) {
+    values.resize(count);
+    THROW_CHECK(scratch_.read(reinterpret_cast<char*>(values.data()),
+                              count * sizeof(T)));
+  }
+
+  std::shared_ptr<PackedImage> Read(size_t key) {
+    const Entry& entry =
+        grids_[key % grids_.size()].entries[key / grids_.size()];
+    auto tile = std::make_shared<PackedImage>();
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    THROW_CHECK(scratch_.seekg(entry.offset, std::ios::beg));
+    Read(tile->blocks, entry.blocks);
+    Read(tile->samples, entry.samples);
+    Read(tile->colors, entry.samples);
+    THROW_CHECK_LE(tile->NumBytes(), kMaxTileBytes);
+    return tile;
+  }
+
+  std::iostream& scratch_;
+  std::mutex io_mutex_;
+  std::vector<Grid> grids_;
+  std::array<Shard, kShards> shards_;
+  size_t slots_;
+};
+
 }  // namespace
 
 // Scratch belongs to one row task and retains capacity only within that task.
 struct StereoFusion::FusionBuffers {
   const PackedImage* packed = nullptr;
+  FusionTileCache* cache = nullptr;
+  std::vector<FusionTileCache::Slot> local;
   void Clear() {
     fusion_queue.clear();
     fused_point_x.clear();
@@ -214,7 +416,17 @@ const std::vector<std::vector<int>>& StereoFusion::GetFusedPointsVisibility()
   return fused_points_visibility_;
 }
 
-void StereoFusion::Run() {
+void StereoFusion::Run() { RunImpl(nullptr); }
+
+void StereoFusion::RunWithTileCache(std::iostream& scratch) {
+  THROW_CHECK(!options_.use_cache);
+  RunImpl(&scratch);
+}
+
+void StereoFusion::RunImpl(std::iostream* scratch) {
+  task_fused_points_.clear();
+  task_fused_points_visibility_.clear();
+  fused_pixel_masks_.clear();
   Timer run_timer;
   run_timer.Start();
 
@@ -244,6 +456,7 @@ void StereoFusion::Run() {
 
   const auto image_names = ReadTextFileLines(
       workspace_path_ / workspace_options.stereo_folder / "fusion.cfg");
+  std::unique_ptr<FusionTileCache> cache;
   std::vector<PackedImage> packed;
   int num_threads = 1;
   if (options_.use_cache) {
@@ -251,8 +464,21 @@ void StereoFusion::Run() {
   } else {
     workspace_ = std::make_unique<Workspace>(workspace_options);
     num_threads = GetEffectiveNumThreads(options_.num_threads);
-    // Packing briefly holds both layouts. Skip it for a single loader batch.
-    if (image_names.size() / 2 < static_cast<size_t>(num_threads)) {
+    if (scratch) {
+      const auto& images = workspace_->GetModel().images;
+      cache = std::make_unique<FusionTileCache>(
+          *scratch, images.size(), num_threads, options_.cache_size);
+      workspace_->LoadEager(image_names, [&](int i) {
+        const auto& depth = workspace_->GetDepthMap(i);
+        THROW_CHECK_EQ(depth.GetWidth(), images.at(i).GetWidth());
+        THROW_CHECK_EQ(depth.GetHeight(), images.at(i).GetHeight());
+        cache->Stage(
+            i, depth, workspace_->GetNormalMap(i), workspace_->GetBitmap(i));
+        workspace_->ReleaseEagerImageInputs(i);
+      });
+      THROW_CHECK(scratch->flush());
+    } else if (image_names.size() / 2 < static_cast<size_t>(num_threads)) {
+      // Packing briefly holds both layouts. Skip it for a single loader batch.
       workspace_->Load(image_names);
     } else {
       packed.resize(workspace_->GetModel().images.size());
@@ -287,8 +513,8 @@ void StereoFusion::Run() {
   task_fused_points_.resize(num_threads);
   task_fused_points_visibility_.resize(num_threads);
 
-  used_images_.resize(model.images.size(), false);
-  fused_images_.resize(model.images.size(), false);
+  used_images_.assign(model.images.size(), false);
+  fused_images_.assign(model.images.size(), false);
   fused_pixel_masks_.resize(model.images.size());
   depth_map_sizes_.resize(model.images.size());
   bitmap_scales_.resize(model.images.size());
@@ -309,7 +535,9 @@ void StereoFusion::Run() {
     }
 
     const auto& image = model.images.at(image_idx);
-    const bool is_packed = !packed.empty() && !packed[image_idx].blocks.empty();
+    if (cache) THROW_CHECK(cache->Ready(image_idx));
+    const bool is_packed =
+        cache || (!packed.empty() && !packed[image_idx].blocks.empty());
     const auto* depth_map =
         is_packed ? nullptr : &workspace_->GetDepthMap(image_idx);
     const size_t width = is_packed ? image.GetWidth() : depth_map->GetWidth();
@@ -360,6 +588,7 @@ void StereoFusion::Run() {
     const auto& fused_pixel_mask = fused_pixel_masks_[image_idx];
     FusionBuffers buffers;
     buffers.packed = packed.empty() ? nullptr : packed.data();
+    buffers.cache = cache.get();
     const int row_end = std::min(height, row_start + kRowStride);
     const int thread_id = thread_pool.GetThreadIndex();
     for (int row = row_start; row < row_end; ++row) {
@@ -404,7 +633,9 @@ void StereoFusion::Run() {
     fused_images_.at(image_idx) = true;
     if (!options_.use_cache && used_images_.at(image_idx)) {
       // Row tasks have joined, and later traversal skips fused images.
-      if (!packed.empty() && !packed[image_idx].blocks.empty()) {
+      if (cache) {
+        cache->Retire(image_idx);
+      } else if (!packed.empty() && !packed[image_idx].blocks.empty()) {
         packed[image_idx] = {};
       } else {
         workspace_->ReleaseEagerImageInputs(image_idx);
@@ -420,6 +651,7 @@ void StereoFusion::Run() {
   }
 
   // Row tasks have joined and the gather only reads worker outputs.
+  cache.reset();
   packed.clear();
   workspace_.reset();
 
@@ -530,8 +762,16 @@ void StereoFusion::Fuse(const int thread_id,
     }
 
     const PackedImage::Sample* sample = nullptr;
-    if (buffers.packed && !buffers.packed[image_idx].blocks.empty()) {
-      sample = buffers.packed[image_idx].Get(pixel);
+    const PackedImage* packed = nullptr;
+    size_t index = pixel;
+    if (buffers.cache) {
+      packed = buffers.cache->Get(image_idx, row, col, buffers.local, index);
+      if (!packed) continue;
+    } else if (buffers.packed && !buffers.packed[image_idx].blocks.empty()) {
+      packed = &buffers.packed[image_idx];
+    }
+    if (packed) {
+      sample = packed->Get(index);
       if (!sample) {
         continue;
       }
@@ -570,7 +810,7 @@ void StereoFusion::Fuse(const int thread_id,
     // Determine normal direction in global reference frame.
     Eigen::Vector3f local_normal;
     if (sample) {
-      local_normal = sample->normal;
+      local_normal = Eigen::Map<const Eigen::Vector3f>(sample->normal);
     } else {
       const auto& map = workspace_->GetNormalMap(image_idx);
       local_normal = {
@@ -594,7 +834,7 @@ void StereoFusion::Fuse(const int thread_id,
     // Read the color of the pixel.
     const auto& bitmap_scale = bitmap_scales_.at(image_idx);
     const auto color =
-        sample ? buffers.packed[image_idx].Color(sample)
+        sample ? packed->Color(sample)
                : workspace_->GetBitmap(image_idx)
                      .InterpolateNearestNeighbor(col / bitmap_scale.first,
                                                  row / bitmap_scale.second)
