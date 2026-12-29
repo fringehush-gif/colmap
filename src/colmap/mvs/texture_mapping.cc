@@ -5,12 +5,14 @@
 #include "colmap/util/hash_containers.h"
 #include "colmap/util/logging.h"
 #include "colmap/util/misc.h"
+#include "colmap/util/types.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <queue>
+#include <utility>
 #include <variant>
 
 #include <Eigen/Core>
@@ -210,9 +212,17 @@ struct OcclusionTester {
     tree.rebuild(triangles.begin(), triangles.end());
   }
 
+  using SegmentKey = std::pair<size_t, size_t>;  // Vertex and image indices.
+  using ClearSegments = std::array<SegmentKey, 2048>;
+
   bool IsOccluded(const Eigen::Vector3f& camera_center,
                   const Eigen::Vector3f& vertex,
-                  const size_t face_idx) const {
+                  const size_t face_idx,
+                  const SegmentKey& key,
+                  ClearSegments& clear_segments) const {
+    auto& cached = clear_segments[PairHash{}(key) % clear_segments.size()];
+    if (cached == key) return false;
+
     constexpr float kEps = 1e-4f;
     const Eigen::Vector3f dir = vertex - camera_center;
     const float dist = dir.norm();
@@ -226,7 +236,12 @@ struct OcclusionTester {
     const CGALSegment segment(origin, target);
 
     const auto intersection = tree.any_intersection(segment);
-    if (!intersection) return false;
+    // Adjacent faces share this segment. An empty query is independent of
+    // the face, whereas ignoring a hit on the current face is not.
+    if (!intersection) {
+      cached = key;
+      return false;
+    }
 
     const auto& primitive_id = intersection->second;
     const size_t tri_idx =
@@ -265,6 +280,8 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
 #if defined(COLMAP_CGAL_ENABLED)
   OcclusionTester occlusion_tester;
   occlusion_tester.Build(mesh);
+  OcclusionTester::ClearSegments clear_segments;
+  clear_segments.fill({mesh.vertices.size(), num_images});
 #endif
 
   std::vector<Eigen::Vector3f> camera_centers(num_images);
@@ -285,7 +302,12 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
       options.num_threads > 0
           ? options.num_threads
           : std::max(1, static_cast<int>(omp_get_max_threads()));
+#ifdef COLMAP_CGAL_ENABLED
+#pragma omp parallel for schedule(dynamic, 64) num_threads(num_threads) \
+    firstprivate(clear_segments)
+#else
 #pragma omp parallel for schedule(dynamic) num_threads(num_threads)
+#endif
 #endif
   for (int64_t fi = 0; fi < static_cast<int64_t>(num_faces); ++fi) {
     const Eigen::Vector3f& normal = face_normals[fi];
@@ -332,7 +354,8 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
 #if defined(COLMAP_CGAL_ENABLED)
       bool occluded = false;
       for (int vi = 0; vi < 3; ++vi) {
-        if (occlusion_tester.IsOccluded(cam_center, verts[vi], fi)) {
+        if (occlusion_tester.IsOccluded(
+                cam_center, verts[vi], fi, {idx[vi], ii}, clear_segments)) {
           occluded = true;
           break;
         }
