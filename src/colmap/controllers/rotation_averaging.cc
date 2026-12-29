@@ -32,7 +32,7 @@ RotationAveragingPipeline::RotationAveragingPipeline(
                                         options_.image_names.end()};
   database_cache_ = DatabaseCache::Create(*database, database_cache_options);
   if (options_.decompose_relative_pose) {
-    MaybeDecomposeRelativePoses(database_cache_.get());
+    MaybeDecomposeRelativePoses(database_cache_.get(), options_.num_threads);
   }
 }
 
