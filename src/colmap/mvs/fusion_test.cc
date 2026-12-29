@@ -239,7 +239,8 @@ TEST(StereoFusion, Integration) {
   normals.GetPtr()[1] = 0.6f;
   normals.GetPtr()[2 * num_pixels + 1] = 0.8f;
   normals.Write(dir / "normal_maps" / name);
-  for (const size_t live : {size_t{0}, num_pixels / 2, num_pixels / 2 + 1}) {
+  const size_t limit = num_pixels * 3 / 4;
+  for (const size_t live : {size_t{0}, num_pixels / 2, limit, limit + 1}) {
     Mat<float> depth(synthetic_dataset_options.camera_width,
                      synthetic_dataset_options.camera_height,
                      1);
@@ -247,8 +248,8 @@ TEST(StereoFusion, Integration) {
     for (size_t i = 0; i < std::min(live, num_pixels / 2); ++i) {
       depth.GetPtr()[2 * i + 1] = 5.0f;
     }
-    if (live > num_pixels / 2) {
-      depth.GetPtr()[0] = 5.0f;
+    for (size_t i = 0; i + num_pixels / 2 < live; ++i) {
+      depth.GetPtr()[2 * i] = 5.0f;
     }
     depth.Write(dir / "depth_maps" / name);
 
