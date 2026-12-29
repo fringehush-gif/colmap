@@ -359,18 +359,26 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
        ++iter) {
     std::vector<int> new_views = view_per_face;
     for (size_t fi = 0; fi < num_faces; ++fi) {
-      if (view_per_face[fi] < 0) continue;
+      int best_label = view_per_face[fi];
+      if (best_label < 0) continue;
+
+      const auto& neighbors = adjacency[fi];
+      const auto end = neighbors.end();
+      const auto current_count = std::count_if(
+          neighbors.begin(), end, [&](const size_t ni) {
+            return view_per_face[ni] == best_label;
+          });
+      // No other label can earn strictly more votes.
+      if (current_count >= end - neighbors.begin() - current_count) continue;
 
       NodeHashMap<int, int> label_counts;
-      for (const size_t ni : adjacency[fi]) {
+      for (const size_t ni : neighbors) {
         if (view_per_face[ni] >= 0) {
           ++label_counts[view_per_face[ni]];
         }
       }
 
-      int best_label = view_per_face[fi];
-      int best_count =
-          label_counts.count(best_label) ? label_counts[best_label] : 0;
+      int best_count = static_cast<int>(current_count);
       for (const auto& [label, count] : label_counts) {
         if (count > best_count && eligible_views[fi * num_images + label]) {
           best_count = count;
