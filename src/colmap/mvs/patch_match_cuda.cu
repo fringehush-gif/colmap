@@ -1903,6 +1903,14 @@ DepthMap PatchMatchCuda::GetDepthMap() const {
 }
 
 NormalMap PatchMatchCuda::GetNormalMap() const {
+  THROW_CHECK(sel_prob_map_ != nullptr);
+  if (UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size())) {
+    NormalMap result(ref_width_, ref_height_);
+    CUDA_SAFE_CALL(cudaMemcpy(result.GetPtr(), normal_map_->GetPtr(),
+                              result.GetData().size() * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+    return result;
+  }
   return NormalMap(normal_map_->CopyToMat());
 }
 
@@ -1987,7 +1995,9 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
               ? CheckpointVolumeView(*cost_map_, ref_width_, ref_height_)
               : cost_map_->View(),
           depth_map_->View(),
-          normal_map_->View(),
+          checkpoint
+              ? CheckpointVolumeView(*normal_map_, ref_width_, ref_height_)
+              : normal_map_->View(),
           ref_image_texture_->GetObj(),
           ref_image_->sum_image->View(),
           ref_image_->squared_sum_image->View(),
@@ -2041,6 +2051,9 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
       const auto cost_view =
           checkpoint ? CheckpointVolumeView(*cost_map_, width, height)
                      : cost_map_->View();
+      const auto normal_view =
+          checkpoint ? CheckpointVolumeView(*normal_map_, width, height)
+                     : normal_map_->View();
       const auto previous_view =
           checkpoint ? CheckpointVolumeView(*prev_sel_prob_map_, width, height)
                      : prev_sel_prob_map_->View();
@@ -2063,7 +2076,7 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
       rand_view,                                                              \
       cost_view,                                                              \
       depth_map_->View(),                                                     \
-      normal_map_->View(),                                                    \
+      normal_view,                                                            \
       consistency_mask_->View(),                                              \
       sel_prob_map_->View(),                                                  \
       previous_view,                                                          \
@@ -2502,12 +2515,21 @@ void PatchMatchCuda::InitWorkspaceMemory() {
   if (options_.geom_consistency) {
     const NormalMap& init_normal_map =
         problem_.normal_maps->at(problem_.ref_image_idx);
-    normal_map_->CopyToDevice(init_normal_map.GetPtr(),
-                              init_normal_map.GetWidth() * sizeof(float));
+    if (scratch_height) {
+      THROW_CHECK_EQ(init_normal_map.GetData().size(), ref_width_ * ref_height_ * 3);
+      CUDA_SAFE_CALL(cudaMemcpy(normal_map_->GetPtr(), init_normal_map.GetPtr(),
+                                init_normal_map.GetData().size() * sizeof(float),
+                                cudaMemcpyHostToDevice));
+    } else {
+      normal_map_->CopyToDevice(init_normal_map.GetPtr(),
+                                init_normal_map.GetWidth() * sizeof(float));
+    }
   } else {
     InitNormalMap<<<elem_wise_grid_size_, elem_wise_block_size_>>>(
         RefCamera(ref_K_host_[0], ref_inv_K_host_[0]),
-        normal_map_->View(),
+        scratch_height
+            ? CheckpointVolumeView(*normal_map_, ref_width_, ref_height_)
+            : normal_map_->View(),
         rand_state_map_->View());
   }
 }
@@ -2557,12 +2579,18 @@ void PatchMatchCuda::Rotate() {
 
   // Rotate normal map.
   {
-    RotateNormalMap<<<elem_wise_grid_size_, elem_wise_block_size_>>>(
-        normal_map_->View());
-    std::unique_ptr<GpuMat<float>> rotated_normal_map(
-        new GpuMat<float>(width, height, 3));
-    normal_map_->Rotate(rotated_normal_map.get());
-    normal_map_.swap(rotated_normal_map);
+    if (checkpoint) {
+      const auto normal = CheckpointVolumeView(*normal_map_, height, width);
+      RotateNormalMap<<<elem_wise_grid_size_, elem_wise_block_size_>>>(normal);
+      CUDA_SAFE_CALL(cudaGetLastError());
+      RotateCheckpointVolume(*normal_map_, *sel_prob_map_, height, width);
+    } else {
+      RotateNormalMap<<<elem_wise_grid_size_, elem_wise_block_size_>>>(
+          normal_map_->View());
+      auto rotated = std::make_unique<GpuMat<float>>(width, height, 3);
+      normal_map_->Rotate(rotated.get());
+      normal_map_.swap(rotated);
+    }
   }
 
   // Rotate reference image.
