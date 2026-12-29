@@ -1318,6 +1318,29 @@ TEST(EstimateTwoViewGeometry, IgnoreStationaryMatches) {
   EXPECT_EQ(geometry2.inlier_matches.size(), 0);
 }
 
+TEST(EstimateTwoViewGeometry, CalibratedBelowFundamentalSampleSize) {
+  SyntheticDatasetOptions dataset;
+  dataset.num_frames_per_rig = 1;
+  dataset.num_points3D = 6;
+  dataset.camera_params = {1280, 512, 384, 0};
+  dataset.camera_has_prior_focal_length = true;
+  const auto data = CreateTwoViewGeometryTestData(dataset);
+
+  // F cannot be fit, but E can still verify all six matches.
+  TwoViewGeometryOptions options;
+  options.min_num_inliers = 6;
+  options.max_H_inlier_ratio = 1.0;
+  options.ransac_options.random_seed = 42;
+  const auto geometry = EstimateTwoViewGeometry(data.camera1,
+                                                data.points1,
+                                                data.camera2,
+                                                data.points2,
+                                                data.matches,
+                                                options);
+  EXPECT_EQ(geometry.config, TwoViewGeometry::ConfigurationType::CALIBRATED);
+  EXPECT_EQ(geometry.inlier_matches.size(), 6);
+}
+
 TEST(EstimateTwoViewGeometry, CalibratedDeterministic) {
   SyntheticDatasetOptions synthetic_dataset_options;
   synthetic_dataset_options.num_rigs = 2;
