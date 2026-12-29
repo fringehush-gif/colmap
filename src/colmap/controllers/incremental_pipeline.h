@@ -99,9 +99,9 @@ struct IncrementalPipelineOptions {
   // Whether to optimize rig poses during the reconstruction.
   bool ba_refine_sensor_from_rig = true;
 
-  // The minimum number of residuals per bundle adjustment problem to
-  // enable multi-threading solving of the problems.
-  int ba_min_num_residuals_for_cpu_multi_threading = 50000;
+  // Scale the Ceres worker count with the problem size. Set a nonnegative
+  // threshold to switch directly from one worker to all requested workers.
+  int ba_min_num_residuals_for_cpu_multi_threading = -1;
 
   // Ceres solver function tolerance for local bundle adjustment
   double ba_local_function_tolerance = 0.0;

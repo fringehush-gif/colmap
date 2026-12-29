@@ -120,8 +120,8 @@ void BindIncrementalPipeline(py::module& m) {
       .def_readwrite(
           "ba_min_num_residuals_for_cpu_multi_threading",
           &Opts::ba_min_num_residuals_for_cpu_multi_threading,
-          "The minimum number of residuals per bundle adjustment problem to "
-          "enable multi-threading solving of the problems.")
+          "Minimum residual count for multi-threading in Ceres BA. Use -1 to "
+          "scale the thread count with the number of residuals.")
       .def_readwrite(
           "ba_local_function_tolerance",
           &Opts::ba_local_function_tolerance,
