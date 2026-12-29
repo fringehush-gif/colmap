@@ -12,6 +12,7 @@
 #include "colmap/sensor/models.h"
 #include "colmap/util/cuda.h"
 
+#include <algorithm>
 #include <limits>
 #include <utility>
 
@@ -201,6 +202,47 @@ TEST(DefaultBundleAdjuster, Cancellation) {
   EXPECT_EQ(num_checks, 1);
   EXPECT_EQ(summary->termination_type,
             BundleAdjustmentTerminationType::USER_SUCCESS);
+}
+
+TEST(DefaultBundleAdjuster, GlobalReprojectionObservations) {
+  SyntheticDatasetOptions dataset;
+  dataset.num_rigs = 1;
+  dataset.num_frames_per_rig = 8;
+  dataset.num_points3D = 20;
+  dataset.track_length = 4;
+  Reconstruction reconstruction;
+  SynthesizeDataset(dataset, &reconstruction);
+
+  // Give every included observation a distinct error. Mixing fixed and
+  // variable poses must not drop, duplicate or misassociate observations.
+  BundleAdjustmentConfig config;
+  config.IgnorePoint(1);
+  int num_observations = 0;
+  for (const image_t id : reconstruction.RegImageIds()) {
+    config.AddImage(id);
+    for (auto& point : reconstruction.Image(id).Points2D()) {
+      if (point.HasPoint3D() && !config.IsIgnoredPoint(point.point3D_id)) {
+        point.xy.x() += ++num_observations;
+      }
+    }
+  }
+  config.SetConstantRigFromWorldPose(1);
+  BundleAdjustmentOptions options;
+  options.camera_prior.extra_params_weight = 0;
+  auto adjuster =
+      CreateDefaultCeresBundleAdjuster(options, config, reconstruction);
+  std::vector<double> residuals;
+  ASSERT_TRUE(
+      adjuster->Problem()->Evaluate({}, nullptr, &residuals, nullptr, nullptr));
+  ASSERT_EQ(residuals.size(), 2 * num_observations);
+  std::vector<double> errors;
+  for (int i = 0; i < num_observations; ++i) {
+    errors.push_back(Eigen::Map<Eigen::Vector2d>(&residuals[2 * i]).norm());
+  }
+  std::sort(errors.begin(), errors.end());
+  for (int i = 0; i < num_observations; ++i) {
+    EXPECT_NEAR(errors[i], i + 1, 1e-8);
+  }
 }
 
 TEST(DefaultBundleAdjuster, ThreeViewSpherical) {
