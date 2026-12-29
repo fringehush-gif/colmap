@@ -47,7 +47,6 @@ struct CollapseCandidate {
   double cost = 0.0;
   size_t v1 = 0;
   size_t v2 = 0;
-  Eigen::Vector3d optimal_position = Eigen::Vector3d::Zero();
   uint32_t timestamp_v1 = 0;
   uint32_t timestamp_v2 = 0;
 };
@@ -95,10 +94,16 @@ double ComputeQuadricError(const Eigen::Matrix4d& Q,
   return v.transpose() * Q * v;
 }
 
-CollapseCandidate ComputeEdgeCollapse(const std::vector<VertexData>& vertices,
-                                      const size_t v1,
-                                      const size_t v2) {
+struct EdgeCollapse {
   CollapseCandidate candidate;
+  Eigen::Vector3d optimal_position;
+};
+
+EdgeCollapse ComputeEdgeCollapse(const std::vector<VertexData>& vertices,
+                                 const size_t v1,
+                                 const size_t v2) {
+  CollapseCandidate candidate;
+  Eigen::Vector3d optimal_position;
   candidate.v1 = v1;
   candidate.v2 = v2;
   candidate.timestamp_v1 = vertices[v1].timestamp;
@@ -121,9 +126,9 @@ CollapseCandidate ComputeEdgeCollapse(const std::vector<VertexData>& vertices,
   const double det = A.determinant();
   if (std::abs(det) > kEpsilon) {
     const Eigen::Vector4d v = A.inverse() * rhs;
-    candidate.optimal_position = v.head<3>();
+    optimal_position = v.head<3>();
     candidate.cost =
-        std::max(0.0, ComputeQuadricError(Q_bar, candidate.optimal_position));
+        std::max(0.0, ComputeQuadricError(Q_bar, optimal_position));
   } else {
     // Fallback: evaluate at v1, v2, and midpoint; pick minimum.
     const Eigen::Vector3d mid =
@@ -131,18 +136,18 @@ CollapseCandidate ComputeEdgeCollapse(const std::vector<VertexData>& vertices,
     const double err_mid = ComputeQuadricError(Q_bar, mid);
 
     if (err_v1 <= err_v2 && err_v1 <= err_mid) {
-      candidate.optimal_position = vertices[v1].position;
+      optimal_position = vertices[v1].position;
       candidate.cost = std::max(0.0, err_v1);
     } else if (err_v2 <= err_mid) {
-      candidate.optimal_position = vertices[v2].position;
+      optimal_position = vertices[v2].position;
       candidate.cost = std::max(0.0, err_v2);
     } else {
-      candidate.optimal_position = mid;
+      optimal_position = mid;
       candidate.cost = std::max(0.0, err_mid);
     }
   }
 
-  return candidate;
+  return {candidate, optimal_position};
 }
 
 Eigen::Vector3f ComputeCollapseColor(const VertexData& v1,
@@ -387,8 +392,9 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
     const int64_t num_edges_signed = static_cast<int64_t>(unique_edges.size());
 #pragma omp parallel for schedule(static) num_threads(eff_num_threads)
     for (int64_t i = 0; i < num_edges_signed; ++i) {
-      initial_candidates[i] = ComputeEdgeCollapse(
-          vertex_data, unique_edges[i].first, unique_edges[i].second);
+      const auto& [v1, v2] = unique_edges[i];
+      initial_candidates[i] =
+          ComputeEdgeCollapse(vertex_data, v1, v2).candidate;
     }
   }
 
@@ -431,25 +437,27 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
       break;
     }
 
-    // Check for face flips.
+    // Matching timestamps guarantee the same quadrics and positions, so
+    // we can recompute the position instead of carrying it through the heap.
+    const size_t v1 = candidate.v1;
+    const size_t v2 = candidate.v2;
+    const Eigen::Vector3d optimal_position =
+        ComputeEdgeCollapse(vertex_data, v1, v2).optimal_position;
     if (WouldCauseFlip(vertex_data,
                        face_indices,
                        face_removed,
-                       candidate.v1,
-                       candidate.v2,
-                       candidate.optimal_position)) {
+                       v1,
+                       v2,
+                       optimal_position)) {
       continue;
     }
 
     // Execute collapse: merge v2 into v1.
-    const size_t v1 = candidate.v1;
-    const size_t v2 = candidate.v2;
-
     vertex_data[v1].color = ComputeCollapseColor(vertex_data[v1],
                                                  vertex_data[v2],
-                                                 candidate.optimal_position,
+                                                 optimal_position,
                                                  options.interpolate_colors);
-    vertex_data[v1].position = candidate.optimal_position;
+    vertex_data[v1].position = optimal_position;
     vertex_data[v1].quadric += vertex_data[v2].quadric;
 
     // Process faces adjacent to v2.
@@ -510,7 +518,7 @@ PlyMesh SimplifyMesh(const PlyMesh& mesh,
     // Recompute candidates for all edges incident to v1.
     for (const size_t u : vertex_data[v1].adjacent_vertices) {
       if (vertex_data[u].removed) continue;
-      pq.push(ComputeEdgeCollapse(vertex_data, v1, u));
+      pq.push(ComputeEdgeCollapse(vertex_data, v1, u).candidate);
     }
 
     // Log progress at 10% intervals.
