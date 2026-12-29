@@ -1,16 +1,54 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/mvs/depth_map.h"
+#include "colmap/mvs/source_depth_table.h"
 
 #include "colmap/util/testing.h"
 
+#include <cstring>
+#include <limits>
 #include <stdexcept>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 namespace colmap {
 namespace mvs {
 namespace {
+
+TEST(DepthMap, SourceDepthTable) {
+  std::vector<float> depths(100000);
+  for (size_t i = 0; i < depths.size(); ++i) {
+    depths[i] = 1.0f + static_cast<float>(i % 65536) / 8388608.0f;
+  }
+  std::vector<uint16_t> codes;
+  std::vector<float> table(internal::kDepthTableSize);
+  ASSERT_TRUE(internal::EncodeSourceDepth(depths, &codes, table.data()));
+  ASSERT_EQ(codes.size(), depths.size());
+  for (size_t i = 0; i < depths.size(); ++i) {
+    EXPECT_NEAR(table[codes[i]], depths[i], depths[i] / 8192);
+  }
+}
+
+TEST(DepthMap, SourceDepthTableLiteralsAndOverflow) {
+  std::vector<float> depths(internal::kDepthTableSize, -1.0f);
+  depths[0] = 0;
+  depths[1] = -0.0f;
+  depths[2] = std::numeric_limits<float>::denorm_min();
+  depths[3] = std::numeric_limits<float>::infinity();
+  depths[4] = std::numeric_limits<float>::quiet_NaN();
+  std::vector<uint16_t> codes;
+  std::vector<float> table(internal::kDepthTableSize);
+  ASSERT_TRUE(internal::EncodeSourceDepth(depths, &codes, table.data()));
+  ASSERT_EQ(codes.size(), depths.size());
+  EXPECT_EQ(codes.front(), 0);
+  EXPECT_EQ(codes.back(), 65535);
+  for (size_t i = 0; i < depths.size(); ++i) {
+    EXPECT_EQ(std::memcmp(&depths[i], &table[codes[i]], sizeof(float)), 0);
+  }
+  depths.front() = -1;
+  EXPECT_FALSE(internal::EncodeSourceDepth(depths, &codes, table.data()));
+}
 
 TEST(DepthMap, Empty) {
   DepthMap depth_map;

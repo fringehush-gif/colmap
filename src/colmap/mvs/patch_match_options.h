@@ -94,6 +94,10 @@ struct PatchMatchOptions {
   // Whether to write the consistency graph.
   bool write_consistency_graph = false;
 
+  // Lossy 16-bit indices into per-source depth tables for geometric
+  // consistency. Keep float depths if the tables overflow or do not save space.
+  bool compress_source_depth = false;
+
   void Print() const;
   bool Check() const;
 };
