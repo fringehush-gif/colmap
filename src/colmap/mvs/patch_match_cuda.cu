@@ -10,6 +10,8 @@
 #define _USE_MATH_DEFINES
 
 #include "colmap/mvs/patch_match_cuda.h"
+#include <cstdio>
+#include <atomic>
 #include "colmap/util/cuda.h"
 #include "colmap/util/cudacc.h"
 #include "colmap/util/logging.h"
@@ -1385,7 +1387,7 @@ __host__ __device__ size_t CheckpointRowCount(const size_t height) {
 }
 
 size_t CheckpointScratchHeight(const PatchMatchOptions& options,
-                               const GpuMat<float>& previous_probabilities) {
+                               const GpuMatView<float>& previous_probabilities) {
 #ifdef COLMAP_HIP_ENABLED
   return 0;
 #else
@@ -1473,7 +1475,8 @@ GpuMatView<float> CheckpointVolumeView(GpuMat<float>& storage,
           storage.GetDepth()};
 }
 
-void RotateCheckpointVolume(GpuMat<float>& storage,
+void RotateCheckpointVolume(GpuMatView<float> storage,
+                            float* host,
                             GpuMat<float>& scratch,
                             const size_t width,
                             const size_t height) {
@@ -1490,10 +1493,10 @@ void RotateCheckpointVolume(GpuMat<float>& storage,
                static_cast<int>(src_pitch),
                static_cast<int>(dst_pitch));
     CUDA_SAFE_CALL(cudaGetLastError());
-    CUDA_SAFE_CALL(cudaMemcpy(plane,
+    CUDA_SAFE_CALL(cudaMemcpy(host ? host + source * plane_elements : plane,
                               scratch.GetPtr(),
                               plane_elements * sizeof(float),
-                              cudaMemcpyDeviceToDevice));
+                              host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice));
   }
   CUDA_SYNC_AND_CHECK();
 }
@@ -1833,14 +1836,33 @@ PatchMatchCuda::PatchMatchCuda(const PatchMatchOptions& options,
   InitWorkspaceMemory();
 }
 
+#ifndef COLMAP_HIP_ENABLED
+namespace {
+std::atomic<bool> history_in_use{false};
+}
+#endif
+
+void PatchMatchCuda::FreePinned::operator()(float* p) const noexcept {
+#ifndef COLMAP_HIP_ENABLED
+  const auto status = cudaFreeHost(p);
+  if (status == cudaSuccess) history_in_use.store(false);
+  if (status != cudaSuccess) {
+    std::fprintf(stderr, "Failed to release mapped history: %s\n",
+                 cudaGetErrorString(status));
+  }
+#endif
+}
+
 void PatchMatchCuda::Run() {
-  THROW_CHECK(sel_prob_map_ != nullptr && prev_sel_prob_map_ != nullptr);
+  THROW_CHECK(sel_prob_map_ && (prev_sel_prob_map_ || history_));
   if (UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size())) {
     THROW_CHECK_EQ(rotation_in_half_pi_, 0);
     try {
       RunWithWindowSizeAndStep<11, 1>();
     } catch (...) {
       // Reject retries and probability export after a partial checkpoint sweep.
+      history_device_ = nullptr;
+      history_.reset();
       prev_sel_prob_map_.reset();
       sel_prob_map_.reset();
       throw;
@@ -1907,9 +1929,14 @@ NormalMap PatchMatchCuda::GetNormalMap() const {
 }
 
 Mat<float> PatchMatchCuda::GetSelProbMap() const {
-  THROW_CHECK(prev_sel_prob_map_ != nullptr);
+  THROW_CHECK(prev_sel_prob_map_ || history_);
   if (UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size())) {
     Mat<float> result(ref_width_, ref_height_, problem_.src_image_idxs.size());
+    if (history_) {
+      std::memcpy(result.GetPtr(), history_.get(),
+                  result.GetData().size() * sizeof(float));
+      return result;
+    }
     CUDA_SAFE_CALL(cudaMemcpy(result.GetPtr(),
                               prev_sel_prob_map_->GetPtr(),
                               result.GetData().size() * sizeof(float),
@@ -2042,8 +2069,10 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
           checkpoint ? CheckpointVolumeView(*cost_map_, width, height)
                      : cost_map_->View();
       const auto previous_view =
-          checkpoint ? CheckpointVolumeView(*prev_sel_prob_map_, width, height)
-                     : prev_sel_prob_map_->View();
+          history_ ? GpuMatView<float>{history_device_, width * sizeof(float),
+                                      width, height, problem_.src_image_idxs.size()}
+          : checkpoint ? CheckpointVolumeView(*prev_sel_prob_map_, width, height)
+                       : prev_sel_prob_map_->View();
       const auto rand_view =
           sweep_border_ ? SweepBorderView(*sweep_border_,
                                          ref_width_,
@@ -2454,12 +2483,9 @@ void PatchMatchCuda::InitWorkspaceMemory() {
   normal_map_ = std::make_unique<GpuMat<float>>(ref_width_, ref_height_, 3);
 
   const size_t sources = problem_.src_image_idxs.size();
-  prev_sel_prob_map_ =
-      std::make_unique<GpuMat<float>>(ref_width_, ref_height_, sources);
-
-  // The checkpoint path uses the raw scratch allocation as a dense plane.
-  // Its allocated pitch can only increase the available byte capacity.
-  size_t scratch_height = CheckpointScratchHeight(options_, *prev_sel_prob_map_);
+  const size_t pitch = ref_width_ * sizeof(float);
+  size_t scratch_height = CheckpointScratchHeight(
+      options_, {nullptr, pitch, ref_width_, ref_height_, sources});
 #ifndef COLMAP_HIP_ENABLED
   // CudaRotate uses one grid.y entry per row in either orientation. This
   // limit also bounds the border length and the capture launch arithmetic.
@@ -2476,6 +2502,45 @@ void PatchMatchCuda::InitWorkspaceMemory() {
       scratch_height = 0;
     }
   }
+#ifndef COLMAP_HIP_ENABLED
+  if (scratch_height) {
+    const size_t bytes = pitch * ref_height_ * sources;
+    int device = 0, can_map = 0;
+    CUDA_SAFE_CALL(cudaGetDevice(&device));
+    CUDA_SAFE_CALL(cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, device));
+    if (can_map && bytes <= (size_t{4} << 30) &&
+        !history_in_use.exchange(true)) {
+      float* raw = nullptr;
+      const auto result = cudaHostAlloc(&raw, bytes, cudaHostAllocMapped);
+      if (result != cudaSuccess) history_in_use.store(false);
+      if (result == cudaSuccess) {
+        history_.reset(raw);
+        const auto mapping = cudaHostGetDevicePointer(&history_device_, raw, 0);
+        if (mapping == cudaSuccess) {
+          std::fill_n(raw, bytes / sizeof(float), 0.5f);
+          std::fprintf(stderr, "MAPPED_BYTES %zu\n", bytes);
+        } else if (mapping == cudaErrorNotSupported) {
+          const auto status = cudaGetLastError();
+          if (status != mapping) CUDA_SAFE_CALL(status);
+          history_.reset();
+          history_device_ = nullptr;
+        } else {
+          CUDA_SAFE_CALL(mapping);
+        }
+      } else if (result == cudaErrorMemoryAllocation || result == cudaErrorNotSupported) {
+        const auto status = cudaGetLastError();
+        if (status != result) CUDA_SAFE_CALL(status);
+      } else {
+        CUDA_SAFE_CALL(result);
+      }
+    }
+  }
+#endif
+  if (!history_) {
+    if (scratch_height) std::fprintf(stderr, "DEVICE_HISTORY\n");
+    prev_sel_prob_map_ =
+        std::make_unique<GpuMat<float>>(ref_width_, ref_height_, sources);
+  }
   sel_prob_map_ = std::make_unique<GpuMat<float>>(
       ref_width_,
       scratch_height == 0 ? ref_height_ : scratch_height,
@@ -2489,14 +2554,16 @@ void PatchMatchCuda::InitWorkspaceMemory() {
 
   ComputeCudaConfig();
 
-  if (scratch_height == 0) {
-    prev_sel_prob_map_->FillWithScalar(0.5f);
-  } else {
-    internal::FillWithScalarKernel<float>
-        <<<elem_wise_grid_size_, elem_wise_block_size_>>>(
-            CheckpointVolumeView(*prev_sel_prob_map_, ref_width_, ref_height_),
-            0.5f);
-    CUDA_SYNC_AND_CHECK();
+  if (!history_) {
+    if (scratch_height == 0) {
+      prev_sel_prob_map_->FillWithScalar(0.5f);
+    } else {
+      internal::FillWithScalarKernel<float>
+          <<<elem_wise_grid_size_, elem_wise_block_size_>>>(
+              CheckpointVolumeView(*prev_sel_prob_map_, ref_width_, ref_height_),
+              0.5f);
+      CUDA_SYNC_AND_CHECK();
+    }
   }
 
   if (options_.geom_consistency) {
@@ -2579,9 +2646,17 @@ void PatchMatchCuda::Rotate() {
 
   if (checkpoint) {
     // The checkpoint/stripe storage is dead after the completed sweep.
-    RotateCheckpointVolume(*prev_sel_prob_map_, *sel_prob_map_, height, width);
+    if (history_) {
+      RotateCheckpointVolume(
+          {history_device_, ref_width_ * sizeof(float), ref_width_, ref_height_,
+           problem_.src_image_idxs.size()},
+          history_.get(), *sel_prob_map_, height, width);
+    } else {
+      RotateCheckpointVolume(prev_sel_prob_map_->View(), nullptr,
+                             *sel_prob_map_, height, width);
+    }
     if (cost_map_) {
-      RotateCheckpointVolume(*cost_map_, *sel_prob_map_, height, width);
+      RotateCheckpointVolume(cost_map_->View(), nullptr, *sel_prob_map_, height, width);
     }
     ComputeCudaConfig();
     return;
