@@ -730,11 +730,9 @@ class DefaultBundleAdjuster : public CeresBundleAdjuster {
                                            normalized_from_metric_};
 
     // Set up problem.
-    // Warning: AddPointToProblem assumes that AddImageToProblem is called
+    // Warning: AddPointToProblem assumes that AddImagesToProblem is called
     // first. Do not change order of instructions!
-    for (const image_t image_id : config_.Images()) {
-      AddImageToProblem(image_id);
-    }
+    AddImagesToProblem();
     for (const auto point3D_id : config_.VariablePoints()) {
       AddPointToProblem(point3D_id);
     }
@@ -799,17 +797,66 @@ class DefaultBundleAdjuster : public CeresBundleAdjuster {
   }
 
  private:
-  void AddImageToProblem(const image_t image_id) {
-    Image& image = reconstruction_.Image(image_id);
+  struct Observation {
+    Image* image;
+    const Point2D* point;
+  };
 
-    if (image.IsRefInFrame()) {
-      AddImageWithTrivialFrame(image);
-    } else {
-      AddImageWithNonTrivialFrame(image);
+  struct ReprojectionTracks {
+    FlatHashMap<point3D_t, size_t> indices;
+    std::vector<std::vector<Observation>> tracks;
+
+    void Add(Image& image, const Point2D& point, const Point3D& point3D) {
+      const auto [it, inserted] =
+          indices.try_emplace(point.point3D_id, tracks.size());
+      if (inserted) {
+        tracks.emplace_back().reserve(point3D.track.Length());
+      }
+      tracks[it->second].push_back({&image, &point});
+    }
+  };
+
+  void AddImagesToProblem() {
+    // Ceres visits Schur residuals by eliminated point. Allocate each
+    // track together in global BA to improve locality on every iteration.
+    // Local bundles often include just a fraction of each track.
+    const bool group_by_track =
+        options_.refine_points3D &&
+        config_.NumImages() == reconstruction_.NumRegImages();
+    ReprojectionTracks pending;
+    for (const image_t image_id : config_.Images()) {
+      Image& image = reconstruction_.Image(image_id);
+      if (image.IsRefInFrame()) {
+        AddImageWithTrivialFrame(image, group_by_track ? &pending : nullptr);
+      } else {
+        AddImageWithNonTrivialFrame(image);
+      }
+    }
+
+    // Ceres orders points by degree, typically increasing track length.
+    std::stable_sort(
+        pending.tracks.begin(),
+        pending.tracks.end(),
+        [](const auto& a, const auto& b) { return a.size() < b.size(); });
+    for (const auto& track : pending.tracks) {
+      auto& point3D = reconstruction_.Point3D(track.front().point->point3D_id);
+      for (const auto& obs : track) {
+        AddReprojection(*obs.image, *obs.point, point3D);
+      }
     }
   }
 
-  void AddImageWithTrivialFrame(Image& image) {
+  void AddReprojection(Image& image, const Point2D& point2D, Point3D& point3D) {
+    Camera& camera = *image.CameraPtr();
+    problem_->AddResidualBlock(CreateCameraCostFunction<ReprojErrorCostFunctor>(
+                                   camera.model_id, point2D.xy),
+                               loss_function_.get(),
+                               point3D.xyz.data(),
+                               image.FramePtr()->RigFromWorld().params.data(),
+                               camera.params.data());
+  }
+
+  void AddImageWithTrivialFrame(Image& image, ReprojectionTracks* pending) {
     Camera& camera = *image.CameraPtr();
 
     const bool constant_cam_from_world =
@@ -838,14 +885,10 @@ class DefaultBundleAdjuster : public CeresBundleAdjuster {
             loss_function_.get(),
             point3D->xyz.data(),
             camera.params.data());
+      } else if (pending) {
+        pending->Add(image, point2D, *point3D);
       } else {
-        problem_->AddResidualBlock(
-            CreateCameraCostFunction<ReprojErrorCostFunctor>(camera.model_id,
-                                                             point2D.xy),
-            loss_function_.get(),
-            point3D->xyz.data(),
-            rig_from_world.params.data(),
-            camera.params.data());
+        AddReprojection(image, point2D, *point3D);
       }
     }
 
@@ -938,7 +981,7 @@ class DefaultBundleAdjuster : public CeresBundleAdjuster {
 
     for (const auto& track_el : point3D.track.Elements()) {
       // Observations in configured images were already added in
-      // `AddImageToProblem`; still validate their track consistency.
+      // `AddImagesToProblem`; still validate their track consistency.
       if (config_.HasImage(track_el.image_id)) {
         CheckTrackElementConsistency(reconstruction_.Image(track_el.image_id),
                                      track_el.point2D_idx,
