@@ -17,7 +17,8 @@
 namespace colmap {
 
 struct GlobalPositionerOptions {
-  // Whether to initialize the camera and track positions randomly.
+  // Discard initial camera or point positions. The standalone reduced
+  // solver starts both at zero, the explicit-scale solver randomizes them.
   bool generate_random_positions = true;
   bool generate_random_points = true;
   // Derive scales from camera and 3D-point positions; otherwise use 1.
@@ -114,7 +115,7 @@ class GlobalPositioner {
 
   void SetupProblem(std::shared_ptr<ceres::LossFunction> loss_function);
 
-  // Initialize all cameras to be random.
+  // Initialize camera centers.
   void InitializeRandomPositions(const PoseGraph& pose_graph,
                                  Reconstruction& reconstruction);
 
@@ -136,6 +137,7 @@ class GlobalPositioner {
   void ConvertBackResults(Reconstruction& reconstruction);
 
   GlobalPositionerOptions options_;
+  bool eliminate_scales_ = false;
 
  private:
   std::vector<double> scales_;

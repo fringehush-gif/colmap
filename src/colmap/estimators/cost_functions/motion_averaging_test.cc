@@ -87,6 +87,36 @@ TEST(RelativeRotationCostFunctor, RigParameterBlocks) {
   }
 }
 
+TEST(ReducedBATACostFunctor, MatchesExplicitScale) {
+  const Eigen::Vector3d center(1, 2, 3);
+  const Eigen::Vector3d direction = Eigen::Vector3d::UnitX();
+  const BATAPairwiseDirectionCostFunctor explicit_cost(direction);
+  const auto check = [&](const Eigen::Vector3d& point,
+                         bool fixed,
+                         double scale) {
+    std::unique_ptr<ceres::CostFunction> cost(
+        ReducedBATACostFunctor::Create(direction, fixed));
+    const double* params[] = {center.data(), point.data()};
+    Eigen::Vector3d expected, actual;
+    Eigen::Matrix3d J_center, J_point;
+    double* jacobians[] = {J_center.data(), J_point.data()};
+    ASSERT_TRUE(
+        explicit_cost(center.data(), point.data(), &scale, expected.data()));
+    ASSERT_TRUE(cost->Evaluate(params, actual.data(), jacobians));
+    EXPECT_THAT(actual, EigenMatrixNear(expected, 1e-12));
+    EXPECT_THAT(J_center, EigenMatrixNear((-J_point).eval(), 1e-12));
+    if (point == center) {
+      EXPECT_THAT(J_center,
+                  EigenMatrixNear(Eigen::Matrix3d::Identity().eval(), 1e-12));
+    }
+  };
+
+  check({3, 3, 3}, false, 2.0 / 5.0);
+  check({3, 3, 3}, true, 1.0);
+  check({0, 3, 3}, false, 1e-5);
+  check(center, false, 1.0);
+}
+
 TEST(BATAPairwiseDirectionCostFunctor, ZeroResidual) {
   const Eigen::Vector3d pos1(1, 2, 3);
   const Eigen::Vector3d pos2(2, 3, 4);

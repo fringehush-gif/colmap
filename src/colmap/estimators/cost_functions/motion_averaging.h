@@ -5,6 +5,8 @@
 #include "colmap/estimators/cost_functions/quaternion_utils.h"
 #include "colmap/estimators/cost_functions/utils.h"
 
+#include <algorithm>
+
 #include <Eigen/Core>
 #include <ceres/ceres.h>
 #include <ceres/rotation.h>
@@ -92,6 +94,36 @@ struct BATAPairwiseDirectionCostFunctor
   }
 
   const Eigen::Vector3d pos2_from_pos1_dir_;
+};
+
+// Minimize BATA over an independent scale for each observation. The Huber
+// loss is monotone, so it has the same minimizing scale as squared error.
+struct ReducedBATACostFunctor
+    : public AutoDiffCostFunctor<ReducedBATACostFunctor, 3, 3, 3> {
+  static constexpr double kMinScale = 1e-5;
+
+  ReducedBATACostFunctor(const Eigen::Vector3d& direction, bool fixed_scale)
+      : direction(direction), fixed_scale(fixed_scale) {}
+
+  template <typename T>
+  bool operator()(const T* center, const T* point, T* residuals) const {
+    using Vec3 = Eigen::Matrix<T, 3, 1>;
+    const Vec3 delta =
+        Eigen::Map<const Vec3>(point) - Eigen::Map<const Vec3>(center);
+    const T norm2 = delta.squaredNorm();
+    // At coincident positions every scale minimizes the residual. Linearize
+    // with unit scale to start with a joint fit of the measured directions.
+    T scale(1);
+    if (!fixed_scale && norm2 > T(0)) {
+      scale = std::max(T(kMinScale), direction.cast<T>().dot(delta) / norm2);
+    }
+    Eigen::Map<Vec3> error(residuals);
+    error = direction.cast<T>() - scale * delta;
+    return true;
+  }
+
+  Eigen::Vector3d direction;
+  bool fixed_scale;
 };
 
 // Computes the error between a translation direction and the direction formed
