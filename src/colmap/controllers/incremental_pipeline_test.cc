@@ -873,8 +873,62 @@ TEST(IncrementalPipelineOptions, PropagatesSolverThresholds) {
   }
 }
 
+TEST(IncrementalPipelineOptions, GlobalSparseSolverTrackLengths) {
+  SyntheticDatasetOptions dataset;
+  dataset.num_rigs = 1;
+  dataset.num_frames_per_rig = 1008;
+  dataset.num_points3D = 0;
+  dataset.num_points2D_without_point3D = 1013;
+  Reconstruction reconstruction;
+  SynthesizeDataset(dataset, &reconstruction);
+  IncrementalPipelineOptions options;
+  const auto sparse_limit = [&]() {
+    return options.GlobalBundleAdjustment(&reconstruction)
+        .ceres->max_num_images_direct_sparse_cpu_solver;
+  };
+  EXPECT_EQ(sparse_limit(), 1000);
+
+  // Give each image 1008 observations, all on short tracks.
+  const auto ids = reconstruction.RegImageIds();
+  for (size_t i = 0; i < ids.size(); i += 8) {
+    for (point2D_t j = 0; j < 1008; ++j) {
+      Track track;
+      for (size_t k = i; k < i + 8; ++k) {
+        track.AddElement(ids[k], j);
+      }
+      reconstruction.AddPoint3D(Eigen::Vector3d::Zero(), track);
+    }
+  }
+  EXPECT_EQ(sparse_limit(), 1008);
+  EXPECT_EQ(options.LocalBundleAdjustment()
+                .ceres->max_num_images_direct_sparse_cpu_solver,
+            1000);
+  options.ba_max_num_images_direct_sparse_cpu_solver = 1000;
+  EXPECT_EQ(sparse_limit(), 1000);
+  options.ba_max_num_images_direct_sparse_cpu_solver = -1;
+  options.ba_use_gpu = true;
+  EXPECT_EQ(sparse_limit(), 1000);
+
+  // A few very long tracks can dominate Schur assembly.
+  options.ba_use_gpu = false;
+  for (point2D_t j = 1008; j < 1013; ++j) {
+    Track track;
+    for (const image_t id : ids) {
+      track.AddElement(id, j);
+    }
+    reconstruction.AddPoint3D(Eigen::Vector3d::Zero(), track);
+  }
+  EXPECT_EQ(sparse_limit(), 1000);
+}
+
 TEST(IncrementalPipelineOptions, CheckSolverThresholds) {
   IncrementalPipelineOptions options;
+  options.ba_max_num_images_direct_dense_cpu_solver = 1000;
+  EXPECT_FALSE(options.Check());
+  options.ba_max_num_images_direct_dense_cpu_solver = 50;
+  options.ba_max_num_images_direct_sparse_cpu_solver = -2;
+  EXPECT_FALSE(options.Check());
+  options.ba_max_num_images_direct_sparse_cpu_solver = 1000;
   options.ba_max_num_images_direct_dense_cpu_solver =
       options.ba_max_num_images_direct_sparse_cpu_solver;
   EXPECT_FALSE(options.Check());
