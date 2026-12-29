@@ -13,6 +13,7 @@
 
 #include <cmath>
 #include <fstream>
+#include <optional>
 #include <vector>
 
 #include <omp.h>
@@ -375,15 +376,25 @@ struct DelaunayTriangulationRayCaster {
     FindHullFacets();
   }
 
-  bool CastRaySegment(const K::Segment_3& ray_segment,
-                      std::vector<Intersection>* intersections,
-                      FlatHashSet<Delaunay::Cell_handle>* visited_cells) const {
+  // The starting cell and hull orientations depend only on the camera.
+  struct RayOrigin {
+    Delaunay::Cell_handle cell;
+    std::optional<std::vector<Delaunay::Facet>> visible_facets;
+  };
+
+  // Return the last cell of the walk, or a null handle on a cycle.
+  Delaunay::Cell_handle CastRaySegment(
+      const K::Segment_3& ray_segment,
+      RayOrigin& origin,
+      std::vector<Intersection>* intersections,
+      FlatHashSet<Delaunay::Cell_handle>* visited_cells) const {
     intersections->clear();
     visited_cells->clear();
 
-    Delaunay::Cell_handle next_cell =
-        triangulation_.locate(ray_segment.start());
-
+    if (origin.cell == Delaunay::Cell_handle()) {
+      origin.cell = triangulation_.locate(ray_segment.start());
+    }
+    auto next_cell = origin.cell;
     bool next_cell_found = true;
     while (next_cell_found) {
       next_cell_found = false;
@@ -396,21 +407,26 @@ struct DelaunayTriangulationRayCaster {
         LOG_FIRST_N(WARNING, 1)
             << "Ray casting revisited a cell; ignoring the observation.";
         intersections->clear();
-        return false;
+        return {};
       }
 
       if (triangulation_.is_infinite(next_cell)) {
-        // Linearly check all hull facets for intersection.
-
-        for (const auto& hull_facet : hull_facets_) {
-          // Check if the ray origin is infront of the facet.
-          const K::Triangle_3 triangle = triangulation_.triangle(hull_facet);
-          if (CGAL::orientation(
-                  triangle[0], triangle[1], triangle[2], ray_segment.start()) ==
-              K::Orientation::NEGATIVE) {
-            continue;
+        // Preserve the original order when several facets meet the ray.
+        if (!origin.visible_facets) {
+          auto& visible = origin.visible_facets.emplace();
+          for (const auto& facet : hull_facets_) {
+            const auto triangle = triangulation_.triangle(facet);
+            if (CGAL::orientation(triangle[0],
+                                  triangle[1],
+                                  triangle[2],
+                                  ray_segment.start()) !=
+                K::Orientation::NEGATIVE) {
+              visible.push_back(facet);
+            }
           }
-
+        }
+        for (const auto& hull_facet : *origin.visible_facets) {
+          const K::Triangle_3 triangle = triangulation_.triangle(hull_facet);
           // Check if the segment intersects the facet.
           K::Point_3 intersection_point;
           if (!CGAL::assign(intersection_point,
@@ -479,7 +495,7 @@ struct DelaunayTriangulationRayCaster {
       }
     }
 
-    return true;
+    return next_cell;
   }
 
  private:
@@ -651,6 +667,7 @@ PlyMesh DelaunayMeshing(const DelaunayMeshingOptions& options,
     // Intersections between viewing rays and Delaunay triangulation.
     std::vector<DelaunayTriangulationRayCaster::Intersection> intersections;
     FlatHashSet<Delaunay::Cell_handle> visited_cells;
+    DelaunayTriangulationRayCaster::RayOrigin origin;
 
     // Iterate through all image observations and integrate them into the graph.
     for (const auto& point_idx : image.point_idxs) {
@@ -684,12 +701,14 @@ PlyMesh DelaunayMeshing(const DelaunayMeshingOptions& options,
       const K::Vector_3 viewing_direction_epsilon =
           viewing_direction_epsilon_length * viewing_direction_normalized;
 
-      // Find intersected facets between image and point.
-      if (!ray_caster.CastRaySegment(
-              K::Segment_3(image_position,
-                           point_position - viewing_direction_epsilon),
-              &intersections,
-              &visited_cells)) {
+      // All valid rays of an image start in the same cell.
+      const auto last_cell = ray_caster.CastRaySegment(
+          K::Segment_3(image_position,
+                       point_position - viewing_direction_epsilon),
+          origin,
+          &intersections,
+          &visited_cells);
+      if (last_cell == Delaunay::Cell_handle()) {
         continue;
       }
 
@@ -715,8 +734,16 @@ PlyMesh DelaunayMeshing(const DelaunayMeshingOptions& options,
         // the observed point. Then accumulate the edge weight of that facet
         // and accumulate the sink weight of the cell behind that facet.
 
-        const Delaunay::Cell_handle behind_point_cell =
-            triangulation.locate(point_position + viewing_direction_epsilon);
+        // Start the search just across the observed point. On a boundary
+        // or outside the hull, keep the original choice of incident cell.
+        const auto behind_point = point_position + viewing_direction_epsilon;
+        Delaunay::Locate_type location;
+        int i, j;
+        auto behind_point_cell =
+            triangulation.locate(behind_point, location, i, j, last_cell);
+        if (location != Delaunay::CELL) {
+          behind_point_cell = triangulation.locate(behind_point);
+        }
 
         int behind_neighbor_idx = -1;
         double behind_distance_squared = 0.0;
