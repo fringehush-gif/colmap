@@ -16,6 +16,7 @@
 #include <array>
 #include <bitset>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -178,6 +179,12 @@ class FusionTileCache {
     std::streamoff offset = 0;
     uint32_t samples = 0;
     uint32_t blocks = 0;
+
+    size_t Bytes() const {
+      return blocks * sizeof(PackedImage::Block) +
+             samples *
+                 (sizeof(PackedImage::Sample) + sizeof(BitmapColor<uint8_t>));
+    }
   };
   struct Grid {
     size_t width = 0;
@@ -240,15 +247,26 @@ class FusionTileCache {
         Entry& entry = grid.entries.emplace_back();
         if (tile.samples.empty()) continue;
         std::lock_guard<std::mutex> lock(io_mutex_);
-        entry.offset = scratch_.tellp();
-        THROW_CHECK_GE(entry.offset, 0);
         entry.samples = static_cast<uint32_t>(tile.samples.size());
         entry.blocks = static_cast<uint32_t>(tile.blocks.size());
+        const size_t bytes = entry.Bytes();
+        if (bytes > buffer_.size() - pending_) Drain();
+        THROW_CHECK_LE(next_offset_,
+                       std::numeric_limits<std::streamoff>::max() -
+                           static_cast<std::streamoff>(bytes));
+        entry.offset = next_offset_;
+        next_offset_ += static_cast<std::streamoff>(bytes);
         Write(tile.blocks);
         Write(tile.samples);
         Write(tile.colors);
       }
     }
+  }
+
+  // LoadEager has joined all staging tasks. Reuse the buffer for reads.
+  void FinishStaging() {
+    Drain();
+    THROW_CHECK(scratch_.flush());
   }
 
   bool Ready(size_t i) const { return !grids_.at(i).entries.empty(); }
@@ -293,33 +311,48 @@ class FusionTileCache {
     return shards_[((key * uint64_t{11400714819323198485ull}) >> 32) % kShards];
   }
 
-  template <typename T>
-  void Write(const std::vector<T>& values) {
-    static_assert(std::is_trivially_copyable_v<T>);
-    THROW_CHECK(scratch_.write(reinterpret_cast<const char*>(values.data()),
-                               values.size() * sizeof(T)));
+  void Drain() {
+    if (pending_ == 0) return;
+    THROW_CHECK(scratch_.write(buffer_.data(), pending_));
+    pending_ = 0;
   }
 
   template <typename T>
-  void Read(std::vector<T>& values, size_t count) {
-    values.resize(count);
-    THROW_CHECK(scratch_.read(reinterpret_cast<char*>(values.data()),
-                              count * sizeof(T)));
+  void Write(const std::vector<T>& values) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    const size_t bytes = values.size() * sizeof(T);
+    std::memcpy(buffer_.data() + pending_, values.data(), bytes);
+    pending_ += bytes;
   }
 
   std::shared_ptr<PackedImage> Read(size_t key) {
     const Entry& entry =
         grids_[key % grids_.size()].entries[key / grids_.size()];
     auto tile = std::make_shared<PackedImage>();
+    tile->blocks.resize(entry.blocks);
+    tile->samples.resize(entry.samples);
+    tile->colors.resize(entry.samples);
+    THROW_CHECK_LE(tile->NumBytes(), kMaxTileBytes);
     std::lock_guard<std::mutex> lock(io_mutex_);
     THROW_CHECK(scratch_.seekg(entry.offset, std::ios::beg));
-    Read(tile->blocks, entry.blocks);
-    Read(tile->samples, entry.samples);
-    Read(tile->colors, entry.samples);
-    THROW_CHECK_LE(tile->NumBytes(), kMaxTileBytes);
+    THROW_CHECK(scratch_.read(buffer_.data(), entry.Bytes()));
+    const char* src = buffer_.data();
+    const auto copy = [&](auto& values) {
+      const size_t bytes = values.size() * sizeof(values[0]);
+      std::memcpy(values.data(), src, bytes);
+      src += bytes;
+    };
+    copy(tile->blocks);
+    copy(tile->samples);
+    copy(tile->colors);
     return tile;
   }
 
+  static constexpr size_t kBufferBytes = 1 << 20;
+  static_assert(kMaxTileBytes <= kBufferBytes);
+  std::array<char, kBufferBytes> buffer_;
+  std::streamoff next_offset_ = 0;
+  size_t pending_ = 0;
   std::iostream& scratch_;
   std::mutex io_mutex_;
   std::vector<Grid> grids_;
@@ -476,7 +509,7 @@ void StereoFusion::RunImpl(std::iostream* scratch) {
             i, depth, workspace_->GetNormalMap(i), workspace_->GetBitmap(i));
         workspace_->ReleaseEagerImageInputs(i);
       });
-      THROW_CHECK(scratch->flush());
+      cache->FinishStaging();
     } else if (image_names.size() / 2 < static_cast<size_t>(num_threads)) {
       // Packing briefly holds both layouts. Skip it for a single loader batch.
       workspace_->Load(image_names);

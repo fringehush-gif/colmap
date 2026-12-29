@@ -285,6 +285,14 @@ TEST(StereoFusion, Integration) {
     WritePointsVisibility(path + ".vis", tiled.GetFusedPointsVisibility());
     if (live == limit) {
       EXPECT_THROW(tiled.RunWithTileCache(scratch), std::exception);
+      // Even if all tiles fit in one batch, the final write can fail.
+      struct ShortWrite : std::stringbuf {
+        std::streamsize xsputn(const char*, std::streamsize n) override {
+          return n - 1;
+        }
+      } short_write;
+      std::iostream failed(&short_write);
+      EXPECT_THROW(tiled.RunWithTileCache(failed), std::exception);
       std::stringstream write_only(std::ios::out);
       EXPECT_THROW(tiled.RunWithTileCache(write_only), std::exception);
       tiled.Run();
