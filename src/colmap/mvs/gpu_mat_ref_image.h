@@ -35,9 +35,6 @@ class GpuMatRefImage {
  private:
   const static size_t kBlockDimX = 16;
   const static size_t kBlockDimY = 12;
-
-  const size_t width_;
-  const size_t height_;
 };
 
 struct BilateralWeightComputer {

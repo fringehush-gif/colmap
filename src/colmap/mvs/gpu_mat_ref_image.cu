@@ -58,15 +58,15 @@ __global__ void FilterKernel(const cudaTextureObject_t image_texture,
 GpuMatRefImage::GpuMatRefImage(const size_t width, const size_t height)
     : image(std::make_unique<GpuMat<uint8_t>>(width, height)),
       sum_image(std::make_unique<GpuMat<float>>(width, height)),
-      squared_sum_image(std::make_unique<GpuMat<float>>(width, height)),
-      width_(width),
-      height_(height) {}
+      squared_sum_image(std::make_unique<GpuMat<float>>(width, height)) {}
 
 void GpuMatRefImage::Filter(const uint8_t* image_data,
                             const size_t window_radius,
                             const size_t window_step,
                             const float sigma_spatial,
                             const float sigma_color) {
+  const size_t width = image->GetWidth();
+  const size_t height = image->GetHeight();
   cudaTextureDesc texture_desc;
   memset(&texture_desc, 0, sizeof(texture_desc));
   texture_desc.addressMode[0] = cudaAddressModeBorder;
@@ -76,11 +76,11 @@ void GpuMatRefImage::Filter(const uint8_t* image_data,
   texture_desc.readMode = cudaReadModeNormalizedFloat;
   texture_desc.normalizedCoords = false;
   auto image_texture = CudaArrayLayeredTexture<uint8_t>::FromHostArray(
-      texture_desc, width_, height_, 1, image_data);
+      texture_desc, width, height, 1, image_data);
 
   const dim3 block_size(kBlockDimX, kBlockDimY);
-  const dim3 grid_size((width_ - 1) / block_size.x + 1,
-                       (height_ - 1) / block_size.y + 1);
+  const dim3 grid_size((width - 1) / block_size.x + 1,
+                       (height - 1) / block_size.y + 1);
 
   FilterKernel<<<grid_size, block_size>>>(image_texture->GetObj(),
                                           image->View(),

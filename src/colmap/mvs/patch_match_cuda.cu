@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <limits>
 #include <sstream>
+#include <type_traits>
+#include <utility>
 
 // The number of threads per Cuda thread block. Warning: Do not change this
 // value, since the templated window sizes rely on this value.
@@ -2569,13 +2571,13 @@ void PatchMatchCuda::Rotate() {
     rand_state_map_.swap(rotated_rand_state_map);
   }
 
-  // Rotate depth map.
-  {
-    std::unique_ptr<GpuMat<float>> rotated_depth_map(
-        new GpuMat<float>(width, height));
-    depth_map_->Rotate(rotated_depth_map.get());
-    depth_map_.swap(rotated_depth_map);
-  }
+  const auto rotate_plane = [width, height](auto& plane) {
+    using Plane = std::remove_reference_t<decltype(*plane)>;
+    auto rotated = std::make_unique<Plane>(width, height);
+    plane->Rotate(rotated.get());
+    plane = std::move(rotated);
+  };
+  rotate_plane(depth_map_);
 
   // Rotate normal map.
   {
@@ -2593,17 +2595,12 @@ void PatchMatchCuda::Rotate() {
     }
   }
 
-  // Rotate reference image.
-  {
-    std::unique_ptr<GpuMatRefImage> rotated_ref_image(
-        new GpuMatRefImage(width, height));
-    ref_image_->image->Rotate(rotated_ref_image->image.get());
-    ref_image_->sum_image->Rotate(rotated_ref_image->sum_image.get());
-    ref_image_->squared_sum_image->Rotate(
-        rotated_ref_image->squared_sum_image.get());
-    ref_image_.swap(rotated_ref_image);
-    BindRefImageTexture();
-  }
+  // Keep only one extra reference plane alive during rotation.
+  rotate_plane(ref_image_->image);
+  ref_image_texture_.reset();
+  rotate_plane(ref_image_->sum_image);
+  rotate_plane(ref_image_->squared_sum_image);
+  BindRefImageTexture();
 
   if (checkpoint) {
     // The checkpoint/stripe storage is dead after the completed sweep.
