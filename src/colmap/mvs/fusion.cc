@@ -55,6 +55,8 @@ class SingleReaderFusionWorkspace final : public CachedWorkspace {
  public:
   using CachedWorkspace::CachedWorkspace;
 
+  void ReleaseImage(const int image_idx) { cache_.Evict(image_idx); }
+
   const DepthMap& GetDepthMap(const int image_idx) override {
     const auto* map = cache_.Get(image_idx)->depth_map.get();
     return map ? *map : CachedWorkspace::GetDepthMap(image_idx);
@@ -185,10 +187,13 @@ void StereoFusion::Run() {
 
   const auto image_names = ReadTextFileLines(
       workspace_path_ / workspace_options.stereo_folder / "fusion.cfg");
+  SingleReaderFusionWorkspace* cached_workspace = nullptr;
   int num_threads = 1;
   if (options_.use_cache) {
-    workspace_ =
+    auto cached =
         std::make_unique<SingleReaderFusionWorkspace>(workspace_options);
+    cached_workspace = cached.get();
+    workspace_ = std::move(cached);
   } else {
     workspace_ = std::make_unique<Workspace>(workspace_options);
     workspace_->Load(image_names);
@@ -325,8 +330,10 @@ void StereoFusion::Run() {
 
     num_fused_images += 1;
     fused_images_.at(image_idx) = true;
-    if (!options_.use_cache && used_images_.at(image_idx)) {
-      // Row tasks have joined, and later traversal skips fused images.
+    // Row tasks have joined, and later traversal skips fused images.
+    if (cached_workspace != nullptr) {
+      cached_workspace->ReleaseImage(image_idx);
+    } else if (used_images_.at(image_idx)) {
       workspace_->ReleaseEagerImageInputs(image_idx);
     }
 
