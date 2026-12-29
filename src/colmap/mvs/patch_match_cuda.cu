@@ -9,6 +9,7 @@
 
 #define _USE_MATH_DEFINES
 
+#include "colmap/mvs/packed_consistency_mask.h"
 #include "colmap/mvs/patch_match_cuda.h"
 #include "colmap/util/cuda.h"
 #include "colmap/util/cudacc.h"
@@ -20,6 +21,7 @@
 #include <cstdint>
 #include <limits>
 #include <sstream>
+#include <type_traits>
 
 // The number of threads per Cuda thread block. Warning: Do not change this
 // value, since the templated window sizes rely on this value.
@@ -584,8 +586,8 @@ struct PhotoConsistencyCostComputer {
       const float src_ref_color_covar =
           src_ref_color_sum - ref_color_sum * src_color_sum;
       const float src_ref_color_var = sqrt(ref_color_var * src_color_var);
-      return max(0.0f,
-                 min(kMaxCost, 1.0f - src_ref_color_covar / src_ref_color_var));
+      return max(0.0f, min(kMaxCost, __fsub_rn(
+          1.0f, src_ref_color_covar / src_ref_color_var)));
     }
   }
 
@@ -860,10 +862,84 @@ __global__ void RotateNormalMap(GpuMatView<float> normal_map) {
   }
 }
 
-template <int kWindowSize, int kWindowStep>
+using Byte = unsigned char;
+struct PackedCost {
+  Byte* data;
+  size_t width, height, stride;
+  __device__ size_t offset(int x, int y, int s) const {
+    return s * stride + (y * ((width + 7) / 8) + x / 8) * 25;
+  }
+  __device__ unsigned read(int x, int y, int s) const {
+    const Byte* group = data + offset(x,y,s);
+    const int lane = x & 7;
+    const Byte* p = group + lane * 3;
+    return unsigned(p[0]) | (unsigned(p[1]) << 8) | (unsigned(p[2]) << 16) |
+           (((unsigned(group[24]) >> lane) & 1u) << 24);
+  }
+  __device__ void write(int x, int y, int s, unsigned code) const {
+    const unsigned high = __ballot_sync(0xffffffffu, code & 0x1000000u);
+    if (x >= width || y >= height || s < 0) return;
+    Byte* group = data + offset(x,y,s);
+    const int lane = x & 7;
+    Byte* p = group + lane * 3;
+    p[0] = code;
+    p[1] = code >> 8;
+    p[2] = code >> 16;
+    if (lane == 0) group[24] = high >> ((threadIdx.x + blockDim.x * threadIdx.y) & 31);
+  }
+};
+
+__device__ unsigned encode(float c) {
+  return c == 2.0f ? 0x1000001u : static_cast<unsigned>(c * 0x1p24f);
+}
+__device__ float decode(unsigned code) {
+  return code == 0x1000001u ? 2.0f : static_cast<float>(code) * 0x1p-24f;
+}
+
+__host__ __device__ size_t CostBytes(size_t width, size_t height) {
+  return ((width + 7) / 8) * 25 * height;
+}
+__host__ __device__ size_t CostStride(size_t width, size_t height) {
+  const size_t a = CostBytes(width, height);
+  const size_t b = CostBytes(height, width);
+  return a > b ? a : b;
+}
+
+__device__ PackedCost CostStorage(GpuMatView<float> volume) {
+  return {reinterpret_cast<Byte*>(volume.GetPtr()), volume.GetWidth(),
+          volume.GetHeight(), CostStride(volume.GetWidth(), volume.GetHeight())};
+}
+
+template <bool kPacked>
+struct CostView : GpuMatView<float> {
+  __device__ float Get(int row, int col, int source) const {
+    if constexpr (kPacked) {
+      return decode(CostStorage(*this).read(col, row, source));
+    }
+    return GpuMatView<float>::Get(row, col, source);
+  }
+  __device__ void Store(int row, int col, int source, float cost) {
+    if constexpr (kPacked) {
+      const unsigned code = encode(cost);
+      CostStorage(*this).write(col, row, source, code);
+    } else {
+      GpuMatView<float>::Set(row, col, source, cost);
+    }
+  }
+};
+
+__global__ void RotatePackedCost(PackedCost input, PackedCost output, int source) {
+  const int x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int y = blockIdx.y;
+  unsigned code = 0;
+  if (x < output.width) code = input.read(input.width - 1 - y, x, source);
+  output.write(x, y, 0, code);
+}
+
+template <int kWindowSize, int kWindowStep, bool kPacked = false>
 __global__ void ComputeInitialCost(
     const RefCamera ref_camera,
-    GpuMatView<float> cost_map,
+    GpuMatView<float> cost_volume,
     const GpuMatView<float> depth_map,
     const GpuMatView<float> normal_map,
     const cudaTextureObject_t ref_image_texture,
@@ -873,6 +949,7 @@ __global__ void ComputeInitialCost(
     const cudaTextureObject_t poses_texture,
     const float sigma_spatial,
     const float sigma_color) {
+  CostView<kPacked> cost_map{cost_volume};
   const int col = blockDim.x * blockIdx.x + threadIdx.x;
 
   typedef PhotoConsistencyCostComputer<kWindowSize, kWindowStep>
@@ -905,10 +982,12 @@ __global__ void ComputeInitialCost(
       pcc_computer.local_ref_sum = ref_sum_image.Get(row, col);
       pcc_computer.local_ref_squared_sum = ref_squared_sum_image.Get(row, col);
 
-      for (int image_idx = 0; image_idx < cost_map.GetDepth(); ++image_idx) {
-        pcc_computer.src_image_idx = image_idx;
-        cost_map.Set(row, col, image_idx, pcc_computer.Compute());
-      }
+    }
+    for (int image_idx = 0; image_idx < cost_map.GetDepth(); ++image_idx) {
+      pcc_computer.src_image_idx = image_idx;
+      const bool valid = col < cost_map.GetWidth();
+      const float cost = valid ? pcc_computer.Compute() : 0.0f;
+      if (kPacked || valid) cost_map.Store(row, col, image_idx, cost);
     }
   }
 }
@@ -944,7 +1023,7 @@ __global__ void SweepFromTopToBottom(
     GpuMatView<float> cost_map,
     GpuMatView<float> depth_map,
     GpuMatView<float> normal_map,
-    GpuMatView<uint8_t> consistency_mask,
+    PackedConsistencyMaskView consistency_mask,
     GpuMatView<float> sel_prob_map,
     const GpuMatView<float> prev_sel_prob_map,
     const cudaTextureObject_t ref_image_texture,
@@ -1218,6 +1297,7 @@ __global__ void SweepFromTopToBottom(
     }
 
     if (kFilterPhotoConsistency || kFilterGeomConsistency) {
+      const bool valid_depth = best_depth > 0.0f && isfinite(best_depth);
       int num_consistent = 0;
 
       float best_point[3];
@@ -1228,7 +1308,7 @@ __global__ void SweepFromTopToBottom(
       const float cos_min_triangulation_angle =
           cos(options.filter_min_triangulation_angle);
 
-      for (int image_idx = 0; image_idx < cost_map.GetDepth(); ++image_idx) {
+      for (int image_idx = 0; valid_depth && image_idx < cost_map.GetDepth(); ++image_idx) {
         float cos_triangulation_angle;
         float cos_incident_angle;
         ComputeViewingAngles(poses_texture,
@@ -1237,7 +1317,8 @@ __global__ void SweepFromTopToBottom(
                              image_idx,
                              &cos_triangulation_angle,
                              &cos_incident_angle);
-        if (cos_triangulation_angle > cos_min_triangulation_angle ||
+        if (!isfinite(cos_triangulation_angle) || !isfinite(cos_incident_angle) ||
+            cos_triangulation_angle > cos_min_triangulation_angle ||
             cos_incident_angle <= 0.0f) {
           continue;
         }
@@ -1277,7 +1358,7 @@ __global__ void SweepFromTopToBottom(
         }
       }
 
-      if (num_consistent < options.filter_min_num_consistent) {
+      if (!valid_depth || num_consistent < options.filter_min_num_consistent) {
         depth_map.Set(row, col, 0.0f);
         normal_map.Set(row, col, 0, 0.0f);
         normal_map.Set(row, col, 1, 0.0f);
@@ -1343,10 +1424,10 @@ __device__ inline void SampleCooperativeSources(
   }
 }
 
-template <bool kGeomConsistencyTerm, typename CostComputer>
+template <bool kGeomConsistencyTerm, typename CostComputer, bool kPacked>
 __device__ inline void EvaluateCooperativeSample(
     const RefCamera& ref_camera,
-    const GpuMatView<float> cost_map,
+    const CostView<kPacked> cost_map,
     const cudaTextureObject_t poses_texture,
     const cudaTextureObject_t src_depth_maps_texture,
     const float geom_consistency_max_cost,
@@ -1508,10 +1589,10 @@ __global__ void SweepFromTopToBottomCooperative(
     const RefCamera ref_camera,
     GpuMatView<float> global_workspace,
     GpuMatView<curandState> rand_state_map,
-    GpuMatView<float> cost_map,
+    GpuMatView<float> cost_volume,
     GpuMatView<float> depth_map,
     GpuMatView<float> normal_map,
-    GpuMatView<uint8_t> consistency_mask,
+    PackedConsistencyMaskView consistency_mask,
     GpuMatView<float> sel_prob_map,
     const GpuMatView<float> prev_sel_prob_map,
     const cudaTextureObject_t ref_image_texture,
@@ -1521,6 +1602,7 @@ __global__ void SweepFromTopToBottomCooperative(
     const cudaTextureObject_t src_depth_maps_texture,
     const cudaTextureObject_t poses_texture,
     const SweepOptions options) {
+  CostView<kCheckpoint> cost_map{cost_volume};
   const int lane = threadIdx.x;
   const int col = blockDim.x * blockIdx.x + lane;
   const bool valid = col < cost_map.GetWidth();
@@ -1742,16 +1824,24 @@ __global__ void SweepFromTopToBottomCooperative(
       const auto& best = data.hypotheses[lane][data.winner[lane]];
       pcc_computer.depth = best.depth;
       pcc_computer.normal = best.normal;
-      for (int source = threadIdx.y; source < cost_map.GetDepth();
-           source += blockDim.y) {
-        float cost;
+    }
+    for (int batch = 0; batch < cost_map.GetDepth(); batch += kCooperativeSampleBatchSize) {
+      const int source = batch + threadIdx.y;
+      const bool active = valid && source < cost_map.GetDepth();
+      float cost = 0.0f;
+      if (active) {
         if (data.winner[lane] == 0) {
           cost = cost_map.Get(row, col, source);
         } else {
           pcc_computer.src_image_idx = source;
           cost = pcc_computer.Compute();
-          cost_map.Set(row, col, source, cost);
+          if (!kCheckpoint) cost_map.Store(row, col, source, cost);
         }
+      }
+      if constexpr (kCheckpoint) {
+        cost_map.Store(row, col, active ? source : -1, cost);
+      }
+      if (active) {
         const float alpha = likelihood_computer.ComputeForwardMessage(
             cost, forward_message[source]);
         const float beta = betas.Get(beta_row, col, source);
@@ -1767,6 +1857,7 @@ __global__ void SweepFromTopToBottomCooperative(
     if (owner && valid) {
       const auto& best = data.hypotheses[lane][data.winner[lane]];
       if constexpr (kFilterPhotoConsistency || kFilterGeomConsistency) {
+        const bool valid_depth = best.depth > 0.0f && isfinite(best.depth);
         int num_consistent = 0;
         float point[3];
         ComputePointAtDepth(ref_camera, row, col, best.depth, point);
@@ -1774,7 +1865,7 @@ __global__ void SweepFromTopToBottomCooperative(
             likelihood_computer.ComputeNCCProb(1.0f - options.filter_min_ncc);
         const float cos_min_triangulation_angle =
             cos(options.filter_min_triangulation_angle);
-        for (int source = 0; source < cost_map.GetDepth(); ++source) {
+        for (int source = 0; valid_depth && source < cost_map.GetDepth(); ++source) {
           float cos_triangulation_angle;
           float cos_incident_angle;
           ComputeViewingAngles(poses_texture,
@@ -1783,7 +1874,8 @@ __global__ void SweepFromTopToBottomCooperative(
                                source,
                                &cos_triangulation_angle,
                                &cos_incident_angle);
-          if (cos_triangulation_angle > cos_min_triangulation_angle ||
+          if (!isfinite(cos_triangulation_angle) || !isfinite(cos_incident_angle) ||
+              cos_triangulation_angle > cos_min_triangulation_angle ||
               cos_incident_angle <= 0.0f) {
             continue;
           }
@@ -1803,7 +1895,7 @@ __global__ void SweepFromTopToBottomCooperative(
             ++num_consistent;
           }
         }
-        if (num_consistent < options.filter_min_num_consistent) {
+        if (!valid_depth || num_consistent < options.filter_min_num_consistent) {
           depth_map.Set(row, col, 0.0f);
           for (int axis = 0; axis < 3; ++axis) {
             normal_map.Set(row, col, axis, 0.0f);
@@ -1903,6 +1995,14 @@ DepthMap PatchMatchCuda::GetDepthMap() const {
 }
 
 NormalMap PatchMatchCuda::GetNormalMap() const {
+  THROW_CHECK(sel_prob_map_ != nullptr);
+  if (UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size())) {
+    NormalMap result(ref_width_, ref_height_);
+    CUDA_SAFE_CALL(cudaMemcpy(result.GetPtr(), normal_map_->GetPtr(),
+                              result.GetData().size() * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+    return result;
+  }
   return NormalMap(normal_map_->CopyToMat());
 }
 
@@ -1920,29 +2020,8 @@ Mat<float> PatchMatchCuda::GetSelProbMap() const {
 }
 
 std::vector<int> PatchMatchCuda::GetConsistentImageIdxs() const {
-  const Mat<uint8_t> mask = consistency_mask_->CopyToMat();
-  std::vector<int> consistent_image_idxs;
-  std::vector<int> pixel_consistent_image_idxs;
-  pixel_consistent_image_idxs.reserve(mask.GetDepth());
-  for (size_t r = 0; r < mask.GetHeight(); ++r) {
-    for (size_t c = 0; c < mask.GetWidth(); ++c) {
-      pixel_consistent_image_idxs.clear();
-      for (size_t d = 0; d < mask.GetDepth(); ++d) {
-        if (mask.Get(r, c, d)) {
-          pixel_consistent_image_idxs.push_back(problem_.src_image_idxs[d]);
-        }
-      }
-      if (pixel_consistent_image_idxs.size() > 0) {
-        consistent_image_idxs.push_back(c);
-        consistent_image_idxs.push_back(r);
-        consistent_image_idxs.push_back(pixel_consistent_image_idxs.size());
-        consistent_image_idxs.insert(consistent_image_idxs.end(),
-                                     pixel_consistent_image_idxs.begin(),
-                                     pixel_consistent_image_idxs.end());
-      }
-    }
-  }
-  return consistent_image_idxs;
+  return DecodePackedConsistencyMask(consistency_mask_->CopyToMat(),
+                                     problem_.src_image_idxs);
 }
 
 template <int kWindowSize, int kWindowStep>
@@ -1974,20 +2053,26 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
       CUDA_SYNC_AND_CHECK();
       rand_state_map_.reset();
     }
+    const size_t stride = CostStride(ref_width_, ref_height_);
+    THROW_CHECK_LE(stride, ref_width_ * ref_height_ * sizeof(float));
+    const size_t row_bytes = ref_width_ * sizeof(float);
+    const size_t rows = (stride + row_bytes - 1) / row_bytes;
     cost_map_ = std::make_unique<GpuMat<float>>(
-        ref_width_, ref_height_, problem_.src_image_idxs.size());
-    THROW_CHECK_GE(cost_map_->GetPitch(), ref_width_ * sizeof(float));
+        ref_width_, rows, problem_.src_image_idxs.size());
   }
 
   ComputeCudaConfig();
-  ComputeInitialCost<kWindowSize, kWindowStep>
+  const auto initial_cost = [&](auto packed) {
+  ComputeInitialCost<kWindowSize, kWindowStep, decltype(packed)::value>
       <<<sweep_grid_size_, sweep_block_size_>>>(
           RefCamera(ref_K_host_[0], ref_inv_K_host_[0]),
           checkpoint
               ? CheckpointVolumeView(*cost_map_, ref_width_, ref_height_)
               : cost_map_->View(),
           depth_map_->View(),
-          normal_map_->View(),
+          checkpoint
+              ? CheckpointVolumeView(*normal_map_, ref_width_, ref_height_)
+              : normal_map_->View(),
           ref_image_texture_->GetObj(),
           ref_image_->sum_image->View(),
           ref_image_->squared_sum_image->View(),
@@ -1995,6 +2080,13 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
           poses_texture_[0]->GetObj(),
           options_.sigma_spatial,
           options_.sigma_color);
+  };
+  if constexpr (kCooperative) {
+    if (checkpoint) initial_cost(std::true_type{});
+    else initial_cost(std::false_type{});
+  } else {
+    initial_cost(std::false_type{});
+  }
   CUDA_SYNC_AND_CHECK();
 
   init_timer.Print("Initialization");
@@ -2041,6 +2133,9 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
       const auto cost_view =
           checkpoint ? CheckpointVolumeView(*cost_map_, width, height)
                      : cost_map_->View();
+      const auto normal_view =
+          checkpoint ? CheckpointVolumeView(*normal_map_, width, height)
+                     : normal_map_->View();
       const auto previous_view =
           checkpoint ? CheckpointVolumeView(*prev_sel_prob_map_, width, height)
                      : prev_sel_prob_map_->View();
@@ -2063,8 +2158,8 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
       rand_view,                                                              \
       cost_view,                                                              \
       depth_map_->View(),                                                     \
-      normal_map_->View(),                                                    \
-      consistency_mask_->View(),                                              \
+      normal_view,                                                            \
+      PackedConsistencyMaskView{consistency_mask_->View()},                   \
       sel_prob_map_->View(),                                                  \
       previous_view,                                                          \
       ref_image_texture_->GetObj(),                                           \
@@ -2102,7 +2197,8 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
       if (last_sweep) {
         if (options_.filter) {
           consistency_mask_ = std::make_unique<GpuMat<uint8_t>>(
-              width, height, cost_map_->GetDepth());
+              width, height,
+              PackedConsistencyMaskDepth(problem_.src_image_idxs.size()));
           consistency_mask_->FillWithScalar(0);
         }
         if (options_.geom_consistency) {
@@ -2470,11 +2566,9 @@ void PatchMatchCuda::InitWorkspaceMemory() {
   }
 #endif
   if (!sweep_border_) {
+    scratch_height = 0;
     cost_map_ =
         std::make_unique<GpuMat<float>>(ref_width_, ref_height_, sources);
-    if (scratch_height && cost_map_->GetPitch() < ref_width_ * sizeof(float)) {
-      scratch_height = 0;
-    }
   }
   sel_prob_map_ = std::make_unique<GpuMat<float>>(
       ref_width_,
@@ -2502,12 +2596,21 @@ void PatchMatchCuda::InitWorkspaceMemory() {
   if (options_.geom_consistency) {
     const NormalMap& init_normal_map =
         problem_.normal_maps->at(problem_.ref_image_idx);
-    normal_map_->CopyToDevice(init_normal_map.GetPtr(),
-                              init_normal_map.GetWidth() * sizeof(float));
+    if (scratch_height) {
+      THROW_CHECK_EQ(init_normal_map.GetData().size(), ref_width_ * ref_height_ * 3);
+      CUDA_SAFE_CALL(cudaMemcpy(normal_map_->GetPtr(), init_normal_map.GetPtr(),
+                                init_normal_map.GetData().size() * sizeof(float),
+                                cudaMemcpyHostToDevice));
+    } else {
+      normal_map_->CopyToDevice(init_normal_map.GetPtr(),
+                                init_normal_map.GetWidth() * sizeof(float));
+    }
   } else {
     InitNormalMap<<<elem_wise_grid_size_, elem_wise_block_size_>>>(
         RefCamera(ref_K_host_[0], ref_inv_K_host_[0]),
-        normal_map_->View(),
+        scratch_height
+            ? CheckpointVolumeView(*normal_map_, ref_width_, ref_height_)
+            : normal_map_->View(),
         rand_state_map_->View());
   }
 }
@@ -2557,12 +2660,18 @@ void PatchMatchCuda::Rotate() {
 
   // Rotate normal map.
   {
-    RotateNormalMap<<<elem_wise_grid_size_, elem_wise_block_size_>>>(
-        normal_map_->View());
-    std::unique_ptr<GpuMat<float>> rotated_normal_map(
-        new GpuMat<float>(width, height, 3));
-    normal_map_->Rotate(rotated_normal_map.get());
-    normal_map_.swap(rotated_normal_map);
+    if (checkpoint) {
+      const auto normal = CheckpointVolumeView(*normal_map_, height, width);
+      RotateNormalMap<<<elem_wise_grid_size_, elem_wise_block_size_>>>(normal);
+      CUDA_SAFE_CALL(cudaGetLastError());
+      RotateCheckpointVolume(*normal_map_, *sel_prob_map_, height, width);
+    } else {
+      RotateNormalMap<<<elem_wise_grid_size_, elem_wise_block_size_>>>(
+          normal_map_->View());
+      auto rotated = std::make_unique<GpuMat<float>>(width, height, 3);
+      normal_map_->Rotate(rotated.get());
+      normal_map_.swap(rotated);
+    }
   }
 
   // Rotate reference image.
@@ -2581,7 +2690,19 @@ void PatchMatchCuda::Rotate() {
     // The checkpoint/stripe storage is dead after the completed sweep.
     RotateCheckpointVolume(*prev_sel_prob_map_, *sel_prob_map_, height, width);
     if (cost_map_) {
-      RotateCheckpointVolume(*cost_map_, *sel_prob_map_, height, width);
+      const size_t stride = CostStride(height, width);
+      auto* base = reinterpret_cast<Byte*>(cost_map_->GetPtr());
+      const PackedCost input{base, height, width, stride};
+      const PackedCost output{reinterpret_cast<Byte*>(sel_prob_map_->GetPtr()),
+                              width, height, stride};
+      const dim3 grid((width + 127) / 128, height);
+      for (int source = 0; source < cost_map_->GetDepth(); ++source) {
+        RotatePackedCost<<<grid, 128>>>(input, output, source);
+        CUDA_SAFE_CALL(cudaGetLastError());
+        CUDA_SAFE_CALL(cudaMemcpy(base + source * stride, output.data,
+                                  CostBytes(width, height), cudaMemcpyDeviceToDevice));
+      }
+      CUDA_SYNC_AND_CHECK();
     }
     ComputeCudaConfig();
     return;
