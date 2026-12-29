@@ -87,9 +87,18 @@ if(TESTS_ENABLED)
             testing.h testing.cc
             eigen_matchers.h
     )
-    if(BUILD_SHARED_LIBS)
-        # When building shared libraries, gtest/gmock (which are static) must
-        # live in exactly one shared library to avoid duplicate singletons.
+    get_target_property(gtest_type GTest::gtest TYPE)
+    get_target_property(gmock_type GTest::gmock TYPE)
+    set(embed_gtest OFF)
+    if(BUILD_SHARED_LIBS AND
+       gtest_type STREQUAL "SHARED_LIBRARY" AND
+       gmock_type STREQUAL "SHARED_LIBRARY")
+        # testing.cc and the test executables both use GoogleTest directly.
+        target_link_libraries(colmap_util PRIVATE GTest::gmock)
+    elseif(BUILD_SHARED_LIBS)
+        set(embed_gtest ON)
+        # Static gtest/gmock must live in exactly one shared library to
+        # avoid duplicate singletons.
         # Force-load the entire archives into colmap_util so that ALL symbols
         # (including gmock features like UnorderedElementsAre used by tests)
         # are available. Link PRIVATE so the static archives don't propagate
@@ -137,10 +146,8 @@ if(TESTS_ENABLED)
         PRIVATE_LINK_LIBS
             colmap_math
     )
-    if(NOT BUILD_SHARED_LIBS)
-        # With static builds, colmap_gtest_main provides gmock/gtest symbols
-        # to test executables.  Use GTest::gmock (not GTest::gmock_main) to
-        # avoid conflicting with the custom main() in gtest_main.cc.
+    if(NOT embed_gtest)
+        # Use GTest::gmock to keep the custom main() in gtest_main.cc.
         target_link_libraries(colmap_gtest_main PUBLIC GTest::gmock)
     endif()
 endif()
