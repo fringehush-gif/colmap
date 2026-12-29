@@ -957,14 +957,14 @@ Eigen::RowMajorMatrixXf ComputeSiftDotProductMatrix(
   return distances;
 }
 
-void FindBestMatchesGuided(
-    const FeatureDescriptorsData& descriptors1,
-    const FeatureDescriptorsData& descriptors2,
-    const std::function<bool(Eigen::Index, Eigen::Index)>& guided_filter,
-    const float max_ratio,
-    const float max_distance,
-    const bool cross_check,
-    FeatureMatches* matches) {
+template <typename GuidedFilter>
+void FindBestMatchesGuided(const FeatureDescriptorsData& descriptors1,
+                           const FeatureDescriptorsData& descriptors2,
+                           const GuidedFilter& guided_filter,
+                           const float max_ratio,
+                           const float max_distance,
+                           const bool cross_check,
+                           FeatureMatches* matches) {
   const SiftDescriptorsInt descriptors1_int = descriptors1.cast<int>();
   const SiftDescriptorsInt descriptors2_int = descriptors2.cast<int>();
 
@@ -985,12 +985,15 @@ void FindBestMatchesGuided(
                                    const float distance,
                                    int* indices,
                                    float* distances) {
+    if (distance >= distances[1]) {
+      return;
+    }
     if (distance < distances[0]) {
       distances[1] = distances[0];
       indices[1] = indices[0];
       distances[0] = distance;
       indices[0] = index;
-    } else if (distance < distances[1]) {
+    } else {
       distances[1] = distance;
       indices[1] = index;
     }
@@ -1242,8 +1245,6 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
         use_homography ? Eigen::Matrix3f(two_view_geometry->H->cast<float>())
                        : Eigen::Matrix3f::Zero();
 
-    // Both thresholds must outlive the lambdas below, which capture by
-    // reference and are invoked after this scope's inner blocks have exited.
     const double max_residual_double = max_error * max_error;
     const float max_residual = static_cast<float>(max_residual_double);
 
@@ -1253,7 +1254,15 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
     }
 #endif
 
-    std::function<bool(Eigen::Index, Eigen::Index)> guided_filter;
+    const auto match = [&](const auto& guided_filter) {
+      FindBestMatchesGuided(image1.descriptors->data,
+                            image2.descriptors->data,
+                            guided_filter,
+                            options_.sift->max_ratio,
+                            options_.sift->max_distance,
+                            options_.sift->cross_check,
+                            &two_view_geometry->inlier_matches);
+    };
     if (use_essential_matrix) {
 #if defined(COLMAP_CACHE_CPU_GUIDED_GEOMETRY)
       std::vector<Eigen::Vector3d> Erays1(cam_rays1.rays.size());
@@ -1268,21 +1277,19 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
           Etrays2[i] = E.transpose() * cam_rays2.rays[i];
         }
       }
-      guided_filter =
-          [&, Erays1 = std::move(Erays1), Etrays2 = std::move(Etrays2)](
-              const Eigen::Index i1, const Eigen::Index i2) {
-            if (!cam_rays1.valid[i1] || !cam_rays2.valid[i2]) {
-              return true;
-            }
-            return ComputeSquaredTangentSampsonErrorFromEpipolarLines(
-                       cam_rays2.rays[i2],
-                       Erays1[i1],
-                       Etrays2[i2],
-                       cam_rays1.jacobians[i1],
-                       cam_rays2.jacobians[i2]) > max_residual_double;
-          };
+      match([&](const Eigen::Index i1, const Eigen::Index i2) {
+        if (!cam_rays1.valid[i1] || !cam_rays2.valid[i2]) {
+          return true;
+        }
+        return ComputeSquaredTangentSampsonErrorFromEpipolarLines(
+                   cam_rays2.rays[i2],
+                   Erays1[i1],
+                   Etrays2[i2],
+                   cam_rays1.jacobians[i1],
+                   cam_rays2.jacobians[i2]) > max_residual_double;
+      });
 #else
-      guided_filter = [&](const Eigen::Index i1, const Eigen::Index i2) {
+      match([&](const Eigen::Index i1, const Eigen::Index i2) {
         if (!cam_rays1.valid[i1] || !cam_rays2.valid[i2]) {
           return true;
         }
@@ -1291,7 +1298,7 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
                                                  cam_rays2.rays[i2],
                                                  cam_rays2.jacobians[i2],
                                                  E) > max_residual_double;
-      };
+      });
 #endif
     } else if (use_fundamental_matrix) {
 #if defined(COLMAP_CACHE_CPU_GUIDED_GEOMETRY)
@@ -1306,10 +1313,7 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
         epipolar_lines2[i] =
             F.transpose() * Eigen::Vector3f(keypoint.x, keypoint.y, 1.0f);
       }
-      guided_filter = [&,
-                       epipolar_lines1 = std::move(epipolar_lines1),
-                       epipolar_lines2 = std::move(epipolar_lines2)](
-                          const Eigen::Index i1, const Eigen::Index i2) {
+      match([&](const Eigen::Index i1, const Eigen::Index i2) {
         const auto& keypoint2 = (*image2.keypoints)[i2];
         const Eigen::Vector3f p2(keypoint2.x, keypoint2.y, 1.0f);
         const auto& epipolar_line1 = epipolar_lines1[i1];
@@ -1320,9 +1324,9 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
                                epipolar_line2(0) * epipolar_line2(0) +
                                epipolar_line2(1) * epipolar_line2(1);
         return nom * nom > max_residual * denom_sq;
-      };
+      });
 #else
-      guided_filter = [&](const Eigen::Index i1, const Eigen::Index i2) {
+      match([&](const Eigen::Index i1, const Eigen::Index i2) {
         const auto& keypoint1 = (*image1.keypoints)[i1];
         const auto& keypoint2 = (*image2.keypoints)[i2];
         const Eigen::Vector3f p1(keypoint1.x, keypoint1.y, 1.0f);
@@ -1335,7 +1339,7 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
                                epipolar_line2(0) * epipolar_line2(0) +
                                epipolar_line2(1) * epipolar_line2(1);
         return nom * nom > max_residual * denom_sq;
-      };
+      });
 #endif
     } else if (use_homography) {
 #if defined(COLMAP_CACHE_CPU_GUIDED_GEOMETRY)
@@ -1345,38 +1349,21 @@ class SiftCPUFeatureMatcher : public FeatureMatcher {
         projected_points1[i] =
             (H * Eigen::Vector3f(keypoint.x, keypoint.y, 1.0f)).hnormalized();
       }
-      guided_filter = [&, projected_points1 = std::move(projected_points1)](
-                          const Eigen::Index i1, const Eigen::Index i2) {
+      match([&](const Eigen::Index i1, const Eigen::Index i2) {
         const auto& keypoint2 = (*image2.keypoints)[i2];
         const Eigen::Vector2f p2(keypoint2.x, keypoint2.y);
         return (projected_points1[i1] - p2).squaredNorm() > max_residual;
-      };
+      });
 #else
-      guided_filter = [&](const Eigen::Index i1, const Eigen::Index i2) {
+      match([&](const Eigen::Index i1, const Eigen::Index i2) {
         const auto& keypoint1 = (*image1.keypoints)[i1];
         const auto& keypoint2 = (*image2.keypoints)[i2];
         const Eigen::Vector3f p1(keypoint1.x, keypoint1.y, 1.0f);
         const Eigen::Vector2f p2(keypoint2.x, keypoint2.y);
         return ((H * p1).hnormalized() - p2).squaredNorm() > max_residual;
-      };
+      });
 #endif
-    } else {
-      return;
     }
-
-    THROW_CHECK(guided_filter);
-    // The guided filter indexes per-feature geometry (bearings with Jacobians,
-    // or the keypoints themselves) by descriptor row, so the two must align.
-    THROW_CHECK_EQ(image1.keypoints->size(), image1.descriptors->data.rows());
-    THROW_CHECK_EQ(image2.keypoints->size(), image2.descriptors->data.rows());
-
-    FindBestMatchesGuided(image1.descriptors->data,
-                          image2.descriptors->data,
-                          guided_filter,
-                          options_.sift->max_ratio,
-                          options_.sift->max_distance,
-                          options_.sift->cross_check,
-                          &two_view_geometry->inlier_matches);
   }
 
  private:
