@@ -85,8 +85,9 @@ struct PackedImage {
     // Match the rejection predicate exactly, including for NaN.
     const size_t count =
         std::count_if(d.begin(), d.end(), [](float z) { return !(z <= 0.0f); });
-    // Leave denser inputs alone. Conversion temporarily owns both layouts.
-    if (d.empty() || count > d.size() / 2) {
+    // Require at least a quarter of the pixels to be empty since conversion
+    // temporarily holds both layouts.
+    if (d.empty() || count > d.size() * uint64_t{3} / 4) {
       return false;
     }
 
