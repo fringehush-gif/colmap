@@ -1673,6 +1673,11 @@ PatchMatchCuda::PatchMatchCuda(const PatchMatchOptions& options,
 }
 
 void PatchMatchCuda::Run() {
+#ifdef COLMAP_CUDA_ENABLED
+  if (options_.window_radius == 4 && options_.window_step == 1) {
+    return RunWithWindowSizeAndStep<9, 1, true>();
+  }
+#endif
 #define CASE_WINDOW_RADIUS(window_radius, window_step)              \
   case window_radius:                                               \
     RunWithWindowSizeAndStep<2 * window_radius + 1, window_step>(); \
@@ -1761,7 +1766,6 @@ std::vector<int> PatchMatchCuda::GetConsistentImageIdxs() const {
   return consistent_image_idxs;
 }
 
-#ifdef COLMAP_HIP_ENABLED
 namespace {
 
 template <int kWindowSize, int kWindowStep>
@@ -1808,25 +1812,25 @@ bool CanRunCooperativeSweep(const PatchMatchOptions& options, size_t max_dim) {
 }
 
 }  // namespace
-#endif
 
 template <int kWindowSize, int kWindowStep, bool kCooperative>
 void PatchMatchCuda::RunWithWindowSizeAndStep() {
 #ifdef COLMAP_HIP_ENABLED
-  if constexpr (kCooperative) {
+  constexpr bool kCheckCooperative = kCooperative;
+#else
+  constexpr bool kCheckCooperative = kCooperative && kWindowSize == 9;
+#endif
+  if constexpr (kCheckCooperative) {
     CUDA_CHECK();
   }
-#endif
   // Wait for all initializations to finish.
   CUDA_SYNC_AND_CHECK();
-#ifdef COLMAP_HIP_ENABLED
-  if constexpr (kCooperative) {
+  if constexpr (kCheckCooperative) {
     if (!CanRunCooperativeSweep<kWindowSize, kWindowStep>(
             options_, std::max(ref_width_, ref_height_))) {
       return RunWithWindowSizeAndStep<kWindowSize, kWindowStep, false>();
     }
   }
-#endif
 
   CudaTimer total_timer;
   CudaTimer init_timer;
@@ -1967,11 +1971,9 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
 #undef CALL_SWEEP_FUNC
 #undef CALL_SWEEP_FUNC_IMPL
 
-#ifdef COLMAP_HIP_ENABLED
-      if constexpr (kCooperative) {
+      if constexpr (kCheckCooperative) {
         CUDA_CHECK();
       }
-#endif
       CUDA_SYNC_AND_CHECK();
 
       Rotate();
