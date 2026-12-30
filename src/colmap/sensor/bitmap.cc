@@ -466,6 +466,7 @@ bool Bitmap::Read(const std::filesystem::path& path,
     }
   }
   if (!input) {
+    file.reset();
     // Preserve format discovery for files with a misleading extension.
     input = OIIO::ImageInput::open(filename, &config);
   }
