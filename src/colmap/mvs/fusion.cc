@@ -237,8 +237,9 @@ class FusionTileCache {
                   size_t images,
                   size_t requested_images,
                   size_t workers,
-                  double cache_size)
-      : scratch_(scratch), grids_(images) {
+                  double cache_size,
+                  const StereoFusion::TileReader& read_at)
+      : scratch_(scratch), read_at_(read_at), grids_(images) {
     THROW_CHECK(scratch.seekp(0, std::ios::end));
     THROW_CHECK(scratch.tellp() == std::streampos(0));
     const double bytes = cache_size * (size_t{1} << 30);
@@ -425,6 +426,10 @@ class FusionTileCache {
                               (bytes + kStep - 1) / kStep * kStep);
     tile->data.reset(new char[tile->capacity]);
     auto read = [&](char* dst) {
+      if (read_at_) {
+        THROW_CHECK_EQ(read_at_(entry.offset, entry.stored, dst), entry.stored);
+        return;
+      }
       std::lock_guard<std::mutex> lock(io_mutex_);
       THROW_CHECK(scratch_.seekg(entry.offset, std::ios::beg));
       THROW_CHECK(scratch_.read(dst, entry.stored));
@@ -457,6 +462,7 @@ class FusionTileCache {
   std::streamoff next_offset_ = 0;
   size_t pending_ = 0;
   std::iostream& scratch_;
+  const StereoFusion::TileReader& read_at_;
   std::mutex io_mutex_;
   std::vector<Grid> grids_;
   std::array<Shard, kShards> shards_;
@@ -552,14 +558,19 @@ const std::vector<std::vector<int>>& StereoFusion::GetFusedPointsVisibility()
   return fused_points_visibility_;
 }
 
-void StereoFusion::Run() { RunImpl(nullptr); }
+void StereoFusion::Run() { RunImpl(nullptr, {}); }
 
 void StereoFusion::RunWithTileCache(std::iostream& scratch) {
-  THROW_CHECK(!options_.use_cache);
-  RunImpl(&scratch);
+  RunWithTileReader(scratch, {});
 }
 
-void StereoFusion::RunImpl(std::iostream* scratch) {
+void StereoFusion::RunWithTileReader(std::iostream& scratch,
+                                     const TileReader& read_at) {
+  THROW_CHECK(!options_.use_cache);
+  RunImpl(&scratch, read_at);
+}
+
+void StereoFusion::RunImpl(std::iostream* scratch, const TileReader& read_at) {
   task_fused_points_.clear();
   task_fused_points_visibility_.clear();
   fused_pixel_masks_.clear();
@@ -610,7 +621,8 @@ void StereoFusion::RunImpl(std::iostream* scratch) {
                                                 images.size(),
                                                 image_names.size(),
                                                 num_threads,
-                                                options_.cache_size);
+                                                options_.cache_size,
+                                                read_at);
       workspace_->LoadEager(image_names, [&](int i) {
         const auto& depth = workspace_->GetDepthMap(i);
         THROW_CHECK_EQ(depth.GetWidth(), images.at(i).GetWidth());

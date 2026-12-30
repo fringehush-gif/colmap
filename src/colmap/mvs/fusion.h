@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cfloat>
 #include <filesystem>
+#include <functional>
 #include <iosfwd>
 #include <vector>
 
@@ -100,8 +101,16 @@ class StereoFusion : public BaseController {
   // are not aligned after workspace resizing.
   void RunWithTileCache(std::iostream& scratch);
 
+  // As above, but read staged bytes at absolute offsets with an independent
+  // reader. Calls can overlap after the stream has been flushed. Read exactly
+  // size bytes from the same storage into dst and return the byte count.
+  // Never access the stream from the callback. Short reads fail the run.
+  // An empty reader uses the serialized stream path.
+  using TileReader = std::function<size_t(std::streamoff, size_t, char*)>;
+  void RunWithTileReader(std::iostream& scratch, const TileReader& read_at);
+
  private:
-  void RunImpl(std::iostream* scratch);
+  void RunImpl(std::iostream* scratch, const TileReader& read_at);
   struct FusionBuffers;
 
   void InitFusedPixelMask(int image_idx, size_t width, size_t height);

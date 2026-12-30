@@ -9,6 +9,8 @@
 #include "colmap/util/testing.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <sstream>
@@ -19,6 +21,25 @@
 namespace colmap {
 namespace mvs {
 namespace {
+
+// Publish the current run's staged bytes on flush, before row tasks start.
+struct StagedTiles : std::stringbuf {
+  int sync() override {
+    bytes = str();
+    return 0;
+  }
+
+  size_t Read(std::streamoff offset, size_t size, char* dst) const {
+    if (offset < 0 || static_cast<size_t>(offset) > bytes.size() ||
+        size > bytes.size() - static_cast<size_t>(offset)) {
+      return 0;
+    }
+    std::memcpy(dst, bytes.data() + offset, size);
+    return size;
+  }
+
+  std::string bytes;
+};
 
 TEST(StereoFusion, ParallelTraversalsShareTargetPixels) {
   const auto dir = CreateTestDir();
@@ -112,6 +133,17 @@ TEST(StereoFusion, ParallelTraversalsShareTargetPixels) {
   StereoFusion tiled(options, dir, "COLMAP", "", "geometric");
   std::stringstream scratch;
   tiled.RunWithTileCache(scratch);
+  EXPECT_EQ(tiled.GetFusedPoints().size(), (kWidth - 1) * kTargetHeight);
+
+  StagedTiles staged;
+  std::iostream stream(&staged);
+  std::atomic<size_t> reads{0};
+  tiled.RunWithTileReader(
+      stream, [&](std::streamoff offset, size_t n, char* dst) {
+        ++reads;
+        return staged.Read(offset, n, dst);
+      });
+  EXPECT_GT(reads.load(), 0);
   EXPECT_EQ(tiled.GetFusedPoints().size(), (kWidth - 1) * kTargetHeight);
 }
 
@@ -303,6 +335,23 @@ TEST(StereoFusion, Integration) {
       EXPECT_THROW(tiled.RunWithTileCache(failed), std::exception);
       std::stringstream write_only(std::ios::out);
       EXPECT_THROW(tiled.RunWithTileCache(write_only), std::exception);
+      std::stringstream truncated;
+      EXPECT_THROW(tiled.RunWithTileReader(
+                       truncated, [](std::streamoff, size_t n, char*) {
+                         return n - 1;
+                       }),
+                   std::exception);
+      EXPECT_TRUE(tiled.GetFusedPoints().empty());
+      EXPECT_TRUE(tiled.GetFusedPointsVisibility().empty());
+      StagedTiles staged;
+      std::iostream stream(&staged);
+      tiled.RunWithTileReader(
+          stream, [&](std::streamoff offset, size_t n, char* dst) {
+            return staged.Read(offset, n, dst);
+          });
+      const auto direct = (temp_dir / "direct.ply").string();
+      WriteBinaryPlyPoints(direct, tiled.GetFusedPoints());
+      WritePointsVisibility(direct + ".vis", tiled.GetFusedPointsVisibility());
       tiled.Run();
       EXPECT_EQ(tiled.GetFusedPoints().size(), num_pixels + live);
     }
@@ -315,6 +364,9 @@ TEST(StereoFusion, Integration) {
       };
       EXPECT_EQ(read("cached"), read("eager"));
       EXPECT_EQ(read("tiled"), read("eager"));
+      if (live == limit) {
+        EXPECT_EQ(read("direct"), read("eager"));
+      }
     }
   }
 }
