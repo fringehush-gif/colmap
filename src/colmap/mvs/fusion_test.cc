@@ -9,6 +9,7 @@
 #include "colmap/util/testing.h"
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 
 #include <gtest/gtest.h>
@@ -118,6 +119,69 @@ TEST(StereoFusion, Integration) {
   cancelled_fusion.Run();
   EXPECT_TRUE(stop_checked);
   EXPECT_TRUE(cancelled_fusion.GetFusedPoints().empty());
+}
+
+TEST(StereoFusion, ProjectionAtPixelBoundary) {
+  const auto dir = CreateTestDir();
+  CreateDirIfNotExists(dir / "sparse");
+  CreateDirIfNotExists(dir / "images");
+  CreateDirIfNotExists(dir / "stereo");
+  CreateDirIfNotExists(dir / "stereo" / "depth_maps");
+  CreateDirIfNotExists(dir / "stereo" / "normal_maps");
+
+  // With unit depth and focal length, a translation projects the only pixel
+  // by exactly that offset from its center in the other image.
+  Mat<float> depth(1, 1, 1);
+  depth.Fill(1.0f);
+  Mat<float> normal(1, 1, 3);
+  normal.Fill(0.0f);
+  normal.Set(0, 0, 2, 1.0f);
+  Bitmap image(1, 1, true);
+  image.Fill(BitmapColor<uint8_t>(0, 64, 128));
+  std::ofstream cfg(dir / "stereo" / "fusion.cfg");
+  for (const std::string name : {"a.png", "b.png"}) {
+    cfg << name << "\n";
+    image.Write(dir / "images" / name);
+    depth.Write(dir / "stereo" / "depth_maps" / (name + ".geometric.bin"));
+    normal.Write(dir / "stereo" / "normal_maps" / (name + ".geometric.bin"));
+  }
+  cfg.close();
+
+  StereoFusionOptions options;
+  options.min_num_pixels = 2;
+  options.num_threads = 1;
+  options.use_cache = false;
+  const auto count = [&](const float offset) {
+    Reconstruction reconstruction;
+    reconstruction.AddCameraWithTrivialRig(
+        Camera::CreateFromModelId(1, CameraModelId::kPinhole, 1, 1, 1));
+    Track track;
+    for (image_t id = 1; id <= 2; ++id) {
+      colmap::Image view;
+      view.SetImageId(id);
+      view.SetName(id == 1 ? "a.png" : "b.png");
+      view.SetCameraId(1);
+      view.SetPoints2D(
+          std::vector<Eigen::Vector2d>{Eigen::Vector2d(0.5, 0.5)});
+      Rigid3d pose;
+      if (id == 2) {
+        pose.translation().x() = offset;
+      }
+      reconstruction.AddImageWithTrivialFrame(view, pose);
+      track.AddElement(id, 0);
+    }
+    reconstruction.AddPoint3D(Eigen::Vector3d::UnitZ(), track);
+    reconstruction.Write(dir / "sparse");
+    StereoFusion fusion(options, dir, "COLMAP", "", "geometric");
+    fusion.Run();
+    return fusion.GetFusedPoints().size();
+  };
+
+  for (const float sign : {-1.0f, 1.0f}) {
+    EXPECT_EQ(count(sign * std::nextafter(0.5f, 0.0f)), 1);
+    EXPECT_EQ(count(sign * 0.5f), 0);
+    EXPECT_EQ(count(sign * std::nextafter(0.5f, 1.0f)), 0);
+  }
 }
 
 TEST(ReadPointsVisibility, RoundTrip) {
