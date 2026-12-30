@@ -495,8 +495,12 @@ void StereoFusion::RunImpl(std::iostream* scratch) {
   if (options_.use_cache) {
     workspace_ = std::make_unique<CachedWorkspace>(workspace_options);
   } else {
-    workspace_ = std::make_unique<Workspace>(workspace_options);
     num_threads = GetEffectiveNumThreads(options_.num_threads);
+    // Staging holds full image inputs until they reach one shared stream.
+    if (scratch) {
+      workspace_options.num_threads = std::min(num_threads, 4);
+    }
+    workspace_ = std::make_unique<Workspace>(workspace_options);
     if (scratch) {
       const auto& images = workspace_->GetModel().images;
       cache = std::make_unique<FusionTileCache>(
