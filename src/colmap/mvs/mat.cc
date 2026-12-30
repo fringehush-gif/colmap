@@ -16,8 +16,15 @@ namespace mvs {
 
 template <>
 void Mat<float>::Read(const std::filesystem::path& path) {
+#ifdef _MSVC_STL_VERSION
+  // MSVC splits stream reads into small fread calls. Let the CRT read ahead.
+  std::vector<char> buffer(256 * 1024);
+#endif
   std::ifstream file(path, std::ios::binary);
   THROW_CHECK_FILE_OPEN(file, path);
+#ifdef _MSVC_STL_VERSION
+  file.rdbuf()->pubsetbuf(buffer.data(), buffer.size());
+#endif
   SetFullPrecTextStream(file);
 
   size_t width, height, depth;
