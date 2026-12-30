@@ -456,7 +456,25 @@ void StereoFusion::RunWithTileCache(std::iostream& scratch) {
   RunImpl(&scratch);
 }
 
-void StereoFusion::RunImpl(std::iostream* scratch) {
+bool StereoFusion::RunWithTileCache(std::iostream& scratch,
+                                    BatchCallback on_batch) {
+  THROW_CHECK(!options_.use_cache);
+  THROW_CHECK(on_batch);
+  std::vector<PlyPoint>().swap(fused_points_);
+  std::vector<std::vector<int>>().swap(fused_points_visibility_);
+  try {
+    return RunImpl(&scratch, on_batch);
+  } catch (...) {
+    workspace_.reset();
+    task_fused_points_.clear();
+    task_fused_points_visibility_.clear();
+    fused_pixel_masks_.clear();
+    throw;
+  }
+}
+
+bool StereoFusion::RunImpl(std::iostream* scratch,
+                           const BatchCallback& on_batch) {
   task_fused_points_.clear();
   task_fused_points_visibility_.clear();
   fused_pixel_masks_.clear();
@@ -532,7 +550,7 @@ void StereoFusion::RunImpl(std::iostream* scratch) {
   if (CheckIfStopped()) {
     workspace_.reset();
     run_timer.PrintMinutes();
-    return;
+    return false;
   }
 
   LOG(INFO) << "Reading configuration...";
@@ -639,12 +657,14 @@ void StereoFusion::RunImpl(std::iostream* scratch) {
     }
   };
 
+  bool completed = true;
   size_t num_fused_images = 0;
   size_t total_fused_points = 0;
   for (int image_idx = 0; image_idx >= 0;
        image_idx = internal::FindNextImage(
            overlapping_images_, used_images_, fused_images_, image_idx)) {
     if (CheckIfStopped()) {
+      completed = false;
       break;
     }
 
@@ -679,18 +699,38 @@ void StereoFusion::RunImpl(std::iostream* scratch) {
       }
     }
 
-    total_fused_points = 0;
-    for (const auto& task_fused_points : task_fused_points_) {
-      total_fused_points += task_fused_points.size();
+    if (!on_batch) total_fused_points = 0;
+    for (size_t i = 0; i < task_fused_points_.size(); ++i) {
+      auto& points = task_fused_points_[i];
+      if (points.empty()) continue;
+      THROW_CHECK_LE(points.size(),
+                     std::numeric_limits<size_t>::max() - total_fused_points);
+      total_fused_points += points.size();
+      if (on_batch) {
+        auto& visibility = task_fused_points_visibility_[i];
+        THROW_CHECK_EQ(points.size(), visibility.size());
+        on_batch(points, visibility);
+        points.clear();
+        visibility.clear();
+      }
     }
     LOG(INFO) << StringPrintf(
-        " in %.3fs (%d points)", timer.ElapsedSeconds(), total_fused_points);
+        " in %.3fs (%zu points)", timer.ElapsedSeconds(), total_fused_points);
   }
 
   // Row tasks have joined and the gather only reads worker outputs.
   cache.reset();
   packed.clear();
   workspace_.reset();
+
+  if (on_batch) {
+    task_fused_points_.clear();
+    task_fused_points_visibility_.clear();
+    fused_pixel_masks_.clear();
+    LOG(INFO) << "Number of fused points: " << total_fused_points;
+    run_timer.PrintMinutes();
+    return completed;
+  }
 
   fused_points_.reserve(total_fused_points);
   fused_points_visibility_.reserve(total_fused_points);
@@ -720,6 +760,7 @@ void StereoFusion::RunImpl(std::iostream* scratch) {
 
   LOG(INFO) << "Number of fused points: " << fused_points_.size();
   run_timer.PrintMinutes();
+  return completed;
 }
 
 void StereoFusion::InitFusedPixelMask(int image_idx,

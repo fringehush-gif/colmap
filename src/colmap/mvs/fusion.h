@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cfloat>
 #include <filesystem>
+#include <functional>
 #include <iosfwd>
 #include <vector>
 
@@ -99,8 +100,18 @@ class StereoFusion : public BaseController {
   // are not aligned after workspace resizing.
   void RunWithTileCache(std::iostream& scratch);
 
+  using BatchCallback = std::function<void(
+      const std::vector<PlyPoint>&, const std::vector<std::vector<int>>&)>;
+
+  // Deliver nonempty worker batches on the calling thread after each image.
+  // Points and visibility are paired by index. Order is image then worker.
+  // References expire on return. Do not reenter this fuser or access scratch.
+  // The getters stay empty. A stop observed between images or before fusion
+  // returns false. Exceptions propagate. The caller keeps delivered batches.
+  bool RunWithTileCache(std::iostream& scratch, BatchCallback on_batch);
+
  private:
-  void RunImpl(std::iostream* scratch);
+  bool RunImpl(std::iostream* scratch, const BatchCallback& on_batch = {});
   struct FusionBuffers;
 
   void InitFusedPixelMask(int image_idx, size_t width, size_t height);
