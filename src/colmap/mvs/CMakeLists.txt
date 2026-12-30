@@ -29,6 +29,11 @@ COLMAP_ADD_LIBRARY(
         colmap_poisson_recon
         Eigen3::Eigen
 )
+if(FUSION_ZSTD_ENABLED)
+    set_property(SOURCE fusion.cc fusion_test.cc APPEND PROPERTY
+        COMPILE_DEFINITIONS COLMAP_FUSION_ZSTD_ENABLED)
+    target_link_libraries(colmap_mvs PRIVATE zstd::libzstd)
+endif()
 if(CGAL_ENABLED)
     target_link_libraries(colmap_mvs PRIVATE CGAL)
 endif()

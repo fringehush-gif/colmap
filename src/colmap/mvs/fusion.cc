@@ -26,6 +26,10 @@
 
 #include <Eigen/Geometry>
 
+#ifdef COLMAP_FUSION_ZSTD_ENABLED
+#include <zstd.h>
+#endif
+
 namespace colmap {
 namespace mvs {
 namespace internal {
@@ -174,8 +178,10 @@ class FusionTileCache {
 
   struct Entry {
     std::streamoff offset = 0;
-    uint32_t samples = 0;
-    uint32_t blocks = 0;
+    // A tile spans at most 64 x 64 pixels.
+    uint16_t samples = 0;
+    uint16_t blocks = 0;
+    uint32_t stored = 0;
 
     size_t Bytes() const {
       return blocks * sizeof(PackedImage::Block) +
@@ -214,6 +220,11 @@ class FusionTileCache {
   struct Shard {
     std::mutex mutex;
     std::unique_ptr<Cache> cache;
+#ifdef COLMAP_FUSION_ZSTD_ENABLED
+    std::vector<char> frame;
+    std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> decoder{
+        ZSTD_createDCtx(), &ZSTD_freeDCtx};
+#endif
   };
 
  public:
@@ -272,6 +283,13 @@ class FusionTileCache {
     Grid& grid = grids_.at(i);
     grid.width = depth.GetWidth();
     PackedImage tile;
+#ifdef COLMAP_FUSION_ZSTD_ENABLED
+    std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> encoder(
+        ZSTD_createCCtx(), &ZSTD_freeCCtx);
+    THROW_CHECK(encoder != nullptr);
+    std::vector<char> raw(MaxTileBytes(edge_));
+    std::vector<char> frame(ZSTD_compressBound(raw.size()));
+#endif
     for (size_t y = 0; y < depth.GetHeight(); y += edge_) {
       for (size_t x = 0; x < grid.width; x += edge_) {
         tile.PackRegion(depth,
@@ -283,19 +301,40 @@ class FusionTileCache {
                         std::min(edge_, depth.GetHeight() - y));
         Entry& entry = grid.entries.emplace_back();
         if (tile.samples.empty()) continue;
-        std::lock_guard<std::mutex> lock(io_mutex_);
-        entry.samples = static_cast<uint32_t>(tile.samples.size());
-        entry.blocks = static_cast<uint32_t>(tile.blocks.size());
+        THROW_CHECK_LE(tile.samples.size(), 4096u);
+        THROW_CHECK_LE(tile.blocks.size(), 128u);
+        entry.samples = static_cast<uint16_t>(tile.samples.size());
+        entry.blocks = static_cast<uint16_t>(tile.blocks.size());
         const size_t bytes = entry.Bytes();
-        if (bytes > buffer_.size() - pending_) Drain();
+        entry.stored = static_cast<uint32_t>(bytes);
+#ifdef COLMAP_FUSION_ZSTD_ENABLED
+        // Pack and compress before taking the shared stream lock.
+        size_t pos = 0;
+        Append(raw.data(), pos, tile.blocks);
+        Append(raw.data(), pos, tile.samples);
+        Append(raw.data(), pos, tile.colors);
+        THROW_CHECK_EQ(pos, bytes);
+        const size_t len = ZSTD_compressCCtx(
+            encoder.get(), frame.data(), frame.size(), raw.data(), bytes, -3);
+        THROW_CHECK(!ZSTD_isError(len));
+        if (len < bytes) entry.stored = static_cast<uint32_t>(len);
+#endif
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        if (entry.stored > buffer_.size() - pending_) Drain();
         THROW_CHECK_LE(next_offset_,
                        std::numeric_limits<std::streamoff>::max() -
-                           static_cast<std::streamoff>(bytes));
+                           static_cast<std::streamoff>(entry.stored));
         entry.offset = next_offset_;
-        next_offset_ += static_cast<std::streamoff>(bytes);
-        Write(tile.blocks);
-        Write(tile.samples);
-        Write(tile.colors);
+        next_offset_ += entry.stored;
+#ifdef COLMAP_FUSION_ZSTD_ENABLED
+        const char* payload = len < bytes ? frame.data() : raw.data();
+        std::memcpy(buffer_.data() + pending_, payload, entry.stored);
+        pending_ += entry.stored;
+#else
+        Append(buffer_.data(), pending_, tile.blocks);
+        Append(buffer_.data(), pending_, tile.samples);
+        Append(buffer_.data(), pending_, tile.colors);
+#endif
       }
     }
   }
@@ -365,11 +404,11 @@ class FusionTileCache {
   }
 
   template <typename T>
-  void Write(const std::vector<T>& values) {
+  static void Append(char* data, size_t& pos, const std::vector<T>& values) {
     static_assert(std::is_trivially_copyable_v<T>);
     const size_t bytes = values.size() * sizeof(T);
-    std::memcpy(buffer_.data() + pending_, values.data(), bytes);
-    pending_ += bytes;
+    std::memcpy(data + pos, values.data(), bytes);
+    pos += bytes;
   }
 
   std::shared_ptr<Tile> Read(size_t key) {
@@ -385,9 +424,30 @@ class FusionTileCache {
     tile->capacity = std::min(MaxTileBytes(edge_),
                               (bytes + kStep - 1) / kStep * kStep);
     tile->data.reset(new char[tile->capacity]);
-    std::lock_guard<std::mutex> lock(io_mutex_);
-    THROW_CHECK(scratch_.seekg(entry.offset, std::ios::beg));
-    THROW_CHECK(scratch_.read(tile->data.get(), bytes));
+    auto read = [&](char* dst) {
+      std::lock_guard<std::mutex> lock(io_mutex_);
+      THROW_CHECK(scratch_.seekg(entry.offset, std::ios::beg));
+      THROW_CHECK(scratch_.read(dst, entry.stored));
+    };
+#ifdef COLMAP_FUSION_ZSTD_ENABLED
+    if (entry.stored < bytes) {
+      // The caller holds this shard's lock throughout the cache miss.
+      auto& shard = GetShard(key);
+      THROW_CHECK(shard.decoder != nullptr);
+      if (shard.frame.empty()) shard.frame.resize(MaxTileBytes(edge_));
+      read(shard.frame.data());
+      const size_t len = ZSTD_decompressDCtx(shard.decoder.get(),
+                                              tile->data.get(),
+                                              bytes,
+                                              shard.frame.data(),
+                                              entry.stored);
+      THROW_CHECK(!ZSTD_isError(len));
+      THROW_CHECK_EQ(len, bytes);
+      return tile;
+    }
+#endif
+    THROW_CHECK_EQ(entry.stored, bytes);
+    read(tile->data.get());
     return tile;
   }
 
