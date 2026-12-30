@@ -168,7 +168,7 @@ struct PackedImage {
 // A tile stays pinned while a row task reads its sample and color. The local
 // slots are indexed by image because adjacent projections often revisit it.
 class FusionTileCache {
-  static constexpr size_t kEdge = 64;
+  static constexpr size_t kEdge = 32;
   static constexpr size_t kShards = 32;
   static constexpr size_t kMaxTileBytes =
       kEdge * kEdge *
