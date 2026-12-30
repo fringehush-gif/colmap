@@ -95,6 +95,8 @@ class StereoFusion : public BaseController {
   // cache_size (GiB) covers tile payloads, excluding loading, indices, masks,
   // output and a 1 MiB I/O buffer. Allow at least (32 + 2 * workers) tiles
   // of 19.25 KiB each.
+  // Up to 32 released full-size tile buffers are reused outside that budget
+  // (at most 2,523,136 bytes for 64 px tiles or 630,784 bytes for 32 px).
   // Throws if use_cache is enabled, the budget is too small, or the grids
   // are not aligned after workspace resizing.
   void RunWithTileCache(std::iostream& scratch);

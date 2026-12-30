@@ -187,10 +187,35 @@ class FusionTileCache {
     size_t width = 0;
     std::vector<Entry> entries;
   };
+  // A released tile can lose its final pin on a different worker. Keep the
+  // free list independent of shard locks and bound the number of spare arrays.
+  struct SpareTiles {
+    std::mutex mutex;
+    std::array<std::unique_ptr<char[]>, kShards> arrays;
+    size_t count = 0;
+
+    std::unique_ptr<char[]> Take() {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (count == 0) return {};
+      return std::move(arrays[--count]);
+    }
+
+    void Return(std::unique_ptr<char[]> array) {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (count < arrays.size()) arrays[count++] = std::move(array);
+    }
+  };
+
   // Keep the scratch layout in one allocation. Copy only the requested
   // values into live objects without assuming byte array alignment.
   struct Tile {
+    ~Tile() {
+      if (spare && data) spare->Return(std::move(data));
+    }
+
     Entry entry;
+    SpareTiles* spare = nullptr;
+
     size_t capacity;
     std::unique_ptr<char[]> data;
 
@@ -384,7 +409,11 @@ class FusionTileCache {
     constexpr size_t kStep = 1024;
     tile->capacity = std::min(MaxTileBytes(edge_),
                               (bytes + kStep - 1) / kStep * kStep);
-    tile->data.reset(new char[tile->capacity]);
+    if (tile->capacity == MaxTileBytes(edge_)) {
+      tile->spare = &spare_;
+      tile->data = spare_.Take();
+    }
+    if (!tile->data) tile->data.reset(new char[tile->capacity]);
     std::lock_guard<std::mutex> lock(io_mutex_);
     THROW_CHECK(scratch_.seekg(entry.offset, std::ios::beg));
     THROW_CHECK(scratch_.read(tile->data.get(), bytes));
@@ -399,6 +428,8 @@ class FusionTileCache {
   std::iostream& scratch_;
   std::mutex io_mutex_;
   std::vector<Grid> grids_;
+  // Shards can hold the last tile references when the cache is destroyed.
+  SpareTiles spare_;
   std::array<Shard, kShards> shards_;
   size_t slots_;
 };
