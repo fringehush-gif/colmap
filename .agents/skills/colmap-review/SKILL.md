@@ -26,6 +26,9 @@ no code.
   branch (`git diff <base>...<head>`), a GitHub PR (`gh pr view` /
   `gh pr diff`), or specific files. Nothing named: review uncommitted and staged
   changes, or `HEAD` (`git show`) if the worktree is clean.
+- **Use the target revision:** Read its `AGENTS.md` and applicable overrides.
+  Check the actual CMake target dependencies and call sites before proposing
+  a cross-module change. Cite the path that reaches the changed code.
 - **Audit the diff footprint:** Inspect `git diff --stat` up front. Ask why each
   file is touched and whether the same goal can be achieved in fewer locations
   with less new code, respecting COLMAP's bottom-up module layers (`AGENTS.md`).
@@ -112,8 +115,9 @@ no code.
      across `Camera`/`Rig`/`Image`/`Frame`/`Point3D`/`Track`. Use
      `THROW_CHECK*` / exceptions rather than `LOG(FATAL)` in library and worker
      code so `pycolmap` and the GUI surface errors cleanly instead of
-     terminating the process, while skipping single diverged cameras or points
-     in pipelines with `LOG(WARNING)`. For `Database` or format changes, check
+     terminating the process. Use `CHECK_OPTION*` in `Options::Check()`.
+     Check how pipelines handle individual diverged cameras or points.
+     For `Database` or format changes, check
      backwards compatibility, transaction boundaries, referential cleanup, and
      stability of persisted enum values.
    - **`pycolmap` bindings:** Dangling pointers/references or NumPy views into
@@ -122,13 +126,14 @@ no code.
      boundary (updates silently lost in Python); inconsistent GIL release on
      heavy work; copy/pickle support (`MakeDataclass`); missing option or
      docstring parity across C++, `OptionManager` CLI, GUI, and `pycolmap`.
-   - **Build & CI portability:** Inconsistent feature gates
-     (`COLMAP_CUDA_ENABLED`, `COLMAP_HIP_ENABLED`, `COLMAP_GPU_ENABLED`,
-     `COLMAP_GUI_ENABLED`, `COLMAP_ONNX_ENABLED`); GPU tests missing runtime
+   - **Build & CI portability:** Check the actual target and feature gates
+     for each affected backend, including derived gates and unprefixed
+     `CASPAR_ENABLED`. Look for GPU tests missing runtime
      `GTEST_SKIP()` when no device is available; missing CMake target/config
      exports; Windows/MSVC portability (path handling, narrowing/conversion
-     warnings, missing headers); formatting/lint breaks (`scripts/format/c++.sh`,
-     `scripts/format/python.sh`).
+     warnings, missing headers); formatting and lint failures. Use read-only
+     checks or a disposable tree. The format scripts rewrite files, and
+     `scripts/format/python.sh` also runs `ruff check --fix`.
 
 4. **Performance & algorithmic evidence:**
    - Flag accidental `O(N^2)` scans or insertions, hash lookups or heap
@@ -140,7 +145,9 @@ no code.
    - Algorithmic or default-parameter changes in feature matching, RANSAC, SfM,
      or MVS require empirical justification (accuracy + runtime on benchmarks
      such as ETH3D or multi-seed synthetic sweeps). Push back on unverified
-     default changes or inner-loop slowdowns.
+     default changes or inner-loop slowdowns. Match the input revision and
+     calibration mode, build, seed and measurement scope. Distinguish elapsed
+     command time and peak memory from kernel timings and allocation sizes.
 
 5. **Missing tests & test bloat:**
    - **Missing or vacuous tests:** Non-trivial logic, new solvers/cost functors,
@@ -158,16 +165,11 @@ no code.
      pipeline runs; gate heavy model-inference tests behind `COLMAP_TEST_HEAVY`.
 
 6. **COLMAP conventions (flag concrete deviations, never personal taste):**
-   - Follow `AGENTS.md`: `FlatHashMap`/`FlatHashSet` by default (no
-     iterator-erase loops), `NodeHashMap`/`NodeHashSet` when pointer/reference
-     stability across mutations is needed, never `std::unordered_map/set`, and
-     `std::map/set` only when sorted order is required; strong IDs (`camera_t`,
-     `imu_t`, `image_t`, `image_pair_t`, `frame_t`, `rig_t`, `point2D_t`,
-     `point3D_t`, `sensor_t`, `data_t`, `pose_prior_t`, `timestamp_t`);
-     `target_from_source` and `x_in_y` naming; output pointer/ref params last;
-     strict `const` on locals and immutable members; follow the file's existing
-     comment style (`//` by default, exempting `///` member docs);
-     `// SPDX-License-Identifier: BSD-3-Clause` on new files.
+   - Follow the target revision's `AGENTS.md` for naming, strong IDs,
+     formatting and license headers. Check for reuse of invalidated flat
+     container references or iterators and order-dependent hash iteration.
+     Check constness of locals and immutable members, output parameters last,
+     and the file's existing comment style.
 
 ## 3. Check before you report
 
