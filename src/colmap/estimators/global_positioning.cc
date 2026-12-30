@@ -60,8 +60,15 @@ class DefaultGlobalPositioner final : public GlobalPositioner {
   DefaultGlobalPositioner(const GlobalPositionerOptions& options,
                           const PoseGraph& pose_graph,
                           Reconstruction& reconstruction,
-                          std::shared_ptr<ceres::LossFunction> loss_function)
+                          std::shared_ptr<ceres::LossFunction> loss_function,
+                          bool eliminate_scales = false)
       : GlobalPositioner(options) {
+    eliminate_scales_ = eliminate_scales;
+    if (eliminate_scales_) {
+      // Keep damping on nearly unconstrained points when the optimal scale
+      // approaches its lower bound and their Jacobians become tiny.
+      options_.solver_options.min_lm_diagonal = 1.0;
+    }
     Prepare(pose_graph, reconstruction, std::move(loss_function));
     options_.solver_options.num_threads =
         GetEffectiveNumThreads(options_.solver_options.num_threads);
@@ -113,8 +120,7 @@ void GlobalPositioner::Prepare(
   // Setup the problem.
   SetupProblem(std::move(loss_function));
 
-  // Initialize camera translations to be random.
-  // Also, convert the camera pose translation to be the camera center.
+  // Initialize translations in camera-center coordinates.
   InitializeRandomPositions(pose_graph, reconstruction);
 
   // Add the point to camera constraints to the problem.
@@ -148,6 +154,7 @@ void GlobalPositioner::SetupProblem(
   // Due to possibly invalid tracks, the actual number of residuals may be
   // smaller.
   scales_.clear();
+  if (eliminate_scales_) return;
   size_t total_observations = 0;
   for (const auto& [point3D_id, point3D] : reconstruction_->Points3D()) {
     total_observations += point3D.track.Length();
@@ -184,7 +191,10 @@ void GlobalPositioner::InitializeRandomPositions(
     if (constrained_positions.find(frame_id) == constrained_positions.end()) {
       continue;
     }
-    if (options_.generate_random_positions && options_.optimize_positions) {
+    if (eliminate_scales_) {
+      frame_centers_[frame_id].setZero();
+    } else if (options_.generate_random_positions &&
+               options_.optimize_positions) {
       frame_centers_[frame_id] = 100.0 * RandVector3d(-1, 1);
     } else {
       frame_centers_[frame_id] = frame.RigFromWorld().TgtOriginInSrc();
@@ -224,8 +234,9 @@ void GlobalPositioner::AddPoint3DToProblem(point3D_t point3D_id,
 
   Point3D& point3D = reconstruction.Point3D(point3D_id);
 
-  // Only set the points to be random if they are needed to be optimized
-  if (random_initialization) {
+  if (eliminate_scales_) {
+    point3D.xyz.setZero();
+  } else if (random_initialization) {
     point3D.xyz = 100.0 * RandVector3d(-1, 1);
   }
 
@@ -265,6 +276,22 @@ void GlobalPositioner::AddPoint3DToProblem(point3D_t point3D_id,
     const Eigen::Vector3d cam_from_point3D_dir =
         image.CamFromWorld().rotation().inverse() * (*cam_ray);
 
+    ceres::LossFunction* loss_function =
+        (camera.HasPriorFocalLength())
+            ? loss_function_ptcam_calibrated_.get()
+            : loss_function_ptcam_uncalibrated_.get();
+
+    if (eliminate_scales_) {
+      const bool fix_scale =
+          options_.fix_first_scale && problem_->NumResidualBlocks() == 0;
+      problem_->AddResidualBlock(
+          ReducedBATACostFunctor::Create(cam_from_point3D_dir, fix_scale),
+          loss_function,
+          frame_centers_[image.FrameId()].data(),
+          point3D.xyz.data());
+      continue;
+    }
+
     double& scale = scales_.emplace_back(1);
 
     if (options_.initialize_scales_from_geometry) {
@@ -280,17 +307,10 @@ void GlobalPositioner::AddPoint3DToProblem(point3D_t point3D_id,
               cam_from_rig.translation();
         }
       }
-      scale = std::max(1e-5,
+      scale = std::max(ReducedBATACostFunctor::kMinScale,
                        cam_from_point3D_dir.dot(cam_from_point3D_translation) /
                            cam_from_point3D_translation.squaredNorm());
     }
-
-    // For calibrated and uncalibrated cameras, use different loss
-    // functions
-    ceres::LossFunction* loss_function =
-        (camera.HasPriorFocalLength())
-            ? loss_function_ptcam_calibrated_.get()
-            : loss_function_ptcam_uncalibrated_.get();
 
     // If the image is not part of a camera rig, use the standard BATA error
     if (image.IsRefInFrame()) {
@@ -352,7 +372,8 @@ void GlobalPositioner::AddPoint3DToProblem(point3D_t point3D_id,
       }
     }
 
-    problem_->SetParameterLowerBound(&scale, 0, 1e-5);
+    problem_->SetParameterLowerBound(
+        &scale, 0, ReducedBATACostFunctor::kMinScale);
   }
 }
 
@@ -613,9 +634,23 @@ bool RunGlobalPositioning(const GlobalPositionerOptions& options,
                << reconstruction;
     return false;
   }
-  auto positioner =
-      GlobalPositioner::CreateDefault(options, pose_graph, reconstruction);
-  return positioner->Solve().IsSolutionUsable();
+  // Only the standalone solve knows scales are independent. Keep explicit
+  // blocks for composable problems, rigs, weighted rays and supplied geometry.
+  const auto& solver = options.solver_options;
+  const bool eliminate_scales =
+      solver.max_num_iterations > 0 && solver.max_lm_diagonal >= 1.0 &&
+      solver.min_lm_diagonal == ceres::Solver::Options().min_lm_diagonal &&
+      options.optimize_scales && options.optimize_points &&
+      options.optimize_positions && options.generate_random_points &&
+      options.generate_random_positions &&
+      !options.initialize_scales_from_geometry &&
+      !options.experimental_observation_stddev &&
+      std::all_of(reconstruction.Rigs().begin(),
+                  reconstruction.Rigs().end(),
+                  [](const auto& rig) { return rig.second.NumSensors() == 1; });
+  DefaultGlobalPositioner positioner(
+      options, pose_graph, reconstruction, nullptr, eliminate_scales);
+  return positioner.Solve().IsSolutionUsable();
 }
 
 }  // namespace colmap
