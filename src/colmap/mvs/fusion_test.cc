@@ -108,7 +108,7 @@ TEST(StereoFusion, ParallelTraversalsShareTargetPixels) {
   check();
 
   // Tiled reads must keep a sampled block alive across concurrent evictions.
-  options.cache_size = 0.008;
+  options.cache_size = 0.001;
   StereoFusion tiled(options, dir, "COLMAP", "", "geometric");
   std::stringstream scratch;
   tiled.RunWithTileCache(scratch);
@@ -277,6 +277,8 @@ TEST(StereoFusion, Integration) {
     };
     run(true);
     run(false);
+    // Exercise both tile sizes with partial right and bottom edges.
+    options.cache_size = live == limit ? 0.001 : 1.0;
     StereoFusion tiled(options, temp_dir, "COLMAP", "", "geometric");
     std::stringstream scratch;
     tiled.RunWithTileCache(scratch);
