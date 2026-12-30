@@ -524,16 +524,16 @@ void StereoFusion::Fuse(const int thread_id,
 
       const Eigen::Vector3f next_proj =
           P_.at(next_image_idx) * xyz.homogeneous();
-      const int next_col =
-          static_cast<int>(std::round(next_proj(0) / next_proj(2)));
-      const int next_row =
-          static_cast<int>(std::round(next_proj(1) / next_proj(2)));
-
-      const auto& depth_map_size = depth_map_sizes_.at(next_image_idx);
-      if (next_col < 0 || next_row < 0 || next_col >= depth_map_size.first ||
-          next_row >= depth_map_size.second) {
+      const auto& [width, height] = depth_map_sizes_.at(next_image_idx);
+      // Shift pixel centers to bin edges in double so a float just below
+      // a half-integer stays below it. Reject non-finite projections too.
+      const double x = next_proj(0) / next_proj(2) + 0.5;
+      const double y = next_proj(1) / next_proj(2) + 0.5;
+      if (!(x > 0 && x < width && y > 0 && y < height)) {
         continue;
       }
+      const int next_col = static_cast<int>(x);
+      const int next_row = static_cast<int>(y);
       fusion_queue.emplace_back(
           next_image_idx, next_row, next_col, traversal_depth + 1);
     }
