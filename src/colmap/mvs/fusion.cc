@@ -214,8 +214,8 @@ class FusionTileCache {
     const size_t budget = static_cast<size_t>(bytes);
     // Allow each worker to keep evicted tiles alive and load one more.
     THROW_CHECK_GE(budget / kMaxTileBytes, kShards + 2 * workers);
-    slots_ =
-        std::min<size_t>(256, (budget / kMaxTileBytes - kShards) / workers - 1);
+    slots_ = std::min<size_t>(
+        {images, 256, (budget / kMaxTileBytes - kShards) / workers - 1});
     const size_t reserved = workers * (slots_ + 1) * kMaxTileBytes;
     for (auto& shard : shards_) {
       shard.cache =
