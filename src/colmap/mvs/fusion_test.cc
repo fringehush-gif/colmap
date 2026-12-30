@@ -252,13 +252,15 @@ TEST(StereoFusion, Integration) {
   normals.GetPtr()[3 * num_pixels - 1] = 0.6f;
   normals.Write(dir / "normal_maps" / name);
   const size_t limit = num_pixels * 3 / 4;
-  for (const size_t live : {size_t{0}, num_pixels / 2, limit, limit + 1}) {
+  for (const size_t live :
+       {size_t{0}, size_t{1}, num_pixels / 2, limit, limit + 1}) {
     Mat<float> depth(synthetic_dataset_options.camera_width,
                      synthetic_dataset_options.camera_height,
                      1);
     depth.Fill(-1.0f);
     for (size_t i = 0; i < std::min(live, num_pixels / 2); ++i) {
-      depth.GetPtr()[2 * i + 1] = 5.0f;
+      // A lone sample in the bottom-right tile exercises the raw fallback.
+      depth.GetPtr()[live == 1 ? num_pixels - 1 : 2 * i + 1] = 5.0f;
     }
     for (size_t i = 0; i + num_pixels / 2 < live; ++i) {
       depth.GetPtr()[2 * i] = 5.0f;
@@ -282,6 +284,10 @@ TEST(StereoFusion, Integration) {
     StereoFusion tiled(options, temp_dir, "COLMAP", "", "geometric");
     std::stringstream scratch;
     tiled.RunWithTileCache(scratch);
+#ifdef COLMAP_FUSION_ZSTD_ENABLED
+    // Even the second image alone needs 19 bytes per pixel without compression.
+    EXPECT_LT(scratch.tellp(), std::streamoff(num_pixels * 19));
+#endif
     const auto path = (temp_dir / "tiled.ply").string();
     WriteBinaryPlyPoints(path, tiled.GetFusedPoints());
     WritePointsVisibility(path + ".vis", tiled.GetFusedPointsVisibility());

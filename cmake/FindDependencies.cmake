@@ -17,6 +17,17 @@ endif()
 
 find_package(OpenMP REQUIRED COMPONENTS C CXX)
 
+if(MVS_ENABLED AND FUSION_ZSTD_ENABLED)
+    find_package(zstd CONFIG REQUIRED)
+    if(NOT TARGET zstd::libzstd)
+        if(TARGET zstd::libzstd_shared)
+            add_library(zstd::libzstd ALIAS zstd::libzstd_shared)
+        else()
+            add_library(zstd::libzstd ALIAS zstd::libzstd_static)
+        endif()
+    endif()
+endif()
+
 # The scene/SfM containers in src/colmap/util/hash_containers.h are
 # boost::unordered flat/node maps. They are data members of classes in public
 # headers, so their layout is part of COLMAP's ABI and must not depend on the
