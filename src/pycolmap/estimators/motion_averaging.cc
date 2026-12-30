@@ -24,10 +24,14 @@ void BindGlobalPositioner(py::module& m) {
           .def(py::init<>())
           .def_readwrite("generate_random_positions",
                          &GlobalPositionerOptions::generate_random_positions,
-                         "Whether to initialize camera positions randomly.")
+                         "Discard initial camera positions. The standalone "
+                         "reduced solver starts at zero. The explicit-scale "
+                         "solver randomizes them.")
           .def_readwrite("generate_random_points",
                          &GlobalPositionerOptions::generate_random_points,
-                         "Whether to initialize 3D point positions randomly.")
+                         "Discard initial 3D point positions. The standalone "
+                         "reduced solver starts at zero. The explicit-scale "
+                         "solver randomizes them.")
           .def_readwrite(
               "initialize_scales_from_geometry",
               &GlobalPositionerOptions::initialize_scales_from_geometry,
