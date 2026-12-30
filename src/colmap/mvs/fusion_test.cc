@@ -113,6 +113,19 @@ TEST(StereoFusion, ParallelTraversalsShareTargetPixels) {
   std::stringstream scratch;
   tiled.RunWithTileCache(scratch);
   EXPECT_EQ(tiled.GetFusedPoints().size(), (kWidth - 1) * kTargetHeight);
+
+  std::stringstream fresh;
+  size_t count = 0;
+  EXPECT_TRUE(
+      tiled.RunWithTileCache(fresh, [&](const auto& points, const auto& vis) {
+        EXPECT_FALSE(points.empty());
+        EXPECT_EQ(points.size(), vis.size());
+        for (const auto& ids : vis) EXPECT_EQ(ids.size(), 2);
+        count += points.size();
+      }));
+  EXPECT_EQ(count, (kWidth - 1) * kTargetHeight);
+  EXPECT_TRUE(tiled.GetFusedPoints().empty());
+  EXPECT_TRUE(tiled.GetFusedPointsVisibility().empty());
 }
 
 TEST(StereoFusion, Integration) {
@@ -284,6 +297,40 @@ TEST(StereoFusion, Integration) {
     WriteBinaryPlyPoints(path, tiled.GetFusedPoints());
     WritePointsVisibility(path + ".vis", tiled.GetFusedPointsVisibility());
     if (live == limit) {
+      // Cancellation keeps the first root's batch. A failed sink may be
+      // retried on the same controller with a fresh stream.
+      std::stringstream stopped;
+      size_t delivered = 0;
+      tiled.SetCheckIfStoppedFunc([&]() { return delivered != 0; });
+      EXPECT_FALSE(
+          tiled.RunWithTileCache(stopped, [&](const auto& points, const auto&) {
+            delivered += points.size();
+          }));
+      EXPECT_GT(delivered, 0);
+      EXPECT_LT(delivered, num_pixels + live);
+      tiled.SetCheckIfStoppedFunc([]() { return false; });
+      std::stringstream rejected;
+      struct Failure {};
+      EXPECT_THROW(
+          tiled.RunWithTileCache(
+              rejected, [](const auto&, const auto&) { throw Failure{}; }),
+          Failure);
+    }
+
+    std::vector<PlyPoint> points;
+    std::vector<std::vector<int>> visibility_batches;
+    std::stringstream streamed;
+    ASSERT_TRUE(tiled.RunWithTileCache(
+        streamed, [&](const auto& batch, const auto& vis) {
+          EXPECT_FALSE(batch.empty());
+          points.insert(points.end(), batch.begin(), batch.end());
+          visibility_batches.insert(
+              visibility_batches.end(), vis.begin(), vis.end());
+        }));
+    const auto streamed_path = temp_dir / "streamed.ply";
+    WriteBinaryPlyPoints(streamed_path, points);
+    WritePointsVisibility(streamed_path.string() + ".vis", visibility_batches);
+    if (live == limit) {
       EXPECT_THROW(tiled.RunWithTileCache(scratch), std::exception);
       // Even if all tiles fit in one batch, the final write can fail.
       struct ShortWrite : std::stringbuf {
@@ -307,6 +354,7 @@ TEST(StereoFusion, Integration) {
       };
       EXPECT_EQ(read("cached"), read("eager"));
       EXPECT_EQ(read("tiled"), read("eager"));
+      EXPECT_EQ(read("streamed"), read("eager"));
     }
   }
 }
