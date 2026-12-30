@@ -215,12 +215,13 @@ class FusionTileCache {
     const size_t budget = static_cast<size_t>(bytes);
     static_assert(MaxTileBytes(64) <= kBufferBytes);
     THROW_CHECK_GT(workers, 0);
-    // Prefer larger reads when full worker reservations and one tile per
+    // Prefer larger reads when reachable worker pins and one tile per
     // shard fit in half the budget. Otherwise leave more room for reuse.
     const size_t full_slots = std::min<size_t>(images, 256);
+    const size_t possible_pins = std::min(full_slots, requested_images);
     const size_t half_tiles = budget / 2 / MaxTileBytes(64);
     if (half_tiles >= kShards &&
-        (half_tiles - kShards) / workers > full_slots) {
+        (half_tiles - kShards) / workers > possible_pins) {
       edge_ = 64;
     }
     // Allow each worker to keep evicted tiles alive and load one more.
@@ -229,8 +230,8 @@ class FusionTileCache {
     const size_t per_worker = (tiles - kShards) / workers;
     THROW_CHECK_GE(per_worker, 2);
     slots_ = std::min(full_slots, per_worker - 1);
-    // Only requested images can pin tiles. Keep the slot count unchanged
-    // so sparse image indices still map to the same worker slots.
+    // Only requested images can pin tiles. Keep the lookup table wide
+    // to reduce collisions between sparse image indices.
     const size_t pins = std::min(slots_, requested_images);
     const size_t reserved = workers * (pins + 1) * MaxTileBytes(edge_);
     for (auto& shard : shards_) {
