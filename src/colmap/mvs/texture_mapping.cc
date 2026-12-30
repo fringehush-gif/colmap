@@ -5,10 +5,12 @@
 #include "colmap/util/hash_containers.h"
 #include "colmap/util/logging.h"
 #include "colmap/util/misc.h"
+#include "colmap/util/threading.h"
 #include "colmap/util/types.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <queue>
@@ -297,6 +299,14 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
     eligible_views.resize(num_faces * num_images, 0);
   }
 
+#if defined(COLMAP_CGAL_ENABLED) && defined(CGAL_HAS_THREADS) && \
+    !defined(_OPENMP)
+  const auto select_faces = [&](size_t begin,
+                                size_t end,
+                                OcclusionTester::ClearSegments&
+                                    clear_segments) {
+    for (size_t fi = begin; fi < end; ++fi) {
+#else
 #ifdef _OPENMP
   [[maybe_unused]] const int num_threads =
       options.num_threads > 0
@@ -310,73 +320,103 @@ std::vector<int> SelectViews(const PlyMesh& mesh,
 #endif
 #endif
   for (int64_t fi = 0; fi < static_cast<int64_t>(num_faces); ++fi) {
-    const Eigen::Vector3f& normal = face_normals[fi];
-    if (normal.squaredNorm() < 1e-10f) continue;
+#endif
+      const Eigen::Vector3f& normal = face_normals[fi];
+      if (normal.squaredNorm() < 1e-10f) continue;
 
-    const std::array<size_t, 3> idx = GetFaceIndices(mesh.faces[fi]);
-    const Eigen::Vector3f v0 = GetVertex(mesh, idx[0]);
-    const Eigen::Vector3f v1 = GetVertex(mesh, idx[1]);
-    const Eigen::Vector3f v2 = GetVertex(mesh, idx[2]);
-    const Eigen::Vector3f centroid = (v0 + v1 + v2) / 3.0f;
-    const std::array<Eigen::Vector3f, 3> verts = {v0, v1, v2};
-    double best_score = -1.0;
+      const std::array<size_t, 3> idx = GetFaceIndices(mesh.faces[fi]);
+      const Eigen::Vector3f v0 = GetVertex(mesh, idx[0]);
+      const Eigen::Vector3f v1 = GetVertex(mesh, idx[1]);
+      const Eigen::Vector3f v2 = GetVertex(mesh, idx[2]);
+      const Eigen::Vector3f centroid = (v0 + v1 + v2) / 3.0f;
+      const std::array<Eigen::Vector3f, 3> verts = {v0, v1, v2};
+      double best_score = -1.0;
 
-    for (size_t ii = 0; ii < num_images; ++ii) {
-      const Image& img = images[ii];
-      const Eigen::Vector3f& cam_center = camera_centers[ii];
+      for (size_t ii = 0; ii < num_images; ++ii) {
+        const Image& img = images[ii];
+        const Eigen::Vector3f& cam_center = camera_centers[ii];
 
-      const Eigen::Vector3f view_dir = (cam_center - centroid).normalized();
-      const float cos_angle = normal.dot(view_dir);
-      if (cos_angle < static_cast<float>(options.min_cos_normal_angle)) {
-        continue;
-      }
-
-      int visible_count = 0;
-      std::array<Eigen::Vector2f, 3> proj;
-      bool behind_camera = false;
-      for (int vi = 0; vi < 3; ++vi) {
-        const float depth = ProjectPointDepth(img.GetP(), verts[vi]);
-        if (depth <= 0) {
-          behind_camera = true;
-          break;
+        const Eigen::Vector3f view_dir = (cam_center - centroid).normalized();
+        const float cos_angle = normal.dot(view_dir);
+        if (cos_angle < static_cast<float>(options.min_cos_normal_angle)) {
+          continue;
         }
-        proj[vi] = ProjectPoint(img.GetP(), verts[vi]);
-        if (proj[vi].x() >= 0 &&
-            proj[vi].x() < static_cast<float>(img.GetWidth()) &&
-            proj[vi].y() >= 0 &&
-            proj[vi].y() < static_cast<float>(img.GetHeight())) {
-          ++visible_count;
+
+        int visible_count = 0;
+        std::array<Eigen::Vector2f, 3> proj;
+        bool behind_camera = false;
+        for (int vi = 0; vi < 3; ++vi) {
+          const float depth = ProjectPointDepth(img.GetP(), verts[vi]);
+          if (depth <= 0) {
+            behind_camera = true;
+            break;
+          }
+          proj[vi] = ProjectPoint(img.GetP(), verts[vi]);
+          if (proj[vi].x() >= 0 &&
+              proj[vi].x() < static_cast<float>(img.GetWidth()) &&
+              proj[vi].y() >= 0 &&
+              proj[vi].y() < static_cast<float>(img.GetHeight())) {
+            ++visible_count;
+          }
         }
-      }
-      if (behind_camera) continue;
-      if (visible_count < options.min_visible_vertices) continue;
+        if (behind_camera) continue;
+        if (visible_count < options.min_visible_vertices) continue;
 
 #if defined(COLMAP_CGAL_ENABLED)
-      bool occluded = false;
-      for (int vi = 0; vi < 3; ++vi) {
-        if (occlusion_tester.IsOccluded(
-                cam_center, verts[vi], fi, {idx[vi], ii}, clear_segments)) {
-          occluded = true;
-          break;
+        bool occluded = false;
+        for (int vi = 0; vi < 3; ++vi) {
+          if (occlusion_tester.IsOccluded(
+                  cam_center, verts[vi], fi, {idx[vi], ii}, clear_segments)) {
+            occluded = true;
+            break;
+          }
         }
-      }
-      if (occluded) continue;
+        if (occluded) continue;
 #endif
 
-      const Eigen::Vector2f e1 = proj[1] - proj[0];
-      const Eigen::Vector2f e2 = proj[2] - proj[0];
-      const double area =
-          std::abs(static_cast<double>(e1.x()) * static_cast<double>(e2.y()) -
-                   static_cast<double>(e1.y()) * static_cast<double>(e2.x()));
-      if (!eligible_views.empty()) {
-        eligible_views[fi * num_images + ii] = area > 0;
-      }
-      if (area > best_score) {
-        best_score = area;
-        view_per_face[fi] = static_cast<int>(ii);
+        const Eigen::Vector2f e1 = proj[1] - proj[0];
+        const Eigen::Vector2f e2 = proj[2] - proj[0];
+        const double area =
+            std::abs(static_cast<double>(e1.x()) * static_cast<double>(e2.y()) -
+                     static_cast<double>(e1.y()) * static_cast<double>(e2.x()));
+        if (!eligible_views.empty()) {
+          eligible_views[fi * num_images + ii] = area > 0;
+        }
+        if (area > best_score) {
+          best_score = area;
+          view_per_face[fi] = static_cast<int>(ii);
+        }
       }
     }
+
+#if defined(COLMAP_CGAL_ENABLED) && defined(CGAL_HAS_THREADS) && \
+    !defined(_OPENMP)
+  };
+  constexpr size_t kChunk = 64;
+  const size_t workers =
+      std::min<size_t>(GetEffectiveNumThreads(options.num_threads),
+                       1 + (num_faces - 1) / kChunk);
+  if (workers <= 1) {
+    select_faces(0, num_faces, clear_segments);
+  } else {
+    std::atomic<size_t> next{0};
+    ThreadPool pool(static_cast<int>(workers));
+    for (size_t i = 0; i < workers; ++i) {
+      pool.AddTask([&, clear_segments]() mutable {
+        for (;;) {
+          const size_t begin =
+              next.fetch_add(kChunk, std::memory_order_relaxed);
+          if (begin >= num_faces) {
+            break;
+          }
+          select_faces(
+              begin, std::min(num_faces, begin + kChunk), clear_segments);
+        }
+      });
+    }
+    pool.Wait();
   }
+#endif
 
   for (int iter = 0; iter < options.view_selection_smoothing_iterations;
        ++iter) {

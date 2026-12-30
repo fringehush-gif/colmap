@@ -661,6 +661,36 @@ TEST(MeshTextureMapping, PyramidMultiFace) {
   EXPECT_GT(assigned, 0);
 }
 
+TEST(MeshTextureMapping, ViewSelectionAcrossFaceRanges) {
+  // 72 connected triangles span two 64-face ranges.
+  PlyMesh mesh;
+  constexpr int kSide = 6;
+  for (int y = 0; y <= kSide; ++y) {
+    for (int x = 0; x <= kSide; ++x) {
+      mesh.vertices.emplace_back(
+          static_cast<float>(x) / kSide, static_cast<float>(y) / kSide, 0.0f);
+      if (x == 0 || y == 0) continue;
+      const size_t top_right = mesh.vertices.size() - 1;
+      const size_t bottom_right = top_right - (kSide + 1);
+      mesh.faces.emplace_back(bottom_right - 1, bottom_right, top_right);
+      mesh.faces.emplace_back(bottom_right - 1, top_right, top_right - 1);
+    }
+  }
+
+  std::vector<Image> images;
+  images.push_back(MakeTestImage(256, 256, BitmapColor<uint8_t>(42, 84, 126)));
+  MeshTextureMappingOptions options;
+  options.num_threads = 1;
+  const auto serial = MeshTextureMapping(mesh, images, options);
+  ASSERT_EQ(serial.face_view_ids, std::vector<int>(mesh.faces.size(), 0));
+  options.num_threads = 2;
+  const auto parallel = MeshTextureMapping(mesh, images, options);
+  EXPECT_EQ(parallel.face_view_ids, serial.face_view_ids);
+  EXPECT_EQ(parallel.face_uvs, serial.face_uvs);
+  EXPECT_EQ(parallel.texture_atlas.RowMajorData(),
+            serial.texture_atlas.RowMajorData());
+}
+
 TEST(MeshTextureMapping, SamplesAtPixelCenters) {
   // With the MakeTestImage camera (fx = fy = 256, cx = cy = 128,
   // R = 180-degree rotation about X, C = (0.5, 0.5, 5)), these vertices
