@@ -490,6 +490,7 @@ void StereoFusion::RunImpl(std::iostream* scratch) {
   const auto image_names = ReadTextFileLines(
       workspace_path_ / workspace_options.stereo_folder / "fusion.cfg");
   std::unique_ptr<FusionTileCache> cache;
+  decltype(fused_pixel_masks_) staged_masks;
   std::vector<PackedImage> packed;
   int num_threads = 1;
   if (options_.use_cache) {
@@ -503,6 +504,7 @@ void StereoFusion::RunImpl(std::iostream* scratch) {
     workspace_ = std::make_unique<Workspace>(workspace_options);
     if (scratch) {
       const auto& images = workspace_->GetModel().images;
+      if (options_.mask_path.empty()) staged_masks.resize(images.size());
       cache = std::make_unique<FusionTileCache>(
           *scratch, images.size(), num_threads, options_.cache_size);
       workspace_->LoadEager(image_names, [&](int i) {
@@ -511,6 +513,16 @@ void StereoFusion::RunImpl(std::iostream* scratch) {
         THROW_CHECK_EQ(depth.GetHeight(), images.at(i).GetHeight());
         cache->Stage(
             i, depth, workspace_->GetNormalMap(i), workspace_->GetBitmap(i));
+        // PackRegion omits nonpositive depths. Skip these pixels before
+        // looking up a tile, including when projecting from another image.
+        if (!staged_masks.empty()) {
+          const auto& data = depth.GetData();
+          auto& mask = staged_masks.at(i);
+          mask = std::vector<std::atomic<char>>(data.size());
+          for (size_t j = 0; j < data.size(); ++j) {
+            std::atomic_init(&mask[j], static_cast<char>(data[j] <= 0.0f));
+          }
+        }
         workspace_->ReleaseEagerImageInputs(i);
       });
       cache->FinishStaging();
@@ -552,6 +564,7 @@ void StereoFusion::RunImpl(std::iostream* scratch) {
 
   used_images_.assign(model.images.size(), false);
   fused_images_.assign(model.images.size(), false);
+  if (!staged_masks.empty()) fused_pixel_masks_.swap(staged_masks);
   fused_pixel_masks_.resize(model.images.size());
   depth_map_sizes_.resize(model.images.size());
   bitmap_scales_.resize(model.images.size());
@@ -583,7 +596,9 @@ void StereoFusion::RunImpl(std::iostream* scratch) {
 
     used_images_.at(image_idx) = true;
 
-    InitFusedPixelMask(image_idx, width, height);
+    if (fused_pixel_masks_.at(image_idx).empty()) {
+      InitFusedPixelMask(image_idx, width, height);
+    }
 
     depth_map_sizes_.at(image_idx) = std::make_pair(width, height);
 
