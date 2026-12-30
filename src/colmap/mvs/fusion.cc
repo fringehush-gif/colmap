@@ -660,10 +660,10 @@ void StereoFusion::RunImpl(std::iostream* scratch) {
   LOG(INFO) << StringPrintf("Starting fusion with %d threads", num_threads);
   ThreadPool thread_pool(num_threads);
 
-  // Using a row stride of 10 to avoid starting parallel processing in rows that
-  // are too close to each other which may lead to duplicated work, since nearby
-  // pixels are likely to get fused into the same point.
-  const int kRowStride = 10;
+  // Space workers apart to reduce duplicate claims on nearby pixels.
+  // With a shared tile cache, smaller batches keep concurrent reads closer
+  // together so neighboring rows can reuse tiles before eviction.
+  const int row_stride = cache && num_threads > 1 ? 2 : 10;
   auto ProcessImageRows = [&, this](const int row_start,
                                     const int height,
                                     const int width,
@@ -672,7 +672,7 @@ void StereoFusion::RunImpl(std::iostream* scratch) {
     FusionBuffers buffers;
     buffers.packed = packed.empty() ? nullptr : packed.data();
     buffers.cache = cache.get();
-    const int row_end = std::min(height, row_start + kRowStride);
+    const int row_end = std::min(height, row_start + row_stride);
     const int thread_id = thread_pool.GetThreadIndex();
     for (int row = row_start; row < row_end; ++row) {
       for (int col = 0; col < width; ++col) {
@@ -706,7 +706,7 @@ void StereoFusion::RunImpl(std::iostream* scratch) {
     const int width = depth_map_sizes_.at(image_idx).first;
     const int height = depth_map_sizes_.at(image_idx).second;
 
-    for (int row_start = 0; row_start < height; row_start += kRowStride) {
+    for (int row_start = 0; row_start < height; row_start += row_stride) {
       thread_pool.AddTask(
           ProcessImageRows, row_start, height, width, image_idx);
     }
