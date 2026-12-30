@@ -20,6 +20,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <type_traits>
 
@@ -66,6 +67,13 @@ struct PackedImage {
   struct Block {
     uint32_t offset;
     uint32_t bits;
+
+    bool Lookup(size_t pixel, size_t& index) const {
+      const uint32_t bit = uint32_t{1} << (pixel % 32);
+      if (!(bits & bit)) return false;
+      index = offset + std::bitset<32>(bits & (bit - 1)).count();
+      return true;
+    }
   };
   struct Sample {
     float depth;
@@ -75,12 +83,6 @@ struct PackedImage {
   std::vector<Sample> samples;
   // Keep the three RGB bytes separate to avoid padding each sample.
   std::vector<BitmapColor<uint8_t>> colors;
-
-  size_t NumBytes() const {
-    return blocks.capacity() * sizeof(Block) +
-           samples.capacity() * sizeof(Sample) +
-           colors.capacity() * sizeof(BitmapColor<uint8_t>);
-  }
 
   static bool Aligned(const DepthMap& depth,
                       const NormalMap& normal,
@@ -151,13 +153,8 @@ struct PackedImage {
   }
 
   const Sample* Get(size_t i) const {
-    const Block& block = blocks[i / 32];
-    const uint32_t bit = uint32_t{1} << (i % 32);
-    if (!(block.bits & bit)) {
-      return nullptr;
-    }
-    const size_t preceding = std::bitset<32>(block.bits & (bit - 1)).count();
-    return &samples.at(block.offset + preceding);
+    size_t index;
+    return blocks[i / 32].Lookup(i, index) ? &samples.at(index) : nullptr;
   }
 
   BitmapColor<uint8_t> Color(const Sample* sample) const {
@@ -190,7 +187,30 @@ class FusionTileCache {
     size_t width = 0;
     std::vector<Entry> entries;
   };
-  using Cache = MemoryConstrainedLRUCache<size_t, PackedImage>;
+  // Keep the scratch layout in one allocation. Copy only the requested
+  // values into live objects without assuming byte array alignment.
+  struct Tile {
+    Entry entry;
+    size_t capacity;
+    std::unique_ptr<char[]> data;
+
+    size_t NumBytes() const { return capacity; }
+
+    const char* Get(size_t pixel, PackedImage::Sample& sample) const {
+      PackedImage::Block block;
+      THROW_CHECK_LT(pixel / 32, entry.blocks);
+      std::memcpy(
+          &block, data.get() + pixel / 32 * sizeof(block), sizeof(block));
+      size_t index;
+      if (!block.Lookup(pixel, index)) return nullptr;
+      THROW_CHECK_LT(index, entry.samples);
+      const char* samples = data.get() + entry.blocks * sizeof(block);
+      std::memcpy(&sample, samples + index * sizeof(sample), sizeof(sample));
+      return samples + entry.samples * sizeof(sample) +
+             index * sizeof(BitmapColor<uint8_t>);
+    }
+  };
+  using Cache = MemoryConstrainedLRUCache<size_t, Tile>;
   struct Shard {
     std::mutex mutex;
     std::unique_ptr<Cache> cache;
@@ -199,7 +219,7 @@ class FusionTileCache {
  public:
   struct Slot {
     size_t key = 0;
-    std::shared_ptr<const PackedImage> tile;
+    std::shared_ptr<const Tile> tile;
   };
 
   FusionTileCache(std::iostream& scratch,
@@ -280,7 +300,7 @@ class FusionTileCache {
     }
   }
 
-  // LoadEager has joined all staging tasks. Reuse the buffer for reads.
+  // LoadEager has joined all staging tasks.
   void FinishStaging() {
     Drain();
     THROW_CHECK(scratch_.flush());
@@ -288,11 +308,11 @@ class FusionTileCache {
 
   bool Ready(size_t i) const { return !grids_.at(i).entries.empty(); }
 
-  const PackedImage* Get(size_t i,
-                         size_t row,
-                         size_t col,
-                         std::vector<Slot>& local,
-                         size_t& pixel) {
+  const Tile* Get(size_t i,
+                  size_t row,
+                  size_t col,
+                  std::vector<Slot>& local,
+                  size_t& pixel) {
     return edge_ == 64 ? GetTile<64>(i, row, col, local, pixel)
                        : GetTile<32>(i, row, col, local, pixel);
   }
@@ -309,11 +329,11 @@ class FusionTileCache {
 
  private:
   template <size_t kEdge>
-  const PackedImage* GetTile(size_t i,
-                             size_t row,
-                             size_t col,
-                             std::vector<Slot>& local,
-                             size_t& pixel) {
+  const Tile* GetTile(size_t i,
+                      size_t row,
+                      size_t col,
+                      std::vector<Slot>& local,
+                      size_t& pixel) {
     const Grid& grid = grids_[i];
     const size_t index =
         row / kEdge * ((grid.width + kEdge - 1) / kEdge) + col / kEdge;
@@ -352,26 +372,22 @@ class FusionTileCache {
     pending_ += bytes;
   }
 
-  std::shared_ptr<PackedImage> Read(size_t key) {
+  std::shared_ptr<Tile> Read(size_t key) {
     const Entry& entry =
         grids_[key % grids_.size()].entries[key / grids_.size()];
-    auto tile = std::make_shared<PackedImage>();
-    tile->blocks.resize(entry.blocks);
-    tile->samples.resize(entry.samples);
-    tile->colors.resize(entry.samples);
-    THROW_CHECK_LE(tile->NumBytes(), MaxTileBytes(edge_));
+    const size_t bytes = entry.Bytes();
+    THROW_CHECK_LE(bytes, MaxTileBytes(edge_));
+    auto tile = std::make_shared<Tile>();
+    tile->entry = entry;
+    // Reuse allocation sizes across tiles with different sample counts.
+    // Charge the full allocation, but read only the packed bytes.
+    constexpr size_t kStep = 1024;
+    tile->capacity = std::min(MaxTileBytes(edge_),
+                              (bytes + kStep - 1) / kStep * kStep);
+    tile->data.reset(new char[tile->capacity]);
     std::lock_guard<std::mutex> lock(io_mutex_);
     THROW_CHECK(scratch_.seekg(entry.offset, std::ios::beg));
-    THROW_CHECK(scratch_.read(buffer_.data(), entry.Bytes()));
-    const char* src = buffer_.data();
-    const auto copy = [&](auto& values) {
-      const size_t bytes = values.size() * sizeof(values[0]);
-      std::memcpy(values.data(), src, bytes);
-      src += bytes;
-    };
-    copy(tile->blocks);
-    copy(tile->samples);
-    copy(tile->colors);
+    THROW_CHECK(scratch_.read(tile->data.get(), bytes));
     return tile;
   }
 
@@ -829,19 +845,19 @@ void StereoFusion::Fuse(const int thread_id,
     }
 
     const PackedImage::Sample* sample = nullptr;
-    const PackedImage* packed = nullptr;
-    size_t index = pixel;
+    PackedImage::Sample tile_sample;
+    const char* tile_color = nullptr;
     if (buffers.cache) {
-      packed = buffers.cache->Get(image_idx, row, col, buffers.local, index);
-      if (!packed) continue;
+      size_t index;
+      const auto* tile =
+          buffers.cache->Get(image_idx, row, col, buffers.local, index);
+      if (!tile) continue;
+      tile_color = tile->Get(index, tile_sample);
+      if (!tile_color) continue;
+      sample = &tile_sample;
     } else if (buffers.packed && !buffers.packed[image_idx].blocks.empty()) {
-      packed = &buffers.packed[image_idx];
-    }
-    if (packed) {
-      sample = packed->Get(index);
-      if (!sample) {
-        continue;
-      }
+      sample = buffers.packed[image_idx].Get(pixel);
+      if (!sample) continue;
     }
     const float depth = sample
                             ? sample->depth
@@ -900,12 +916,17 @@ void StereoFusion::Fuse(const int thread_id,
 
     // Read the color of the pixel.
     const auto& bitmap_scale = bitmap_scales_.at(image_idx);
-    const auto color =
-        sample ? packed->Color(sample)
-               : workspace_->GetBitmap(image_idx)
-                     .InterpolateNearestNeighbor(col / bitmap_scale.first,
-                                                 row / bitmap_scale.second)
-                     .value_or(BitmapColor<uint8_t>(0));
+    BitmapColor<uint8_t> color;
+    if (tile_color) {
+      std::memcpy(&color, tile_color, sizeof(color));
+    } else if (sample) {
+      color = buffers.packed[image_idx].Color(sample);
+    } else {
+      color = workspace_->GetBitmap(image_idx)
+                  .InterpolateNearestNeighbor(col / bitmap_scale.first,
+                                              row / bitmap_scale.second)
+                  .value_or(BitmapColor<uint8_t>(0));
+    }
 
     // Another traversal may have claimed this pixel during the checks above.
     if (fused_pixel.exchange(1, std::memory_order_relaxed) != 0) {
