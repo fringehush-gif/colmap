@@ -106,11 +106,13 @@ void ObservationManager::AddImage(const image_t image_id) {
       const Image& neighbor = image_it->second;
       if (reg_frame_ids_.contains(neighbor.FrameId())) {
         ++stats.num_visible_correspondences;
-        const Point2D& point2D = neighbor.Point2D(corr->point2D_idx);
-        if (point2D.HasPoint3D()) {
-          IncrementCorrespondenceHasPoint3D(image_id, point2D_idx);
-          ++num_external_corrs_[point2D.point3D_id];
-        }
+      }
+      // A posed frame may already have observations before the manager
+      // registers it. Its new edges also need matching removal updates.
+      const Point2D& point2D = neighbor.Point2D(corr->point2D_idx);
+      if (point2D.HasPoint3D()) {
+        IncrementCorrespondenceHasPoint3D(image_id, point2D_idx);
+        ++num_external_corrs_[point2D.point3D_id];
       }
     }
   }

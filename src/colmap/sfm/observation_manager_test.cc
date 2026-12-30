@@ -718,6 +718,52 @@ TEST(ObservationManager, MergeClosesTrack) {
   EXPECT_TRUE(manager.IsTrackClosed(merged, *graph));
 }
 
+TEST(ObservationManager, TrackReopensAfterPosedImageArrives) {
+  Reconstruction reconstruction;
+  GenerateReconstruction(2, reconstruction);
+  auto graph = std::make_shared<CorrespondenceGraph>();
+  graph->AddImage(1, 10);
+  graph->AddImage(2, 10);
+  TwoViewGeometry matches;
+  matches.inlier_matches = {{0, 0}};
+  graph->AddTwoViewGeometry(1, 2, matches);
+  ObservationManager manager(reconstruction, graph);
+  Track track;
+  track.AddElement(1, 0);
+  track.AddElement(2, 0);
+  const auto point = manager.AddPoint3D(Eigen::Vector3d::UnitZ(), track);
+
+  const auto add_image = [&](image_t id) {
+    Image image;
+    image.SetImageId(id);
+    image.SetCameraId(1);
+    image.SetName(std::to_string(id));
+    image.SetPoints2D(std::vector<Eigen::Vector2d>(10, Eigen::Vector2d::Zero()));
+    reconstruction.AddImageWithTrivialFrame(image, Rigid3d());
+    graph->AddImage(id, 10);
+  };
+  add_image(3);
+  graph->AddTwoViewGeometry(1, 3, matches);
+  graph->AddTwoViewGeometry(2, 3, matches);
+  manager.AddImage(3);
+  manager.AddObservation(point, TrackElement(3, 0));
+  ASSERT_TRUE(manager.IsTrackClosed(point, *graph));
+
+  // The posed frame arrived through Reconstruction, without RegisterFrame.
+  add_image(4);
+  graph->AddTwoViewGeometry(3, 4, matches);
+  manager.AddImage(4);
+  EXPECT_FALSE(manager.IsTrackClosed(point, *graph));
+  EXPECT_EQ(manager.NumVisiblePoints3D(4), 1);
+  manager.AddObservation(point, TrackElement(4, 0));
+  EXPECT_TRUE(manager.IsTrackClosed(point, *graph));
+  manager.DeleteObservation(3, 0);
+  EXPECT_FALSE(manager.IsTrackClosed(point, *graph));
+  EXPECT_EQ(manager.NumVisiblePoints3D(4), 0);
+  manager.AddObservation(point, TrackElement(3, 0));
+  EXPECT_TRUE(manager.IsTrackClosed(point, *graph));
+}
+
 TEST(ObservationManager, AddImage) {
   // Images 1,2 start registered with a triangulated point. Image 3 arrives
   // incrementally with a match on a previously-unmatched point in image 1,
