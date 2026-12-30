@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "colmap/mvs/texture_mapping.h"
-
 #include "colmap/util/testing.h"
 
 #include <cmath>
+#include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -253,6 +254,14 @@ TEST(MeshTextureMapping, DeferredImageRead) {
   EXPECT_EQ(eager.texture_atlas.RowMajorData(),
             deferred.texture_atlas.RowMajorData());
 
+  options.num_threads = 2;
+  const auto parallel = internal::MeshTextureMappingFromFiles(
+      mesh, {descriptor, descriptor}, options);
+  EXPECT_EQ(eager.face_view_ids, parallel.face_view_ids);
+  EXPECT_EQ(eager.face_uvs, parallel.face_uvs);
+  EXPECT_EQ(eager.texture_atlas.RowMajorData(),
+            parallel.texture_atlas.RowMajorData());
+
   const auto missing_path = dir / "missing.png";
   Image missing(
       missing_path, 64, 64, camera.GetK(), camera.GetR(), camera.GetT());
@@ -261,6 +270,20 @@ TEST(MeshTextureMapping, DeferredImageRead) {
   EXPECT_THROW(
       internal::MeshTextureMappingFromFiles(PlyMesh{}, {missing}, options),
       std::invalid_argument);
+  const Image second_missing(
+      dir / "other.png", 64, 64, camera.GetK(), camera.GetR(), camera.GetT());
+  const auto check_first_error = [&](const Image& first, const Image& second) {
+    try {
+      internal::MeshTextureMappingFromFiles(mesh, {first, second}, options);
+      FAIL() << "Expected an image read failure";
+    } catch (const std::invalid_argument& error) {
+      EXPECT_NE(std::string(error.what()).find(first.GetPath().string()),
+                std::string::npos);
+    }
+  };
+  check_first_error(missing, second_missing);
+  check_first_error(second_missing, missing);
+
   const auto behind = MakeBehindCameraImage(64, 64);
   Image unassigned(
       missing_path, 64, 64, behind.GetK(), behind.GetR(), behind.GetT());
@@ -293,9 +316,9 @@ TEST(MeshTextureMapping, OwnedAndBorrowedImagesAgree) {
   }
   options.texture_scale_factor = 0;
   auto owned_images = images;
-  EXPECT_THROW(internal::MeshTextureMappingOwned(
-                   mesh, std::move(owned_images), options),
-               std::invalid_argument);
+  EXPECT_THROW(
+      internal::MeshTextureMappingOwned(mesh, std::move(owned_images), options),
+      std::invalid_argument);
   EXPECT_EQ(images[0].GetBitmap().RowMajorData(), original);
 }
 
