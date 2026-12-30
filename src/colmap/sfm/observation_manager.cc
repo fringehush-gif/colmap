@@ -106,9 +106,13 @@ void ObservationManager::AddImage(const image_t image_id) {
       const Image& neighbor = image_it->second;
       if (reg_frame_ids_.contains(neighbor.FrameId())) {
         ++stats.num_visible_correspondences;
-        if (neighbor.Point2D(corr->point2D_idx).HasPoint3D()) {
-          IncrementCorrespondenceHasPoint3D(image_id, point2D_idx);
-        }
+      }
+      // A posed frame may already have observations before the manager
+      // registers it. Its new edges also need matching removal updates.
+      const Point2D& point2D = neighbor.Point2D(corr->point2D_idx);
+      if (point2D.HasPoint3D()) {
+        IncrementCorrespondenceHasPoint3D(image_id, point2D_idx);
+        ++num_external_corrs_[point2D.point3D_id];
       }
     }
   }
@@ -195,16 +199,27 @@ void ObservationManager::SetObservationAsTriangulated(
   const Point2D& point2D = image.Point2D(point2D_idx);
   THROW_CHECK(point2D.HasPoint3D());
 
+  auto& num_external = num_external_corrs_[point2D.point3D_id];
   const auto corr_range =
       correspondence_graph_->FindCorrespondences(image_id, point2D_idx);
   for (const auto* corr = corr_range.beg; corr < corr_range.end; ++corr) {
     Image& corr_image = reconstruction_.Image(corr->image_id);
     const Point2D& corr_point2D = corr_image.Point2D(corr->point2D_idx);
     IncrementCorrespondenceHasPoint3D(corr->image_id, corr->point2D_idx);
-    // Update number of shared 3D points between image pairs and make sure to
-    // only count the correspondences once (not twice forward and backward).
-    if (point2D.point3D_id == corr_point2D.point3D_id &&
-        (is_continued_point3D || image_id < corr->image_id)) {
+
+    if (point2D.point3D_id != corr_point2D.point3D_id) {
+      ++num_external;
+      continue;
+    }
+
+    // Extending a track consumes the matches that used to lead from it to
+    // this observation. For a new track both endpoints are already assigned.
+    if (is_continued_point3D) {
+      --num_external;
+    }
+
+    // Count each internal match only once.
+    if (is_continued_point3D || image_id < corr->image_id) {
       const image_pair_t pair_id = ImagePairToPairId(image_id, corr->image_id);
       auto& stats = image_pair_stats_[pair_id];
       stats.num_tri_corrs += 1;
@@ -226,16 +241,25 @@ void ObservationManager::ResetTriObservations(const image_t image_id,
   const Point2D& point2D = image.Point2D(point2D_idx);
   THROW_CHECK(point2D.HasPoint3D());
 
+  const auto it = num_external_corrs_.find(point2D.point3D_id);
   const auto corr_range =
       correspondence_graph_->FindCorrespondences(image_id, point2D_idx);
   for (const auto* corr = corr_range.beg; corr < corr_range.end; ++corr) {
     Image& corr_image = reconstruction_.Image(corr->image_id);
     const Point2D& corr_point2D = corr_image.Point2D(corr->point2D_idx);
     DecrementCorrespondenceHasPoint3D(corr->image_id, corr->point2D_idx);
-    // Update number of shared 3D points between image pairs and make sure to
-    // only count the correspondences once (not twice forward and backward).
-    if (point2D.point3D_id == corr_point2D.point3D_id &&
-        (!is_deleted_point3D || image_id < corr->image_id)) {
+
+    const bool internal = point2D.point3D_id == corr_point2D.point3D_id;
+    // A removed observation takes its external matches with it, but its
+    // internal matches now lead out of the remaining track.
+    if (!is_deleted_point3D && it != num_external_corrs_.end()) {
+      if (internal) {
+        ++it->second;
+      } else {
+        --it->second;
+      }
+    }
+    if (internal && (!is_deleted_point3D || image_id < corr->image_id)) {
       const image_pair_t pair_id = ImagePairToPairId(image_id, corr->image_id);
       THROW_CHECK_GT(image_pair_stats_[pair_id].num_tri_corrs, 0)
           << "The scene graph must not contain duplicate matches";
@@ -274,6 +298,7 @@ void ObservationManager::DeletePoint3D(const point3D_t point3D_id) {
         track_el.image_id, track_el.point2D_idx, /*is_deleted_point3D=*/true);
   }
 
+  num_external_corrs_.erase(point3D_id);
   reconstruction_.DeletePoint3D(point3D_id);
 }
 
@@ -307,6 +332,8 @@ point3D_t ObservationManager::MergePoints3D(const point3D_t point3D_id1,
         track_el.image_id, track_el.point2D_idx, /*is_deleted_point3D=*/true);
   }
 
+  num_external_corrs_.erase(point3D_id1);
+  num_external_corrs_.erase(point3D_id2);
   const point3D_t merged_point3D_id =
       reconstruction_.MergePoints3D(point3D_id1, point3D_id2);
 
