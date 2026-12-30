@@ -168,12 +168,12 @@ struct PackedImage {
 // A tile stays pinned while a row task reads its sample and color. The local
 // slots are indexed by image because adjacent projections often revisit it.
 class FusionTileCache {
-  static constexpr size_t kEdge = 64;
   static constexpr size_t kShards = 32;
-  static constexpr size_t kMaxTileBytes =
-      kEdge * kEdge *
-          (sizeof(PackedImage::Sample) + sizeof(BitmapColor<uint8_t>)) +
-      kEdge * kEdge / 32 * sizeof(PackedImage::Block);
+  static constexpr size_t MaxTileBytes(size_t edge) {
+    return edge * edge *
+               (sizeof(PackedImage::Sample) + sizeof(BitmapColor<uint8_t>)) +
+           edge * edge / 32 * sizeof(PackedImage::Block);
+  }
 
   struct Entry {
     std::streamoff offset = 0;
@@ -204,6 +204,7 @@ class FusionTileCache {
 
   FusionTileCache(std::iostream& scratch,
                   size_t images,
+                  size_t requested_images,
                   size_t workers,
                   double cache_size)
       : scratch_(scratch), grids_(images) {
@@ -212,11 +213,27 @@ class FusionTileCache {
     const double bytes = cache_size * (size_t{1} << 30);
     THROW_CHECK(bytes > 0 && bytes < std::numeric_limits<size_t>::max());
     const size_t budget = static_cast<size_t>(bytes);
+    static_assert(MaxTileBytes(64) <= kBufferBytes);
+    THROW_CHECK_GT(workers, 0);
+    // Prefer larger reads when reachable worker pins and one tile per
+    // shard fit in half the budget. Otherwise leave more room for reuse.
+    const size_t full_slots = std::min<size_t>(images, 256);
+    const size_t possible_pins = std::min(full_slots, requested_images);
+    const size_t half_tiles = budget / 2 / MaxTileBytes(64);
+    if (half_tiles >= kShards &&
+        (half_tiles - kShards) / workers > possible_pins) {
+      edge_ = 64;
+    }
     // Allow each worker to keep evicted tiles alive and load one more.
-    THROW_CHECK_GE(budget / kMaxTileBytes, kShards + 2 * workers);
-    slots_ = std::min<size_t>(
-        {images, 256, (budget / kMaxTileBytes - kShards) / workers - 1});
-    const size_t reserved = workers * (slots_ + 1) * kMaxTileBytes;
+    const size_t tiles = budget / MaxTileBytes(edge_);
+    THROW_CHECK_GE(tiles, kShards);
+    const size_t per_worker = (tiles - kShards) / workers;
+    THROW_CHECK_GE(per_worker, 2);
+    slots_ = std::min(full_slots, per_worker - 1);
+    // Only requested images can pin tiles. Keep the lookup table wide
+    // to reduce collisions between sparse image indices.
+    const size_t pins = std::min(slots_, requested_images);
+    const size_t reserved = workers * (pins + 1) * MaxTileBytes(edge_);
     for (auto& shard : shards_) {
       shard.cache =
           std::make_unique<Cache>((budget - reserved) / kShards,
@@ -229,21 +246,21 @@ class FusionTileCache {
              const NormalMap& normal,
              const Bitmap& rgb) {
     THROW_CHECK(PackedImage::Aligned(depth, normal, rgb));
-    THROW_CHECK_LE(((depth.GetWidth() + kEdge - 1) / kEdge) *
-                       ((depth.GetHeight() + kEdge - 1) / kEdge),
+    THROW_CHECK_LE(((depth.GetWidth() + edge_ - 1) / edge_) *
+                       ((depth.GetHeight() + edge_ - 1) / edge_),
                    std::numeric_limits<size_t>::max() / grids_.size());
     Grid& grid = grids_.at(i);
     grid.width = depth.GetWidth();
     PackedImage tile;
-    for (size_t y = 0; y < depth.GetHeight(); y += kEdge) {
-      for (size_t x = 0; x < grid.width; x += kEdge) {
+    for (size_t y = 0; y < depth.GetHeight(); y += edge_) {
+      for (size_t x = 0; x < grid.width; x += edge_) {
         tile.PackRegion(depth,
                         normal,
                         rgb,
                         x,
                         y,
-                        std::min(kEdge, grid.width - x),
-                        std::min(kEdge, depth.GetHeight() - y));
+                        std::min(edge_, grid.width - x),
+                        std::min(edge_, depth.GetHeight() - y));
         Entry& entry = grid.entries.emplace_back();
         if (tile.samples.empty()) continue;
         std::lock_guard<std::mutex> lock(io_mutex_);
@@ -276,6 +293,27 @@ class FusionTileCache {
                          size_t col,
                          std::vector<Slot>& local,
                          size_t& pixel) {
+    return edge_ == 64 ? GetTile<64>(i, row, col, local, pixel)
+                       : GetTile<32>(i, row, col, local, pixel);
+  }
+
+  // Called only after joining all row tasks for the current image.
+  void Retire(size_t i) {
+    auto& grid = grids_[i];
+    for (size_t j = 0; j < grid.entries.size(); ++j) {
+      const size_t key = j * grids_.size() + i;
+      GetShard(key).cache->Evict(key);
+    }
+    grid = {};
+  }
+
+ private:
+  template <size_t kEdge>
+  const PackedImage* GetTile(size_t i,
+                             size_t row,
+                             size_t col,
+                             std::vector<Slot>& local,
+                             size_t& pixel) {
     const Grid& grid = grids_[i];
     const size_t index =
         row / kEdge * ((grid.width + kEdge - 1) / kEdge) + col / kEdge;
@@ -295,17 +333,6 @@ class FusionTileCache {
     return slot.tile.get();
   }
 
-  // Called only after joining all row tasks for the current image.
-  void Retire(size_t i) {
-    auto& grid = grids_[i];
-    for (size_t j = 0; j < grid.entries.size(); ++j) {
-      const size_t key = j * grids_.size() + i;
-      GetShard(key).cache->Evict(key);
-    }
-    grid = {};
-  }
-
- private:
   Shard& GetShard(size_t key) {
     // Mix both the image and tile indices, even for power-of-two image counts.
     return shards_[((key * uint64_t{11400714819323198485ull}) >> 32) % kShards];
@@ -332,7 +359,7 @@ class FusionTileCache {
     tile->blocks.resize(entry.blocks);
     tile->samples.resize(entry.samples);
     tile->colors.resize(entry.samples);
-    THROW_CHECK_LE(tile->NumBytes(), kMaxTileBytes);
+    THROW_CHECK_LE(tile->NumBytes(), MaxTileBytes(edge_));
     std::lock_guard<std::mutex> lock(io_mutex_);
     THROW_CHECK(scratch_.seekg(entry.offset, std::ios::beg));
     THROW_CHECK(scratch_.read(buffer_.data(), entry.Bytes()));
@@ -349,7 +376,7 @@ class FusionTileCache {
   }
 
   static constexpr size_t kBufferBytes = 1 << 20;
-  static_assert(kMaxTileBytes <= kBufferBytes);
+  size_t edge_ = 32;
   std::array<char, kBufferBytes> buffer_;
   std::streamoff next_offset_ = 0;
   size_t pending_ = 0;
@@ -503,8 +530,11 @@ void StereoFusion::RunImpl(std::iostream* scratch) {
     workspace_ = std::make_unique<Workspace>(workspace_options);
     if (scratch) {
       const auto& images = workspace_->GetModel().images;
-      cache = std::make_unique<FusionTileCache>(
-          *scratch, images.size(), num_threads, options_.cache_size);
+      cache = std::make_unique<FusionTileCache>(*scratch,
+                                                images.size(),
+                                                image_names.size(),
+                                                num_threads,
+                                                options_.cache_size);
       workspace_->LoadEager(image_names, [&](int i) {
         const auto& depth = workspace_->GetDepthMap(i);
         THROW_CHECK_EQ(depth.GetWidth(), images.at(i).GetWidth());
