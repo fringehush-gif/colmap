@@ -204,6 +204,7 @@ class FusionTileCache {
 
   FusionTileCache(std::iostream& scratch,
                   size_t images,
+                  size_t requested_images,
                   size_t workers,
                   double cache_size)
       : scratch_(scratch), grids_(images) {
@@ -228,7 +229,10 @@ class FusionTileCache {
     const size_t per_worker = (tiles - kShards) / workers;
     THROW_CHECK_GE(per_worker, 2);
     slots_ = std::min(full_slots, per_worker - 1);
-    const size_t reserved = workers * (slots_ + 1) * MaxTileBytes(edge_);
+    // Only requested images can pin tiles. Keep the slot count unchanged
+    // so sparse image indices still map to the same worker slots.
+    const size_t pins = std::min(slots_, requested_images);
+    const size_t reserved = workers * (pins + 1) * MaxTileBytes(edge_);
     for (auto& shard : shards_) {
       shard.cache =
           std::make_unique<Cache>((budget - reserved) / kShards,
@@ -525,8 +529,11 @@ void StereoFusion::RunImpl(std::iostream* scratch) {
     workspace_ = std::make_unique<Workspace>(workspace_options);
     if (scratch) {
       const auto& images = workspace_->GetModel().images;
-      cache = std::make_unique<FusionTileCache>(
-          *scratch, images.size(), num_threads, options_.cache_size);
+      cache = std::make_unique<FusionTileCache>(*scratch,
+                                                images.size(),
+                                                image_names.size(),
+                                                num_threads,
+                                                options_.cache_size);
       workspace_->LoadEager(image_names, [&](int i) {
         const auto& depth = workspace_->GetDepthMap(i);
         THROW_CHECK_EQ(depth.GetWidth(), images.at(i).GetWidth());
