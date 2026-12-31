@@ -1385,14 +1385,13 @@ __host__ __device__ size_t CheckpointRowCount(const size_t height) {
 }
 
 size_t CheckpointScratchHeight(const PatchMatchOptions& options,
-                               const GpuMat<float>& cost_map,
                                const GpuMat<float>& previous_probabilities) {
 #ifdef COLMAP_HIP_ENABLED
   return 0;
 #else
-  const size_t width = cost_map.GetWidth();
-  const size_t height = cost_map.GetHeight();
-  const size_t sources = cost_map.GetDepth();
+  const size_t width = previous_probabilities.GetWidth();
+  const size_t height = previous_probabilities.GetHeight();
+  const size_t sources = previous_probabilities.GetDepth();
   if (options.window_radius != 5 || options.window_step != 1 || sources <= 1 ||
       width == 0 || height == 0) {
     return 0;
@@ -1404,8 +1403,8 @@ size_t CheckpointScratchHeight(const PatchMatchOptions& options,
   }
   const size_t dense_pitch = width * sizeof(float);
   // Checkpointing uses a dense prefix of each allocation in both orientations.
-  if (cost_map.GetPitch() < dense_pitch ||
-      previous_probabilities.GetPitch() < dense_pitch ||
+  // Check the cost pitch at allocation, which can be later than this decision.
+  if (previous_probabilities.GetPitch() < dense_pitch ||
       sources > max_size / dense_pitch / height) {
     return 0;
   }
@@ -1428,6 +1427,33 @@ size_t CheckpointScratchHeight(const PatchMatchOptions& options,
   }
   return elements / width + (elements % width != 0);
 #endif
+}
+
+// The four successive top rows walk clockwise around the original image.
+// Store half-open edges so adjacent sweeps share the actual corner state.
+__global__ void SaveSweepBorder(const GpuMatView<curandState> full,
+                                curandState* border) {
+  const size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t x = full.GetWidth() - 1;
+  const size_t y = full.GetHeight() - 1;
+  if (i < x) {
+    border[i] = full.Get(0, i);
+    border[x + y + i] = full.Get(y, x - i);
+  }
+  if (i < y) {
+    border[x + i] = full.Get(i, x);
+    border[2 * x + y + i] = full.Get(y - i, 0);
+  }
+}
+
+GpuMatView<curandState> SweepBorderView(GpuMat<curandState>& border,
+                                        const size_t width,
+                                        const size_t height,
+                                        const int rotation) {
+  const size_t offset = (rotation / 2) * (width + height - 2) +
+                        (rotation % 2) * (width - 1);
+  const size_t count = rotation % 2 ? height : width;
+  return {border.GetPtr() + offset, count * sizeof(curandState), count, 1, 1};
 }
 
 // Only the checkpoint path uses a single scratch plane for multiple sources.
@@ -1940,6 +1966,22 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
       kCooperative &&
       UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size());
 
+  if (sweep_border_) {
+    // Capture once, after all PHOTO draws (or just seeding for GEO). Run()
+    // can be called again; keep the advanced border but rebuild all costs.
+    if (rand_state_map_) {
+      const size_t length = std::max(ref_width_, ref_height_);
+      SaveSweepBorder<<<(length + 127) / 128, 128>>>(
+          rand_state_map_->View(), sweep_border_->GetPtr());
+      CUDA_SAFE_CALL(cudaGetLastError());
+      CUDA_SYNC_AND_CHECK();
+      rand_state_map_.reset();
+    }
+    cost_map_ = std::make_unique<GpuMat<float>>(
+        ref_width_, ref_height_, problem_.src_image_idxs.size());
+    THROW_CHECK_GE(cost_map_->GetPitch(), ref_width_ * sizeof(float));
+  }
+
   ComputeCudaConfig();
   ComputeInitialCost<kWindowSize, kWindowStep>
       <<<sweep_grid_size_, sweep_block_size_>>>(
@@ -2005,6 +2047,12 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
       const auto previous_view =
           checkpoint ? CheckpointVolumeView(*prev_sel_prob_map_, width, height)
                      : prev_sel_prob_map_->View();
+      const auto rand_view =
+          sweep_border_ ? SweepBorderView(*sweep_border_,
+                                         ref_width_,
+                                         ref_height_,
+                                         rotation_in_half_pi_)
+                        : rand_state_map_->View();
 
 #define CALL_SWEEP_FUNC_IMPL(kernel, grid, block, ...)                        \
   kernel<kWindowSize,                                                         \
@@ -2015,7 +2063,7 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
       RefCamera(ref_K_host_[rotation_in_half_pi_],                            \
                 ref_inv_K_host_[rotation_in_half_pi_]),                       \
       global_workspace_->View(),                                              \
-      rand_state_map_->View(),                                                \
+      rand_view,                                                              \
       cost_view,                                                              \
       depth_map_->View(),                                                     \
       normal_map_->View(),                                                    \
@@ -2098,8 +2146,11 @@ void PatchMatchCuda::RunWithWindowSizeAndStep() {
 #undef CALL_SWEEP_FUNC
 #undef CALL_SWEEP_FUNC_IMPL
 
+      if (sweep_border_) CUDA_SAFE_CALL(cudaGetLastError());
       CUDA_SYNC_AND_CHECK();
 
+      // No more cost consumers. Still rotate probabilities for the getter.
+      if (last_sweep && sweep_border_) cost_map_.reset();
       Rotate();
 
       // Rotate selected image map.
@@ -2408,12 +2459,26 @@ void PatchMatchCuda::InitWorkspaceMemory() {
   const size_t sources = problem_.src_image_idxs.size();
   prev_sel_prob_map_ =
       std::make_unique<GpuMat<float>>(ref_width_, ref_height_, sources);
-  cost_map_ = std::make_unique<GpuMat<float>>(ref_width_, ref_height_, sources);
 
   // The checkpoint path uses the raw scratch allocation as a dense plane.
   // Its allocated pitch can only increase the available byte capacity.
-  const size_t scratch_height =
-      CheckpointScratchHeight(options_, *cost_map_, *prev_sel_prob_map_);
+  size_t scratch_height = CheckpointScratchHeight(options_, *prev_sel_prob_map_);
+#ifndef COLMAP_HIP_ENABLED
+  // CudaRotate uses one grid.y entry per row in either orientation. This
+  // limit also bounds the border length and the capture launch arithmetic.
+  if (scratch_height && std::min(ref_width_, ref_height_) >= 2 &&
+      std::max(ref_width_, ref_height_) <= 65535) {
+    const size_t count = 2 * (ref_width_ + ref_height_ - 2) + 1;
+    sweep_border_ = std::make_unique<GpuMat<curandState>>(count, 1);
+  }
+#endif
+  if (!sweep_border_) {
+    cost_map_ =
+        std::make_unique<GpuMat<float>>(ref_width_, ref_height_, sources);
+    if (scratch_height && cost_map_->GetPitch() < ref_width_ * sizeof(float)) {
+      scratch_height = 0;
+    }
+  }
   sel_prob_map_ = std::make_unique<GpuMat<float>>(
       ref_width_,
       scratch_height == 0 ? ref_height_ : scratch_height,
@@ -2467,7 +2532,18 @@ void PatchMatchCuda::Rotate() {
   }
 
   // Rotate random map.
-  {
+  if (sweep_border_) {
+    // The left edge ends at the top-left corner. Mirror that one state
+    // into the wrap slot before sweep 3 and back afterwards, even at exit.
+    if (rotation_in_half_pi_ == 3 || rotation_in_half_pi_ == 0) {
+      auto* src = sweep_border_->GetPtr();
+      auto* dst = src + sweep_border_->GetWidth() - 1;
+      if (rotation_in_half_pi_ == 0) std::swap(src, dst);
+      CUDA_SAFE_CALL(
+          cudaMemcpy(dst, src, sizeof(curandState), cudaMemcpyDeviceToDevice));
+      CUDA_SYNC_AND_CHECK();
+    }
+  } else {
     std::unique_ptr<GpuMatPRNG> rotated_rand_state_map(
         new GpuMatPRNG(width, height));
     rand_state_map_->Rotate(rotated_rand_state_map.get());
@@ -2507,7 +2583,9 @@ void PatchMatchCuda::Rotate() {
   if (checkpoint) {
     // The checkpoint/stripe storage is dead after the completed sweep.
     RotateCheckpointVolume(*prev_sel_prob_map_, *sel_prob_map_, height, width);
-    RotateCheckpointVolume(*cost_map_, *sel_prob_map_, height, width);
+    if (cost_map_) {
+      RotateCheckpointVolume(*cost_map_, *sel_prob_map_, height, width);
+    }
     ComputeCudaConfig();
     return;
   }
