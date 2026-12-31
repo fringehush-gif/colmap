@@ -587,6 +587,7 @@ size_t IncrementalTriangulator::Continue(
     // Retriangulation admits larger errors just before global BA. A
     // divergent track can send a point to infinity in the unrobustified solve.
     if (retriangulate && ref_cam_ray &&
+        best_angle_error > DegToRad(options.continue_max_angle_error) &&
         HasDivergingRays(
             reconstruction_,
             reconstruction_.Point3D(corr_data.point2D->point3D_id).track,
