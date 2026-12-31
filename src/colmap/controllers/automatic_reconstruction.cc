@@ -28,6 +28,26 @@
 #include "colmap/util/misc.h"
 
 namespace colmap {
+namespace {
+
+bool HasDescriptorRows(const Database& database) {
+  bool has_features = false;
+  for (const Image& image : database.ReadAllImages()) {
+    if (!database.ExistsDescriptors(image.ImageId())) {
+      return false;
+    }
+    if (!has_features) {
+      const auto descriptors = database.ReadDescriptors(image.ImageId());
+      if (descriptors.type == FeatureExtractorType::UNDEFINED) {
+        return false;
+      }
+      has_features = descriptors.data.rows() > 0;
+    }
+  }
+  return has_features;
+}
+
+}  // namespace
 
 AutomaticReconstructionController::AutomaticReconstructionController(
     const Options& options,
@@ -255,8 +275,11 @@ void AutomaticReconstructionController::Setup() {
                                        *option_manager_.database_path);
 
     if (!option_manager_.vocab_tree_pairing->vocab_tree_path.empty()) {
+      VocabTreePairingOptions pairing = *option_manager_.vocab_tree_pairing;
+      // Resolve implicit trees from the descriptors during indexing.
+      pairing.vocab_tree_path = options_.vocab_tree_path;
       vocab_tree_matcher_ =
-          CreateVocabTreeFeatureMatcher(*option_manager_.vocab_tree_pairing,
+          CreateVocabTreeFeatureMatcher(pairing,
                                         *option_manager_.feature_matching,
                                         *option_manager_.two_view_geometry,
                                         *option_manager_.database_path);
@@ -344,58 +367,13 @@ void AutomaticReconstructionController::RunFeatureMatching() {
   } else if (options_.data_type == DataType::INDIVIDUAL ||
              options_.data_type == DataType::INTERNET) {
     auto database = Database::Open(*option_manager_.database_path);
-    const size_t num_images = options_.image_names.empty()
-                                  ? database->NumImages()
-                                  : options_.image_names.size();
-    // Use vocabulary-tree retrieval once the active image count exceeds 2 * k
-    // (below that, symmetrized top-k retrieval keeps nearly all N*(N-1)/2 pairs
-    // while paying vocab-tree load/indexing overhead).
+    // Both pair generators use all database images, even with an image list.
     const size_t max_num_exhaustive_images =
         2 * static_cast<size_t>(option_manager_.vocab_tree_pairing->num_images);
     if (vocab_tree_matcher_ == nullptr ||
-        num_images <= max_num_exhaustive_images) {
+        database->NumImages() <= max_num_exhaustive_images ||
+        (options_.vocab_tree_path.empty() && !HasDescriptorRows(*database))) {
       matcher = exhaustive_matcher_.get();
-    } else if (options_.vocab_tree_path.empty() && !options_.extraction) {
-      // When reusing precomputed features without an explicit vocab tree (e.g.,
-      // FlexGlue with keypoint-only or non-LoMa databases), verify that
-      // descriptors exist and match the configured vocab tree's feature type.
-      const size_t num_descriptors = database->NumDescriptors();
-      if (num_descriptors == 0) {
-        matcher = exhaustive_matcher_.get();
-      } else {
-        FeatureExtractorType stored_type = FeatureExtractorType::UNDEFINED;
-        for (const Image& image : database->ReadAllImages()) {
-          if (database->ExistsDescriptors(image.ImageId())) {
-            const FeatureDescriptors desc =
-                database->ReadDescriptors(image.ImageId());
-            if (desc.data.rows() > 0) {
-              stored_type = desc.type;
-              break;
-            }
-          }
-        }
-        if (stored_type == FeatureExtractorType::UNDEFINED) {
-          matcher = exhaustive_matcher_.get();
-        } else if (stored_type != option_manager_.feature_extraction->type) {
-          const std::filesystem::path resolved_tree =
-              GetVocabTreeUriForFeatureType(stored_type);
-          if (resolved_tree.empty()) {
-            matcher = exhaustive_matcher_.get();
-          } else {
-            VocabTreePairingOptions pairing_options =
-                *option_manager_.vocab_tree_pairing;
-            pairing_options.vocab_tree_path = resolved_tree;
-            vocab_tree_matcher_ = CreateVocabTreeFeatureMatcher(
-                pairing_options,
-                *option_manager_.feature_matching,
-                *option_manager_.two_view_geometry,
-                *option_manager_.database_path);
-            matcher = vocab_tree_matcher_.get();
-          }
-        } else {
-          matcher = vocab_tree_matcher_.get();
-        }
-      }
     } else {
       matcher = vocab_tree_matcher_.get();
     }
