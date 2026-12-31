@@ -69,7 +69,7 @@ COLMAP_ADD_TEST(
 COLMAP_ADD_TEST(
     NAME poisson_meshing_test
     SRCS poisson_meshing_test.cc
-    LINK_LIBS colmap_mvs
+    LINK_LIBS colmap_mvs colmap_poisson_recon
 )
 COLMAP_ADD_TEST(
     NAME delaunay_meshing_test

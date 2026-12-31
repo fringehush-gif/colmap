@@ -48,28 +48,43 @@ using namespace PoissonRecon;
 
 namespace {
 
-CmdLineParameter< char* >
-	In( "in" ) ,
-	Out( "out" );
-CmdLineParameter< float >
-	Trim( "trim" ) ,
-	IslandAreaRatio( "aRatio" , 0.001f );
-CmdLineReadable
-	PolygonMesh( "polygonMesh" ) ,
-	Long( "long" ) ,
-	ASCII( "ascii" ) ,
-	RemoveIslands( "removeIslands" ) ,
-	Debug( "debug" ) ,
-	Verbose( "verbose" );
-
-
-CmdLineReadable* params[] =
+// Command-line options belong to one synchronous invocation.
+class TrimmerInvocation
 {
-	&In , &Out , &Trim , &PolygonMesh , &IslandAreaRatio , &Verbose , &Long , &ASCII , &RemoveIslands , &Debug ,
-	NULL
+public:
+	TrimmerInvocation( void ) = default;
+	TrimmerInvocation( const TrimmerInvocation& ) = delete;
+	TrimmerInvocation& operator=( const TrimmerInvocation& ) = delete;
+	int Run( int argc , char* argv[] );
+
+private:
+	void ShowUsage( char* ex ) const;
+	template< typename Real , unsigned int Dim , typename Index , typename ... AuxDataFactories >
+	int Execute( AuxDataFactories ... auxDataFactories ) const;
+
+	CmdLineParameter< char* >
+		In{ "in" } ,
+		Out{ "out" };
+	CmdLineParameter< float >
+		Trim{ "trim" } ,
+		IslandAreaRatio{ "aRatio" , 0.001f };
+	CmdLineReadable
+		PolygonMesh{ "polygonMesh" } ,
+		Long{ "long" } ,
+		ASCII{ "ascii" } ,
+		RemoveIslands{ "removeIslands" } ,
+		Debug{ "debug" } ,
+		Verbose{ "verbose" };
+
+
+	CmdLineReadable* params[ 11 ] =
+	{
+		&In , &Out , &Trim , &PolygonMesh , &IslandAreaRatio , &Verbose , &Long , &ASCII , &RemoveIslands , &Debug ,
+		NULL
+	};
 };
 
-void ShowUsage( char* ex )
+void TrimmerInvocation::ShowUsage( char* ex ) const
 {
 	printf( "Usage: %s\n" , ex );
 	printf( "\t --%s <input polygon mesh>\n" , In.name );
@@ -395,7 +410,7 @@ void SetConnectedComponents( const std::vector< std::vector< Index > >& polygons
 }
 
 template< typename Real , unsigned int Dim , typename Index , typename ... AuxDataFactories >
-int Execute( AuxDataFactories ... auxDataFactories )
+int TrimmerInvocation::Execute( AuxDataFactories ... auxDataFactories ) const
 {
 	typedef VertexFactory::Factory< Real , typename VertexFactory::PositionFactory< Real , Dim > , typename VertexFactory::ValueFactory< Real > , AuxDataFactories ... > Factory;
 	typedef typename Factory::VertexType Vertex;
@@ -565,9 +580,7 @@ int Execute( AuxDataFactories ... auxDataFactories )
 	return EXIT_SUCCESS;
 }
 
-}  // namespace
-
-int RunSurfaceTrimmer( int argc , char* argv[] )
+int TrimmerInvocation::Run( int argc , char* argv[] )
 {
 	CmdLineParse( argc-1 , &argv[1] , params );
 
@@ -596,4 +609,11 @@ int RunSurfaceTrimmer( int argc , char* argv[] )
 	if( Long.set ) return Execute< Real , Dim , long long >( VertexFactory::DynamicFactory< Real >( unprocessedProperties ) );
 	else           return Execute< Real , Dim , int       >( VertexFactory::DynamicFactory< Real >( unprocessedProperties ) );
 
+}
+
+}  // namespace
+
+int RunSurfaceTrimmer( int argc , char* argv[] )
+{
+	return TrimmerInvocation{}.Run( argc , argv );
 }

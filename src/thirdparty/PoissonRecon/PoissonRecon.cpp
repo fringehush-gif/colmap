@@ -48,103 +48,127 @@ using namespace PoissonRecon;
 
 namespace {
 
-CmdLineParameter< char* >
-	In( "in" ) ,
-	Out( "out" ) ,
-	TempDir( "tempDir" ) ,
-	Grid( "grid" ) ,
-	Tree( "tree" ) ,
-	Envelope( "envelope" ) ,
-	Transform( "xForm" );
+const int DefaultSchedule = (int)ThreadPool::Schedule;
+const int DefaultChunkSize = (int)ThreadPool::ChunkSize;
 
-CmdLineReadable
-	Performance( "performance" ) ,
-	ShowResidual( "showResidual" ) ,
-	PolygonMesh( "polygonMesh" ) ,
-	NonManifold( "nonManifold" ) ,
-	ASCII( "ascii" ) ,
-	Density( "density" ) ,
-	LinearFit( "linearFit" ) ,
-	PrimalGrid( "primalGrid" ) ,
-	ExactInterpolation( "exact" ) ,
-	Colors( "colors" ) ,
-	InCore( "inCore" ) ,
-	NoDirichletErode( "noErode" ) ,
-	Gradients( "gradients" ) ,
-	GridCoordinates( "gridCoordinates" ) ,
-	Confidence( "confidence" ) ,
-	Verbose( "verbose" );
-
-CmdLineParameter< int >
-#ifndef FAST_COMPILE
-	Degree( "degree" , Reconstructor::Poisson::DefaultFEMDegree ) ,
-#endif // !FAST_COMPILE
-	Depth( "depth" , 8 ) ,
-	KernelDepth( "kernelDepth" , -1 ) ,
-	SolveDepth( "solveDepth" , -1 ) ,
-	EnvelopeDepth( "envelopeDepth" , -1 ) ,
-	FullDepth( "fullDepth" , 5 ) ,
-	BaseDepth( "baseDepth" , -1 ) ,
-	Iters( "iters" , 8 ) ,
-	BaseVCycles( "baseVCycles" , 1 ) ,
-#ifndef FAST_COMPILE
-	BType( "bType" , Reconstructor::Poisson::DefaultFEMBoundary+1 ) ,
-#endif // !FAST_COMPILE
-	MaxMemoryGB( "maxMemory" , 0 ) ,
-	ParallelType( "parallel" , 0 ) ,
-	AlignmentDir( "alignDir" , DEFAULT_DIMENSION-1 ) ,
-	ScheduleType( "schedule" , (int)ThreadPool::Schedule ) ,
-	ThreadChunkSize( "chunkSize" , (int)ThreadPool::ChunkSize );
-
-CmdLineParameter< float >
-	DataX( "data" , 32.f ) ,
-	SamplesPerNode( "samplesPerNode" , 1.5f ) ,
-	Scale( "scale" , 1.1f ) ,
-	Width( "width" , 0.f ) ,
-	CGSolverAccuracy( "cgAccuracy" , 1e-3f ) ,
-	LowDepthCutOff( "lowDepthCutOff" , 0.f ) ,
-	PointWeight( "pointWeight" );
-
-CmdLineReadable* params[] =
+// Command-line options belong to one synchronous invocation.
+class SolverInvocation
 {
+public:
+	SolverInvocation( void ) = default;
+	SolverInvocation( const SolverInvocation& ) = delete;
+	SolverInvocation& operator=( const SolverInvocation& ) = delete;
+	int Run( int argc , char* argv[] );
+
+private:
+	void ShowUsage( char* ex ) const;
+	template< class Real , unsigned int Dim , unsigned int FEMSig , typename AuxDataFactory >
+	void Execute( const AuxDataFactory &auxDataFactory ) const;
 #ifndef FAST_COMPILE
-	&Degree , &BType ,
+	template< unsigned int Dim , class Real , BoundaryType Boundary , typename AuxDataFactory >
+	void Execute( const AuxDataFactory &auxDataFactory ) const;
+	template< unsigned int Dim , class Real , typename AuxDataFactory >
+	void Execute( const AuxDataFactory &auxDataFactory ) const;
 #endif // !FAST_COMPILE
-	&In , &Depth , &Out , &Transform ,
-	&SolveDepth ,
-	&Envelope ,
-	&Width ,
-	&Scale , &Verbose , &CGSolverAccuracy ,
-	&KernelDepth , &SamplesPerNode , &Confidence , &NonManifold , &PolygonMesh , &ASCII , &ShowResidual ,
-	&EnvelopeDepth ,
-	&NoDirichletErode ,
-	&BaseDepth , &BaseVCycles ,
-	&PointWeight ,
-	&Grid ,
-	&Tree ,
-	&Density ,
-	&FullDepth ,
-	&Iters ,
-	&DataX ,
-	&Colors ,
-	&Gradients ,
-	&LinearFit ,
-	&PrimalGrid ,
-	&TempDir ,
-	&ExactInterpolation ,
-	&Performance ,
-	&MaxMemoryGB ,
-	&InCore ,
-	&ParallelType ,
-	&ScheduleType ,
-	&ThreadChunkSize ,
-	&LowDepthCutOff ,
-	&AlignmentDir ,
-	&GridCoordinates ,
-	NULL
+
+	CmdLineParameter< char* >
+		In{ "in" } ,
+		Out{ "out" } ,
+		TempDir{ "tempDir" } ,
+		Grid{ "grid" } ,
+		Tree{ "tree" } ,
+		Envelope{ "envelope" } ,
+		Transform{ "xForm" };
+
+	CmdLineReadable
+		Performance{ "performance" } ,
+		ShowResidual{ "showResidual" } ,
+		PolygonMesh{ "polygonMesh" } ,
+		NonManifold{ "nonManifold" } ,
+		ASCII{ "ascii" } ,
+		Density{ "density" } ,
+		LinearFit{ "linearFit" } ,
+		PrimalGrid{ "primalGrid" } ,
+		ExactInterpolation{ "exact" } ,
+		Colors{ "colors" } ,
+		InCore{ "inCore" } ,
+		NoDirichletErode{ "noErode" } ,
+		Gradients{ "gradients" } ,
+		GridCoordinates{ "gridCoordinates" } ,
+		Confidence{ "confidence" } ,
+		Verbose{ "verbose" };
+
+	CmdLineParameter< int >
+#ifndef FAST_COMPILE
+		Degree{ "degree" , Reconstructor::Poisson::DefaultFEMDegree } ,
+#endif // !FAST_COMPILE
+		Depth{ "depth" , 8 } ,
+		KernelDepth{ "kernelDepth" , -1 } ,
+		SolveDepth{ "solveDepth" , -1 } ,
+		EnvelopeDepth{ "envelopeDepth" , -1 } ,
+		FullDepth{ "fullDepth" , 5 } ,
+		BaseDepth{ "baseDepth" , -1 } ,
+		Iters{ "iters" , 8 } ,
+		BaseVCycles{ "baseVCycles" , 1 } ,
+#ifndef FAST_COMPILE
+		BType{ "bType" , Reconstructor::Poisson::DefaultFEMBoundary+1 } ,
+#endif // !FAST_COMPILE
+		MaxMemoryGB{ "maxMemory" , 0 } ,
+		ParallelType{ "parallel" , 0 } ,
+		AlignmentDir{ "alignDir" , DEFAULT_DIMENSION-1 } ,
+		ScheduleType{ "schedule" , DefaultSchedule } ,
+		ThreadChunkSize{ "chunkSize" , DefaultChunkSize };
+
+	CmdLineParameter< float >
+		DataX{ "data" , 32.f } ,
+		SamplesPerNode{ "samplesPerNode" , 1.5f } ,
+		Scale{ "scale" , 1.1f } ,
+		Width{ "width" , 0.f } ,
+		CGSolverAccuracy{ "cgAccuracy" , 1e-3f } ,
+		LowDepthCutOff{ "lowDepthCutOff" , 0.f } ,
+		PointWeight{ "pointWeight" };
+
+	CmdLineReadable* params[ 46 ] =
+	{
+#ifndef FAST_COMPILE
+		&Degree , &BType ,
+#endif // !FAST_COMPILE
+		&In , &Depth , &Out , &Transform ,
+		&SolveDepth ,
+		&Envelope ,
+		&Width ,
+		&Scale , &Verbose , &CGSolverAccuracy ,
+		&KernelDepth , &SamplesPerNode , &Confidence , &NonManifold , &PolygonMesh , &ASCII , &ShowResidual ,
+		&EnvelopeDepth ,
+		&NoDirichletErode ,
+		&BaseDepth , &BaseVCycles ,
+		&PointWeight ,
+		&Grid ,
+		&Tree ,
+		&Density ,
+		&FullDepth ,
+		&Iters ,
+		&DataX ,
+		&Colors ,
+		&Gradients ,
+		&LinearFit ,
+		&PrimalGrid ,
+		&TempDir ,
+		&ExactInterpolation ,
+		&Performance ,
+		&MaxMemoryGB ,
+		&InCore ,
+		&ParallelType ,
+		&ScheduleType ,
+		&ThreadChunkSize ,
+		&LowDepthCutOff ,
+		&AlignmentDir ,
+		&GridCoordinates ,
+		NULL
+	};
 };
 
-void ShowUsage(char* ex)
+void SolverInvocation::ShowUsage( char* ex ) const
 {
 	printf( "Usage: %s\n" , ex );
 	printf( "\t --%s <input points>\n" , In.name );
@@ -270,7 +294,7 @@ void WriteMesh
 }
 
 template< class Real , unsigned int Dim , unsigned int FEMSig , typename AuxDataFactory >
-void Execute( const AuxDataFactory &auxDataFactory )
+void SolverInvocation::Execute( const AuxDataFactory &auxDataFactory ) const
 {
 	static const bool HasAuxData = !std::is_same< AuxDataFactory , VertexFactory::EmptyFactory< Real > >::value;
 
@@ -562,21 +586,21 @@ void Execute( const AuxDataFactory &auxDataFactory )
 }
 
 #ifndef FAST_COMPILE
-template< unsigned int Dim , class Real , BoundaryType BType , typename AuxDataFactory >
-void Execute( const AuxDataFactory &auxDataFactory )
+template< unsigned int Dim , class Real , BoundaryType Boundary , typename AuxDataFactory >
+void SolverInvocation::Execute( const AuxDataFactory &auxDataFactory ) const
 {
 	switch( Degree.value )
 	{
-		case 1: return Execute< Real , Dim , FEMDegreeAndBType< 1 , BType >::Signature >( auxDataFactory );
-		case 2: return Execute< Real , Dim , FEMDegreeAndBType< 2 , BType >::Signature >( auxDataFactory );
-//		case 3: return Execute< Real , Dim , FEMDegreeAndBType< 3 , BType >::Signature >( auxDataFactory );
-//		case 4: return Execute< Real , Dim , FEMDegreeAndBType< 4 , BType >::Signature >( auxDataFactory );
+		case 1: return Execute< Real , Dim , FEMDegreeAndBType< 1 , Boundary >::Signature >( auxDataFactory );
+		case 2: return Execute< Real , Dim , FEMDegreeAndBType< 2 , Boundary >::Signature >( auxDataFactory );
+//		case 3: return Execute< Real , Dim , FEMDegreeAndBType< 3 , Boundary >::Signature >( auxDataFactory );
+//		case 4: return Execute< Real , Dim , FEMDegreeAndBType< 4 , Boundary >::Signature >( auxDataFactory );
 		default: MK_THROW( "Only B-Splines of degree 1 - 2 are supported" );
 	}
 }
 
 template< unsigned int Dim , class Real , typename AuxDataFactory >
-void Execute( const AuxDataFactory &auxDataFactory )
+void SolverInvocation::Execute( const AuxDataFactory &auxDataFactory ) const
 {
 	switch( BType.value )
 	{
@@ -588,9 +612,7 @@ void Execute( const AuxDataFactory &auxDataFactory )
 }
 #endif // !FAST_COMPILE
 
-} // namespace
-
-int RunPoissonRecon( int argc , char* argv[] )
+int SolverInvocation::Run( int argc , char* argv[] )
 {
 	Timer timer;
 #ifdef ARRAY_DEBUG
@@ -673,4 +695,11 @@ int RunPoissonRecon( int argc , char* argv[] )
 	}
 
 	return EXIT_SUCCESS;
+}
+
+} // namespace
+
+int RunPoissonRecon( int argc , char* argv[] )
+{
+	return SolverInvocation{}.Run( argc , argv );
 }
