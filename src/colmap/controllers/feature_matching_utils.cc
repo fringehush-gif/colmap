@@ -162,13 +162,15 @@ void FeatureMatcherWorker::MatchPair(FeatureMatcher& matcher,
   // Matchers that only use the keypoints (FlexGlue) do not require
   // descriptors, which are then neither checked nor loaded.
   const bool uses_descriptors = matching_options_.UsesDescriptors();
-  if (uses_descriptors) {
-    if (!cache_->ExistsDescriptors(data.image_id1) ||
-        !cache_->ExistsDescriptors(data.image_id2)) {
-      return;
-    }
-  } else if (!cache_->ExistsKeypoints(data.image_id1) ||
-             !cache_->ExistsKeypoints(data.image_id2)) {
+  const bool has_features = uses_descriptors
+                                ? cache_->ExistsDescriptors(data.image_id1) &&
+                                      cache_->ExistsDescriptors(data.image_id2)
+                                : cache_->ExistsKeypoints(data.image_id1) &&
+                                      cache_->ExistsKeypoints(data.image_id2);
+  if (!has_features) {
+    // Leave unprocessed pairs available for a later matching pass. Guided
+    // refinement can still retain the verification of imported matches.
+    data.skipped = !matching_options_.guided_matching;
     return;
   }
 

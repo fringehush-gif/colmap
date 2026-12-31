@@ -1018,6 +1018,9 @@ TEST(FeatureMatcherController, MatchClearsDegenerateGeometry) {
   auto& data = pair_data.data;
 
   FeatureMatchingOptions matching_options = DefaultMatchingOptions();
+  // Missing descriptors prevent guided refinement, not verification of imported
+  // matches.
+  matching_options.guided_matching = true;
   FeatureMatcherController controller(
       matching_options, LowRatioGeometryOptions(), data.cache);
   ASSERT_TRUE(controller.Setup());
@@ -1037,32 +1040,39 @@ TEST(FeatureMatcherController, MatchClearsDegenerateGeometry) {
             100);
 }
 
-TEST(FeatureMatcherController,
-     MatchSkippedPairsStoreDegenerateTwoViewGeometry) {
-  auto pair_data = CreateLowRatioPairData();
-  auto& data = pair_data.data;
-  // No descriptors and no pre-existing matches: matching is skipped.
-  data.database->ClearMatches();
+TEST(FeatureMatcherController, MatchAfterCompletingExtraction) {
+  auto data = CreateTestData(2);
+  const image_t id1 = data.image_ids[0];
+  const image_t id2 = data.image_ids[1];
+  const auto descriptors1 = data.database->ReadDescriptors(id1);
+  const auto descriptors2 = data.database->ReadDescriptors(id2);
+  for (const bool skip_verification : {false, true}) {
+    data.database->ClearMatches();
+    data.database->ClearTwoViewGeometries();
+    data.database->ClearDescriptors();
+    data.database->WriteDescriptors(id1, descriptors1);
 
-  FeatureMatchingOptions matching_options = DefaultMatchingOptions();
-  TwoViewGeometryOptions geometry_options;
-  FeatureMatcherController controller(
-      matching_options, geometry_options, data.cache);
-  ASSERT_TRUE(controller.Setup());
+    // Each invocation starts a new matching pass with a fresh feature cache.
+    const auto match = [&]() {
+      auto options = DefaultMatchingOptions();
+      options.skip_geometric_verification = skip_verification;
+      FeatureMatcherController controller(
+          options,
+          TwoViewGeometryOptions(),
+          std::make_shared<FeatureMatcherCache>(100, data.database));
+      ASSERT_TRUE(controller.Setup());
+      controller.Match({{id1, id2}});
+    };
+    match();
+    EXPECT_FALSE(data.database->ExistsMatches(id1, id2));
+    EXPECT_FALSE(data.database->ExistsTwoViewGeometry(id1, id2));
 
-  controller.Match({{pair_data.image_id1, pair_data.image_id2}});
-
-  // Skipped pairs are labeled DEGENERATE but store no payload.
-  const auto tvg = data.database->ReadTwoViewGeometry(pair_data.image_id1,
-                                                      pair_data.image_id2);
-  EXPECT_EQ(tvg.config, TwoViewGeometry::DEGENERATE);
-  EXPECT_TRUE(tvg.inlier_matches.empty());
-  EXPECT_FALSE(tvg.F.has_value());
-  EXPECT_FALSE(tvg.H.has_value());
-  EXPECT_FALSE(tvg.E.has_value());
-  EXPECT_TRUE(
-      data.database->ReadMatches(pair_data.image_id1, pair_data.image_id2)
-          .empty());
+    data.database->WriteDescriptors(id2, descriptors2);
+    match();
+    EXPECT_FALSE(data.database->ReadMatches(id1, id2).empty());
+    EXPECT_EQ(data.database->ExistsTwoViewGeometry(id1, id2),
+              !skip_verification);
+  }
 }
 
 TEST(GeometricVerifierController,

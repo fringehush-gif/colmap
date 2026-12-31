@@ -27,7 +27,7 @@ struct FeatureMatcherData {
   // through the remaining workers untouched, and
   // FeatureMatcherController::Match rethrows it.
   std::exception_ptr error;
-  // Whether a worker stopped (e.g., by a signal) before processing the pair.
+  // Whether matching was skipped due to missing input or a stopped worker.
   // Skipped jobs also pass through the remaining workers, because the
   // controller waits for the output of every job, but they are not stored.
   bool skipped = false;
@@ -72,7 +72,7 @@ class FeatureMatcherWorker : public Thread {
 
   void Run() override;
 
-  // Matches the pair (unless it has no descriptors) and stores the result in
+  // Matches the pair if the required features exist and stores the result in
   // the data. Throws on errors, e.g., if the matcher cannot read an image.
   void MatchPair(FeatureMatcher& matcher, FeatureMatcherData& data);
 
