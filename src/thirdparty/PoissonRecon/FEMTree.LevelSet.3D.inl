@@ -2136,6 +2136,23 @@ public:
 			}
 		};
 
+		// Avoid launching two tasks when all three maps have no pending updates.
+		auto finalizeKeys = []( auto &values , auto &scratch )
+		{
+			auto hasEntries = []( const auto &lists )
+			{
+				for( const auto &list : lists ) if( !list.empty() ) return true;
+				return false;
+			};
+			if( !hasEntries( scratch.vKeyValues ) && !hasEntries( scratch.eKeyValues ) && !hasEntries( scratch.fKeyValues ) ) return;
+			ThreadPool::ParallelSections
+			(
+				[&](){ values.setFromScratch( scratch.vKeyValues ); } ,
+				[&](){ values.setFromScratch( scratch.eKeyValues ); } ,
+				[&](){ values.setFromScratch( scratch.fKeyValues ); }
+			);
+		};
+
 		auto FinalizeSlice = [&]( unsigned int sliceAtMaxDepth )
 		{
 
@@ -2147,12 +2164,7 @@ public:
 				{
 					if( d<=tree._maxDepth )
 					{
-						ThreadPool::ParallelSections
-						(
-							[ &slabValues , d , o ]( void ){ slabValues[d].sliceValues(o).setFromScratch( slabValues[d].sliceScratch(o).vKeyValues ); } ,
-							[ &slabValues , d , o ]( void ){ slabValues[d].sliceValues(o).setFromScratch( slabValues[d].sliceScratch(o).eKeyValues ); } ,
-							[ &slabValues , d , o ]( void ){ slabValues[d].sliceValues(o).setFromScratch( slabValues[d].sliceScratch(o).fKeyValues ); }
-						);
+						finalizeKeys( slabValues[d].sliceValues(o) , slabValues[d].sliceScratch(o) );
 					}
 					if( o&1 ) break;
 				}
@@ -2167,12 +2179,7 @@ public:
 			{
 				if( d<=tree._maxDepth )
 				{
-					ThreadPool::ParallelSections
-					(
-						[ &slabValues , d , o ]( void ){ slabValues[d].xSliceValues(o).setFromScratch( slabValues[d].xSliceScratch(o).vKeyValues ); } ,
-						[ &slabValues , d , o ]( void ){ slabValues[d].xSliceValues(o).setFromScratch( slabValues[d].xSliceScratch(o).eKeyValues ); } ,
-						[ &slabValues , d , o ]( void ){ slabValues[d].xSliceValues(o).setFromScratch( slabValues[d].xSliceScratch(o).fKeyValues ); }
-					);
+					finalizeKeys( slabValues[d].xSliceValues(o) , slabValues[d].xSliceScratch(o) );
 				}
 				if( !(o&1) && !boundary ) break;
 			}
