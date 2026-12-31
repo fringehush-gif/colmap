@@ -488,7 +488,10 @@ int Execute( AuxDataFactories ... auxDataFactories )
 					for( unsigned int k=0 ; k<poly.size() ; k++ )
 					{
 						Index v1 = poly[k] , v2 = poly[ (k+1)%poly.size() ];
-						if( v1<firstVertex || v2<firstVertex ) continue;
+						// New crossings are appended. Reused original endpoints can also
+						// lie on the trim boundary.
+						if( ( v1<firstVertex && vertices[v1].template get<1>()!=Trim.value )
+						 || ( v2<firstVertex && vertices[v2].template get<1>()!=Trim.value ) ) continue;
 						HalfEdgeKey< Index > eKey = HalfEdgeKey< Index >(v1,v2);
 						componentHalfEdges.insert( eKey );
 					}
@@ -539,7 +542,7 @@ int Execute( AuxDataFactories ... auxDataFactories )
 
 			return true;
 		};
-		// SplitPolygon appends the vertices shared by both sides of the cut.
+		// Opposite sides can share only edges on the trim boundary.
 		// Edges within one side already belong to a single connected component.
 		if( !MergeComponents( originalVertexCount ) ) MergeComponents( 0 );
 
