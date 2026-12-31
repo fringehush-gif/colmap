@@ -6,6 +6,8 @@
 #include "colmap/scene/database_sqlite.h"
 #include "colmap/scene/synthetic.h"
 
+#include <array>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -297,6 +299,61 @@ TEST(IncrementalTriangulator, MergeAllTracks) {
       triangulator.MergeAllTracks(IncrementalTriangulator::Options());
   EXPECT_EQ(num_merged, 2 * reconstruction.NumRegImages());
   EXPECT_EQ(reconstruction.NumPoints3D(), synthetic_options.num_points3D);
+}
+
+TEST(IncrementalTriangulator, RetriangulateDivergingRays) {
+  // The first two cases displace the third ray by 77px around x = 450.
+  // Only the second produces a track with net positive parallax.
+  struct Case {
+    double focal;
+    std::array<double, 3> centers;
+    std::array<double, 3> pixels;
+    size_t added;
+    bool complete_first = false;
+  };
+  for (const Case& test :
+       {Case{1000, {-0.3, 0, 0.5}, {530, 500, 527}, 0},
+        Case{1000, {-0.3, 0, 0.5}, {530, 500, 373}, 1},
+        // An old inconsistent ray must not veto an exact new observation.
+        Case{100, {0, 0.3, 0}, {500, 500.5, 500}, 1},
+        // Completion misses 4.5px, while ordinary continuation allows 1.72deg.
+        Case{150, {0, 0.27, 0.2}, {500, 499.85, 501.5}, 1, true}}) {
+    Reconstruction reconstruction;
+    reconstruction.AddCameraWithTrivialRig(Camera::CreateFromModelId(
+        1, CameraModelId::kPinhole, test.focal, 1000, 1000));
+    auto graph = std::make_shared<CorrespondenceGraph>();
+    const auto add_image = [&](image_t id, double center, double pixel) {
+      Image image;
+      image.SetImageId(id);
+      image.SetCameraId(1);
+      image.SetName(std::to_string(id));
+      image.SetPoints2D(std::vector<Eigen::Vector2d>{{pixel, 500}});
+      reconstruction.AddImageWithTrivialFrame(
+          image, Rigid3d(Eigen::Quaterniond::Identity(), {-center, 0, 0}));
+      graph->AddImage(id, 1);
+    };
+    for (image_t i = 0; i < 3; ++i) {
+      add_image(i + 1, test.centers[i], test.pixels[i]);
+    }
+    TwoViewGeometry geometry;
+    geometry.inlier_matches.emplace_back(0, 0);
+    graph->AddTwoViewGeometry(1, 2, geometry);
+    graph->AddTwoViewGeometry(1, 3, geometry);
+    graph->Finalize();
+    Track track;
+    track.AddElement(1, 0);
+    track.AddElement(2, 0);
+    const auto id = reconstruction.AddPoint3D({0, 0, 10}, track);
+
+    IncrementalTriangulator triangulator(graph, reconstruction);
+    if (test.complete_first) {
+      EXPECT_EQ(triangulator.CompleteAllTracks({}), 0);
+    }
+    const size_t added = test.added;
+    EXPECT_EQ(triangulator.Retriangulate({}), added);
+    EXPECT_EQ(reconstruction.Point3D(id).track.Length(), 2 + added);
+    EXPECT_EQ(reconstruction.Image(3).Point2D(0).HasPoint3D(), added == 1);
+  }
 }
 
 TEST(IncrementalTriangulator, Retriangulate) {
