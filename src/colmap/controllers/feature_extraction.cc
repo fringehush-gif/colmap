@@ -566,10 +566,18 @@ class FeatureExtractorController : public Thread {
 
     try {
       for (auto& extractor : extractors_) {
+        extractor->AddCallback(Thread::FINISHED_CALLBACK, [&]() {
+          extractor_queue_->Stop();
+          extractor_queue_->Clear();
+        });
         extractor->Start();
       }
       extractors_started = true;
 
+      writer_->AddCallback(Thread::FINISHED_CALLBACK, [&]() {
+        writer_queue_->Stop();
+        writer_queue_->Clear();
+      });
       writer_->Start();
       writer_started = true;
 
