@@ -424,29 +424,42 @@ TEST(GlobalPipeline, MultiComponentsStopAfterFirstComponent) {
   synthetic_dataset_options.two_view_geometry_has_relative_pose = true;
   SynthesizeDataset(
       synthetic_dataset_options, &gt_reconstruction, database.get());
+  // Make final filtering observable even when the point IDs survive.
+  SyntheticNoiseOptions noise;
+  noise.point2D_stddev = 6.0;
+  SynthesizeNoise(noise, &gt_reconstruction, database.get());
 
   const std::vector<FlatHashSet<image_t>> expected_components =
       GroupImageIdsByRig(gt_reconstruction);
   DisconnectDatabaseComponents(expected_components, *database);
 
-  auto reconstruction_manager = std::make_shared<ReconstructionManager>();
-  GlobalPipelineOptions options;
-  GlobalPipeline mapper(std::move(options), database, reconstruction_manager);
+  // Stop after positioning or after the first bundle adjustment iteration.
+  for (const int stop_after : {1, 2}) {
+    auto reconstruction_manager = std::make_shared<ReconstructionManager>();
+    GlobalPipelineOptions options;
+    GlobalPipeline mapper(std::move(options), database, reconstruction_manager);
+    int num_updates = 0;
+    FlatHashSet<point3D_t> point_ids;
+    size_t num_observations = 0;
+    mapper.AddCallback(GlobalPipeline::MODEL_UPDATE_CALLBACK, [&]() {
+      ASSERT_EQ(reconstruction_manager->Size(), 1);
+      const auto reconstruction = reconstruction_manager->Get(0);
+      EXPECT_GT(reconstruction->NumRegFrames(), 0);
+      if (++num_updates == stop_after) {
+        point_ids = reconstruction->Point3DIds();
+        num_observations = reconstruction->ComputeNumObservations();
+      }
+    });
+    mapper.SetCheckIfStoppedFunc([&]() { return num_updates >= stop_after; });
+    mapper.Run();
 
-  bool stop_requested = false;
-  bool callback_saw_in_progress_reconstruction = false;
-  mapper.AddCallback(GlobalPipeline::MODEL_UPDATE_CALLBACK, [&]() {
-    callback_saw_in_progress_reconstruction =
-        reconstruction_manager->Size() == 1 &&
-        reconstruction_manager->Get(0)->NumRegFrames() > 0;
-    stop_requested = true;
-  });
-  mapper.SetCheckIfStoppedFunc([&]() { return stop_requested; });
-  mapper.Run();
-
-  EXPECT_TRUE(callback_saw_in_progress_reconstruction);
-  EXPECT_TRUE(stop_requested);
-  EXPECT_EQ(reconstruction_manager->Size(), 1);
+    EXPECT_EQ(num_updates, stop_after);
+    ASSERT_EQ(reconstruction_manager->Size(), 1);
+    EXPECT_FALSE(point_ids.empty());
+    EXPECT_EQ(reconstruction_manager->Get(0)->Point3DIds(), point_ids);
+    EXPECT_EQ(reconstruction_manager->Get(0)->ComputeNumObservations(),
+              num_observations);
+  }
 }
 
 // Components that cannot meet min_model_size are discarded before invoking

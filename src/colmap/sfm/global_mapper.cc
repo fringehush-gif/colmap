@@ -446,7 +446,7 @@ bool GlobalMapper::IterativeBundleAdjustment(
     if (on_progress) {
       reconstruction_->UpdatePoint3DErrors();
       if (on_progress()) {
-        break;
+        return true;
       }
     }
 
@@ -629,14 +629,26 @@ bool GlobalMapper::Solve(const GlobalMapperOptions& options,
     LOG_HEADING1("Running iterative bundle adjustment");
     Timer run_timer;
     run_timer.Start();
+    // A requested stop keeps the current result and is not a solver failure.
+    bool stopped = false;
+    std::function<bool()> on_ba_progress;
+    if (on_progress) {
+      on_ba_progress = [&]() {
+        stopped = on_progress();
+        return stopped;
+      };
+    }
     if (!IterativeBundleAdjustment(options.BundleAdjustment(),
                                    options.max_normalized_reproj_error,
                                    options.min_tri_angle_deg,
                                    options.ba_num_iterations,
                                    options.ba_skip_fixed_rotation_stage,
                                    options.ba_skip_joint_optimization_stage,
-                                   on_progress)) {
+                                   on_ba_progress)) {
       return false;
+    }
+    if (stopped) {
+      return true;
     }
     LOG(INFO) << "Iterative bundle adjustment done in "
               << run_timer.ElapsedSeconds() << " seconds";
