@@ -49,11 +49,18 @@ using namespace PoissonRecon;
 namespace {
 
 // Command-line options belong to one synchronous invocation.
-struct Parameters
+class TrimmerInvocation
 {
-	Parameters( void ) = default;
-	Parameters( const Parameters& ) = delete;
-	Parameters& operator=( const Parameters& ) = delete;
+public:
+	TrimmerInvocation( void ) = default;
+	TrimmerInvocation( const TrimmerInvocation& ) = delete;
+	TrimmerInvocation& operator=( const TrimmerInvocation& ) = delete;
+	int Run( int argc , char* argv[] );
+
+private:
+	void ShowUsage( char* ex ) const;
+	template< typename Real , unsigned int Dim , typename Index , typename ... AuxDataFactories >
+	int Execute( AuxDataFactories ... auxDataFactories ) const;
 
 	CmdLineParameter< char* >
 		In{ "in" } ,
@@ -77,19 +84,19 @@ struct Parameters
 	};
 };
 
-void ShowUsage( const Parameters &options , char* ex )
+void TrimmerInvocation::ShowUsage( char* ex ) const
 {
 	printf( "Usage: %s\n" , ex );
-	printf( "\t --%s <input polygon mesh>\n" , options.In.name );
-	printf( "\t --%s <trimming value>\n" , options.Trim.name );
-	printf( "\t[--%s <ouput polygon mesh>]\n" , options.Out.name );
-	printf( "\t[--%s <relative area of islands>=%f]\n" , options.IslandAreaRatio.name , options.IslandAreaRatio.value );
-	printf( "\t[--%s]\n" , options.RemoveIslands.name );
-	printf( "\t[--%s]\n" , options.Debug.name );
-	printf( "\t[--%s]\n" , options.PolygonMesh.name );
-	printf( "\t[--%s]\n" , options.Long.name );
-	printf( "\t[--%s]\n" , options.ASCII.name );
-	printf( "\t[--%s]\n" , options.Verbose.name );
+	printf( "\t --%s <input polygon mesh>\n" , In.name );
+	printf( "\t --%s <trimming value>\n" , Trim.name );
+	printf( "\t[--%s <ouput polygon mesh>]\n" , Out.name );
+	printf( "\t[--%s <relative area of islands>=%f]\n" , IslandAreaRatio.name , IslandAreaRatio.value );
+	printf( "\t[--%s]\n" , RemoveIslands.name );
+	printf( "\t[--%s]\n" , Debug.name );
+	printf( "\t[--%s]\n" , PolygonMesh.name );
+	printf( "\t[--%s]\n" , Long.name );
+	printf( "\t[--%s]\n" , ASCII.name );
+	printf( "\t[--%s]\n" , Verbose.name );
 }
 
 template< typename Index >
@@ -403,7 +410,7 @@ void SetConnectedComponents( const std::vector< std::vector< Index > >& polygons
 }
 
 template< typename Real , unsigned int Dim , typename Index , typename ... AuxDataFactories >
-int Execute( const Parameters &options , AuxDataFactories ... auxDataFactories )
+int TrimmerInvocation::Execute( AuxDataFactories ... auxDataFactories ) const
 {
 	typedef VertexFactory::Factory< Real , typename VertexFactory::PositionFactory< Real , Dim > , typename VertexFactory::ValueFactory< Real > , AuxDataFactories ... > Factory;
 	typedef typename Factory::VertexType Vertex;
@@ -417,7 +424,7 @@ int Execute( const Parameters &options , AuxDataFactories ... auxDataFactories )
 
 	int ft;
 	std::vector< std::string > comments;
-	PLY::ReadPolygons< Factory , Index >( options.In.value , factory , vertices , polygons , ft , comments );
+	PLY::ReadPolygons< Factory , Index >( In.value , factory , vertices , polygons , ft , comments );
 
 	min = max = vertices[0].template get<1>();
 	for( size_t i=0 ; i<vertices.size() ; i++ ) min = std::min< Real >( min , vertices[i].template get<1>() ) , max = std::max< Real >( max , vertices[i].template get<1>() );
@@ -426,7 +433,7 @@ int Execute( const Parameters &options , AuxDataFactories ... auxDataFactories )
 	std::vector< std::vector< Index > > ltPolygons , gtPolygons;
 	std::vector< bool > ltFlags , gtFlags;
 
-	if( options.Verbose.set )
+	if( Verbose.set )
 	{
 		std::cout << "*********************************************" << std::endl;
 		std::cout << "*********************************************" << std::endl;
@@ -435,22 +442,22 @@ int Execute( const Parameters &options , AuxDataFactories ... auxDataFactories )
 		std::cout << "*********************************************" << std::endl;
 	}
 	char str[1024];
-	for( int i=0 ; options.params[i] ; i++ )
-		if( options.params[i]->set )
+	for( int i=0 ; params[i] ; i++ )
+		if( params[i]->set )
 		{
-			options.params[i]->writeValue( str );
-			if( options.Verbose.set )
+			params[i]->writeValue( str );
+			if( Verbose.set )
 			{
-				if( strlen( str ) ) std::cout << "\t--" << options.params[i]->name << " " << str << std::endl;
-				else                std::cout << "\t--" << options.params[i]->name << std::endl;
+				if( strlen( str ) ) std::cout << "\t--" << params[i]->name << " " << str << std::endl;
+				else                std::cout << "\t--" << params[i]->name << std::endl;
 			}
 		}
-	if( options.Verbose.set ) printf( "Value Range: [%f,%f]\n" , min , max );
+	if( Verbose.set ) printf( "Value Range: [%f,%f]\n" , min , max );
 
 	double t=Time();
-	for( size_t i=0 ; i<polygons.size() ; i++ ) SplitPolygon( polygons[i] , vertices , &ltPolygons , &gtPolygons , &ltFlags , &gtFlags , vertexTable , options.Trim.value );
+	for( size_t i=0 ; i<polygons.size() ; i++ ) SplitPolygon( polygons[i] , vertices , &ltPolygons , &gtPolygons , &ltFlags , &gtFlags , vertexTable , Trim.value );
 
-	if( options.IslandAreaRatio.value>0 )
+	if( IslandAreaRatio.value>0 )
 	{
 		std::vector< std::vector< Index > > _polygons , _components;
 		size_t gtComponentStart;
@@ -517,7 +524,7 @@ int Execute( const Parameters &options , AuxDataFactories ... auxDataFactories )
 			nodes[ iter->key1 ].neighbors.push_back( &nodes[ iter->key2 ] );
 			nodes[ iter->key2 ].neighbors.push_back( &nodes[ iter->key1 ] );
 		}
-		if( options.Debug.set ) ComponentGraph< Index >::SanityCheck( nodes.size() , [&]( size_t i ){ return &nodes[i]; } );
+		if( Debug.set ) ComponentGraph< Index >::SanityCheck( nodes.size() , [&]( size_t i ){ return &nodes[i]; } );
 
 		auto ComponentCount = [&]( void )
 		{
@@ -535,25 +542,25 @@ int Execute( const Parameters &options , AuxDataFactories ... auxDataFactories )
 			done = true;
 			unsigned int idx = -1;
 			for( unsigned int i=0 ; i<nodes.size() ; i++ ) if( nodes[i].polygonIndices.size() && nodes[i].neighbors.size() ) if( idx==-1 || nodes[i].area<nodes[idx].area ) idx = i;
-			if( idx!=-1 && nodes[idx].area<area*options.IslandAreaRatio.value )
+			if( idx!=-1 && nodes[idx].area<area*IslandAreaRatio.value )
 			{
 				nodes[idx].merge();
 				done = false;
-				if( options.Debug.set ) ComponentGraph< Index >::SanityCheck( nodes.size() , [&]( size_t i ){ return &nodes[i]; } );
+				if( Debug.set ) ComponentGraph< Index >::SanityCheck( nodes.size() , [&]( size_t i ){ return &nodes[i]; } );
 			}
 		}
 
 		ltPolygons.clear() , gtPolygons.clear();
 
 		for( unsigned int i=0 ; i<gtComponentStart ; i++ )
-			if( !nodes[i].neighbors.size() && nodes[i].area<area*options.IslandAreaRatio.value && options.RemoveIslands.set ) ; // small island
+			if( !nodes[i].neighbors.size() && nodes[i].area<area*IslandAreaRatio.value && RemoveIslands.set ) ; // small island
 			else for( auto iter=nodes[i].polygonIndices.begin() ; iter!=nodes[i].polygonIndices.end() ; iter++ ) ltPolygons.push_back( _polygons[ *iter ] );
 		for( unsigned int i=(unsigned int)gtComponentStart ; i<nodes.size() ; i++ )
-			if( !nodes[i].neighbors.size() && nodes[i].area<area*options.IslandAreaRatio.value && options.RemoveIslands.set ) ; // small island
+			if( !nodes[i].neighbors.size() && nodes[i].area<area*IslandAreaRatio.value && RemoveIslands.set ) ; // small island
 			else for( auto iter=nodes[i].polygonIndices.begin() ; iter!=nodes[i].polygonIndices.end() ; iter++ ) gtPolygons.push_back( _polygons[ *iter ] );
 	}
 
-	if( !options.PolygonMesh.set )
+	if( !PolygonMesh.set )
 	{
 		{
 			std::vector< std::vector< Index > > polys = ltPolygons;
@@ -568,21 +575,18 @@ int Execute( const Parameters &options , AuxDataFactories ... auxDataFactories )
 	RemoveHangingVertices( vertices , gtPolygons );
 	char comment[1024];
 	sprintf( comment , "#Trimmed In: %9.1f (s)" , Time()-t );
-	if( options.Out.set ) PLY::WritePolygons( options.Out.value , factory , vertices , gtPolygons , options.ASCII.set ? PLY_ASCII : ft , comments );
+	if( Out.set ) PLY::WritePolygons( Out.value , factory , vertices , gtPolygons , ASCII.set ? PLY_ASCII : ft , comments );
 
 	return EXIT_SUCCESS;
 }
 
-}  // namespace
-
-int RunSurfaceTrimmer( int argc , char* argv[] )
+int TrimmerInvocation::Run( int argc , char* argv[] )
 {
-	Parameters options;
-	CmdLineParse( argc-1 , &argv[1] , options.params );
+	CmdLineParse( argc-1 , &argv[1] , params );
 
-	if( !options.In.set || !options.Trim.set )
+	if( !In.set || !Trim.set )
 	{
-		ShowUsage( options , argv[0] );
+		ShowUsage( argv[0] );
 		return EXIT_FAILURE;
 	}
 	typedef float Real;
@@ -592,17 +596,24 @@ int RunSurfaceTrimmer( int argc , char* argv[] )
 	bool *readFlags = new bool[ factory.plyReadNum() ];
 	std::vector< PlyProperty > unprocessedProperties;
 	size_t vNum;
-	PLY::ReadVertexHeader( options.In.value , factory , readFlags , unprocessedProperties , vNum );
+	PLY::ReadVertexHeader( In.value , factory , readFlags , unprocessedProperties , vNum );
 	if( vNum>std::numeric_limits< int >::max() )
 	{
-		if( !options.Long.set ) MK_WARN( "Number of vertices not supported by 32-bit indexing. Switching to 64-bit indexing" );
-		options.Long.set = true;
+		if( !Long.set ) MK_WARN( "Number of vertices not supported by 32-bit indexing. Switching to 64-bit indexing" );
+		Long.set = true;
 	}
 	if( !factory.template plyValidReadProperties<0>( readFlags ) ) MK_THROW( "Ply file does not contain positions" );
 	if( !factory.template plyValidReadProperties<1>( readFlags ) ) MK_THROW( "Ply file does not contain values" );
 	delete[] readFlags;
 
-	if( options.Long.set ) return Execute< Real , Dim , long long >( options , VertexFactory::DynamicFactory< Real >( unprocessedProperties ) );
-	else                   return Execute< Real , Dim , int       >( options , VertexFactory::DynamicFactory< Real >( unprocessedProperties ) );
+	if( Long.set ) return Execute< Real , Dim , long long >( VertexFactory::DynamicFactory< Real >( unprocessedProperties ) );
+	else           return Execute< Real , Dim , int       >( VertexFactory::DynamicFactory< Real >( unprocessedProperties ) );
 
+}
+
+}  // namespace
+
+int RunSurfaceTrimmer( int argc , char* argv[] )
+{
+	return TrimmerInvocation{}.Run( argc , argv );
 }
