@@ -1872,11 +1872,13 @@ void PatchMatchCuda::Run() {
 }
 
 DepthMap PatchMatchCuda::GetDepthMap() const {
+  THROW_CHECK(sel_prob_map_ != nullptr);
   return DepthMap(
       depth_map_->CopyToMat(), options_.depth_min, options_.depth_max);
 }
 
 NormalMap PatchMatchCuda::GetNormalMap() const {
+  THROW_CHECK(sel_prob_map_ != nullptr);
   return NormalMap(normal_map_->CopyToMat());
 }
 
@@ -1886,6 +1888,7 @@ Mat<float> PatchMatchCuda::GetSelProbMap() const {
 }
 
 std::vector<int> PatchMatchCuda::GetConsistentImageIdxs() const {
+  THROW_CHECK(sel_prob_map_ != nullptr);
   const Mat<uint8_t> mask = consistency_mask_->CopyToMat();
   std::vector<int> consistent_image_idxs;
   std::vector<int> pixel_consistent_image_idxs;
