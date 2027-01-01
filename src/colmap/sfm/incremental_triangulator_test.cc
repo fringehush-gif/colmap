@@ -157,41 +157,49 @@ TEST(IncrementalTriangulator, TriangulateImage) {
             synthetic_options.num_points3D * reconstruction.NumRegImages());
 }
 
-void CheckOverlappingTracks(int num_points, bool partial_overlap) {
+enum class Overlap { FULL, PARTIAL, FAILED_ESTIMATE };
+
+void CheckOverlappingTracks(int num_points, Overlap overlap, point2D_t first) {
+  const point2D_t second = first + 1;
+  const bool failed = overlap == Overlap::FAILED_ESTIMATE;
   auto database = Database::Open(kInMemorySqliteDatabasePath);
   Reconstruction serial;
   SyntheticDatasetOptions synthetic;
   synthetic.num_rigs = 1;
-  synthetic.num_frames_per_rig = 4;
+  synthetic.num_frames_per_rig = failed ? 3 : 4;
   synthetic.num_points3D = num_points;
   synthetic.num_points2D_without_point3D = 0;
   SynthesizeDataset(synthetic, &serial, database.get());
 
-  // The second feature shares either all three matches or just two.
-  // Leave one match free in the partial case to create a new two-view track.
+  // Share all matches for continuation or leave one match free. In the
+  // failure case, the offset exceeds the creation tolerance but still fits
+  // the first track under the looser continuation tolerance.
   const image_t ref_id = serial.RegImageIds().front();
   auto& image = serial.Image(ref_id);
-  if (!partial_overlap) {
-    image.Point2D(1).xy = image.Point2D(0).xy;
+  if (failed) {
+    image.Point2D(second).xy =
+        image.Point2D(first).xy + Eigen::Vector2d(0.5, 0.3);
+  } else if (overlap == Overlap::FULL) {
+    image.Point2D(second).xy = image.Point2D(first).xy;
   }
-  int shared = 0;
+  int other_view = 0;
   for (const image_t id : serial.RegImageIds()) {
     if (id == ref_id) {
       continue;
     }
-    if (partial_overlap && shared++ == 1) {
+    if (overlap != Overlap::FULL && other_view++ == 1) {
       continue;
     }
     auto geometry = database->ReadTwoViewGeometry(ref_id, id);
     point2D_t shared_idx = kInvalidPoint2DIdx;
     for (const auto& match : geometry.inlier_matches) {
-      if (match.point2D_idx1 == 0) {
+      if (match.point2D_idx1 == first) {
         shared_idx = match.point2D_idx2;
       }
     }
     ASSERT_NE(shared_idx, kInvalidPoint2DIdx);
     for (auto& match : geometry.inlier_matches) {
-      if (match.point2D_idx1 == 1) {
+      if (match.point2D_idx1 == second) {
         match.point2D_idx2 = shared_idx;
       }
     }
@@ -204,19 +212,28 @@ void CheckOverlappingTracks(int num_points, bool partial_overlap) {
   IncrementalTriangulator a(cache->CorrespondenceGraph(), serial);
   IncrementalTriangulator b(cache->CorrespondenceGraph(), parallel);
   IncrementalTriangulator::Options options;
-  options.ignore_two_view_tracks = !partial_overlap;
+  options.ignore_two_view_tracks = overlap != Overlap::PARTIAL;
+  if (failed) {
+    options.create_max_angle_error = 0.001;
+  }
   options.random_seed = 0;
   options.num_threads = 1;
   const size_t num_tris = a.TriangulateImage(options, ref_id);
   options.num_threads = 4;
   EXPECT_EQ(b.TriangulateImage(options, ref_id), num_tris);
-  ASSERT_TRUE(image.Point2D(0).HasPoint3D());
-  ASSERT_TRUE(image.Point2D(1).HasPoint3D());
-  if (partial_overlap) {
-    EXPECT_NE(image.Point2D(0).point3D_id, image.Point2D(1).point3D_id);
-    EXPECT_EQ(serial.Point3D(image.Point2D(1).point3D_id).track.Length(), 2);
+  ASSERT_TRUE(image.Point2D(first).HasPoint3D());
+  ASSERT_TRUE(image.Point2D(second).HasPoint3D());
+  const point3D_t first_id = image.Point2D(first).point3D_id;
+  const point3D_t second_id = image.Point2D(second).point3D_id;
+  if (overlap == Overlap::PARTIAL) {
+    EXPECT_NE(first_id, second_id);
+    EXPECT_EQ(serial.Point3D(second_id).track.Length(), 2);
   } else {
-    EXPECT_EQ(image.Point2D(0).point3D_id, image.Point2D(1).point3D_id);
+    EXPECT_EQ(first_id, second_id);
+  }
+  for (const point2D_t idx : {first, second}) {
+    EXPECT_EQ(image.Point2D(idx).point3D_id,
+              parallel.Image(ref_id).Point2D(idx).point3D_id);
   }
   EXPECT_EQ(a.GetModifiedPoints3D(), b.GetModifiedPoints3D());
   ASSERT_EQ(serial.NumPoints3D(), parallel.NumPoints3D());
@@ -228,11 +245,13 @@ void CheckOverlappingTracks(int num_points, bool partial_overlap) {
 }
 
 TEST(IncrementalTriangulator, ParallelTriangulationPreservesOverlappingTracks) {
-  CheckOverlappingTracks(550, /*partial_overlap=*/false);
+  CheckOverlappingTracks(550, Overlap::FULL, 0);
   for (const int count : {15, 16, 512, 513}) {
     SCOPED_TRACE(count);
-    CheckOverlappingTracks(count, /*partial_overlap=*/true);
+    CheckOverlappingTracks(count, Overlap::PARTIAL, 0);
   }
+  CheckOverlappingTracks(513, Overlap::PARTIAL, 511);
+  CheckOverlappingTracks(32, Overlap::FAILED_ESTIMATE, 0);
 }
 
 TEST(IncrementalTriangulator, CompleteImage) {
