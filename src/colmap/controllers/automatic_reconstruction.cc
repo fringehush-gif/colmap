@@ -204,10 +204,7 @@ AutomaticReconstructionController::AutomaticReconstructionController(
   if (option_manager_.bundle_adjustment->cunls) {
     option_manager_.bundle_adjustment->cunls->gpu_index = options_.gpu_index;
   }
-  if (option_manager_.global_mapper->mapper.bundle_adjustment.cunls) {
-    option_manager_.global_mapper->mapper.bundle_adjustment.cunls->gpu_index =
-        options_.gpu_index;
-  }
+  option_manager_.global_mapper->mapper.ba_gpu_index = options_.gpu_index;
 }
 
 bool AutomaticReconstructionController::RequiresOpenGL() const {

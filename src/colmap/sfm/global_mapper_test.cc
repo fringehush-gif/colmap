@@ -199,6 +199,16 @@ TEST(GlobalMapper, WithGivenPoseGraph) {
             gt_reconstruction.NumRegImages() - 1);
 }
 
+TEST(GlobalMapperOptions, BaGpuIndexPropagatesToCuNLS) {
+  GlobalMapperOptions options;
+  options.bundle_adjustment.cunls->gpu_index = "7";
+  for (const std::string gpu_index : {"-1", "0", "1"}) {
+    options.ba_gpu_index = gpu_index;
+    EXPECT_EQ(options.BundleAdjustment().cunls->gpu_index, gpu_index);
+    EXPECT_EQ(options.bundle_adjustment.cunls->gpu_index, "7");
+  }
+}
+
 TEST(GlobalMapperOptions, RefineSensorFromRigPropagatesToSubOptions) {
   GlobalMapperOptions options;
   options.refine_sensor_from_rig = false;
