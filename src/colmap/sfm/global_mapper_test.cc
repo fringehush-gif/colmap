@@ -303,6 +303,25 @@ TEST(GlobalMapper, KeypointScalesWireIntoBAAndRetriangulation) {
     options.bundle_adjustment.refine_rig_from_world = false;
     options.random_seed = 0;
 
+    // At a stop, retain the observation even when the final filter
+    // would remove it at unit keypoint scale.
+    {
+      auto stopped = std::make_shared<Reconstruction>(gt_reconstruction);
+      GlobalMapper stop_mapper(cache);
+      stop_mapper.BeginReconstruction(stopped);
+      EXPECT_TRUE(stop_mapper.IterativeBundleAdjustment(
+          options.BundleAdjustment(),
+          options.max_reproj_error,
+          /*min_tri_angle_deg=*/0.0,
+          /*num_iterations=*/1,
+          /*skip_fixed_rotation_stage=*/true,
+          /*skip_joint_optimization_stage=*/false,
+          []() { return true; }));
+      EXPECT_TRUE(stopped->Image(target_el.image_id)
+                      .Point2D(target_el.point2D_idx)
+                      .HasPoint3D());
+    }
+
     EXPECT_TRUE(
         mapper.IterativeBundleAdjustment(options.BundleAdjustment(),
                                          options.max_reproj_error,

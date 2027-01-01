@@ -427,7 +427,7 @@ bool GlobalMapper::IterativeBundleAdjustment(
     if (on_progress) {
       reconstruction_->UpdatePoint3DErrors();
       if (on_progress()) {
-        break;
+        return true;
       }
     }
 
