@@ -167,6 +167,10 @@ void CheckOverlappingTracks(int num_points, Overlap overlap, point2D_t first) {
   SyntheticDatasetOptions synthetic;
   synthetic.num_rigs = 1;
   synthetic.num_frames_per_rig = failed ? 3 : 4;
+  if (failed) {
+    synthetic.camera_model_id = CameraModelId::kSimplePinhole;
+    synthetic.camera_params = {1280, 512, 384};
+  }
   synthetic.num_points3D = num_points;
   synthetic.num_points2D_without_point3D = 0;
   SynthesizeDataset(synthetic, &serial, database.get());
@@ -177,8 +181,23 @@ void CheckOverlappingTracks(int num_points, Overlap overlap, point2D_t first) {
   const image_t ref_id = serial.RegImageIds().front();
   auto& image = serial.Image(ref_id);
   if (failed) {
-    image.Point2D(second).xy =
-        image.Point2D(first).xy + Eigen::Vector2d(0.5, 0.3);
+    // Use parallel cameras with a horizontal baseline. The first track has
+    // equal rows. The second mixes its displaced reference, one shared row
+    // and a different displaced row, so no pair fits the creation tolerance.
+    int view = 0;
+    for (const image_t id : serial.RegImageIds()) {
+      auto& current = serial.Image(id);
+      current.FramePtr()->SetRigFromWorld(
+          Rigid3d(Eigen::Quaterniond::Identity(), Eigen::Vector3d(view, 0, 5)));
+      for (point2D_t i = 0; i < current.NumPoints2D(); ++i) {
+        auto& point = current.Point2D(i);
+        point.xy =
+            current.ProjectPoint(serial.Point3D(point.point3D_id).xyz).value();
+      }
+      current.Point2D(second).xy =
+          current.Point2D(first).xy + Eigen::Vector2d(0, 0.3 * (view + 1));
+      ++view;
+    }
   } else if (overlap == Overlap::FULL) {
     image.Point2D(second).xy = image.Point2D(first).xy;
   }
