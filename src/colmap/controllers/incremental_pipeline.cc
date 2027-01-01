@@ -145,7 +145,6 @@ IncrementalMapper::Options IncrementalPipelineOptions::Mapper() const {
 IncrementalTriangulator::Options IncrementalPipelineOptions::Triangulation()
     const {
   IncrementalTriangulator::Options options = triangulation;
-  options.num_threads = num_threads;
   options.min_focal_length_ratio = min_focal_length_ratio;
   options.max_focal_length_ratio = max_focal_length_ratio;
   options.max_extra_param = max_extra_param;
@@ -866,6 +865,8 @@ void IncrementalPipeline::TriangulateReconstruction(
   mapper.BeginReconstruction(reconstruction);
 
   LOG(INFO) << "Iterative triangulation";
+  auto tri_options = options_->Triangulation();
+  tri_options.num_threads = options_->num_threads;
   size_t image_idx = 0;
   for (const image_t image_id : reconstruction->RegImageIds()) {
     if (CheckIfStopped()) {
@@ -880,7 +881,7 @@ void IncrementalPipeline::TriangulateReconstruction(
               << mapper.ObservationManager().NumObservations(image_id)
               << " points";
 
-    mapper.TriangulateImage(options_->Triangulation(), image_id);
+    mapper.TriangulateImage(tri_options, image_id);
     VLOG(1) << "=> Triangulated "
             << (image.NumPoints3D() - num_existing_points3D) << " points";
   }

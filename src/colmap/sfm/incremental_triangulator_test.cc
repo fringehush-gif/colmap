@@ -157,23 +157,29 @@ TEST(IncrementalTriangulator, TriangulateImage) {
             synthetic_options.num_points3D * reconstruction.NumRegImages());
 }
 
-TEST(IncrementalTriangulator, ParallelTriangulationPreservesOverlappingTracks) {
+void CheckOverlappingTracks(int num_points, bool partial_overlap) {
   auto database = Database::Open(kInMemorySqliteDatabasePath);
   Reconstruction serial;
   SyntheticDatasetOptions synthetic;
   synthetic.num_rigs = 1;
   synthetic.num_frames_per_rig = 4;
-  synthetic.num_points3D = 550;
+  synthetic.num_points3D = num_points;
   synthetic.num_points2D_without_point3D = 0;
   SynthesizeDataset(synthetic, &serial, database.get());
 
-  // Make the first two features compete for the same observations. After
-  // creating the first point, the second feature must continue its track.
+  // The second feature shares either all three matches or just two.
+  // Leave one match free in the partial case to create a new two-view track.
   const image_t ref_id = serial.RegImageIds().front();
   auto& image = serial.Image(ref_id);
-  image.Point2D(1).xy = image.Point2D(0).xy;
+  if (!partial_overlap) {
+    image.Point2D(1).xy = image.Point2D(0).xy;
+  }
+  int shared = 0;
   for (const image_t id : serial.RegImageIds()) {
     if (id == ref_id) {
+      continue;
+    }
+    if (partial_overlap && shared++ == 1) {
       continue;
     }
     auto geometry = database->ReadTwoViewGeometry(ref_id, id);
@@ -198,18 +204,34 @@ TEST(IncrementalTriangulator, ParallelTriangulationPreservesOverlappingTracks) {
   IncrementalTriangulator a(cache->CorrespondenceGraph(), serial);
   IncrementalTriangulator b(cache->CorrespondenceGraph(), parallel);
   IncrementalTriangulator::Options options;
+  options.ignore_two_view_tracks = !partial_overlap;
+  options.random_seed = 0;
   options.num_threads = 1;
   const size_t num_tris = a.TriangulateImage(options, ref_id);
   options.num_threads = 4;
   EXPECT_EQ(b.TriangulateImage(options, ref_id), num_tris);
   ASSERT_TRUE(image.Point2D(0).HasPoint3D());
-  EXPECT_EQ(image.Point2D(0).point3D_id, image.Point2D(1).point3D_id);
+  ASSERT_TRUE(image.Point2D(1).HasPoint3D());
+  if (partial_overlap) {
+    EXPECT_NE(image.Point2D(0).point3D_id, image.Point2D(1).point3D_id);
+    EXPECT_EQ(serial.Point3D(image.Point2D(1).point3D_id).track.Length(), 2);
+  } else {
+    EXPECT_EQ(image.Point2D(0).point3D_id, image.Point2D(1).point3D_id);
+  }
   EXPECT_EQ(a.GetModifiedPoints3D(), b.GetModifiedPoints3D());
   ASSERT_EQ(serial.NumPoints3D(), parallel.NumPoints3D());
   for (const auto& [id, point] : serial.Points3D()) {
     const auto& other = parallel.Point3D(id);
     EXPECT_EQ(point.xyz, other.xyz);
     EXPECT_EQ(point.track.Elements(), other.track.Elements());
+  }
+}
+
+TEST(IncrementalTriangulator, ParallelTriangulationPreservesOverlappingTracks) {
+  CheckOverlappingTracks(550, /*partial_overlap=*/false);
+  for (const int count : {15, 16, 512, 513}) {
+    SCOPED_TRACE(count);
+    CheckOverlappingTracks(count, /*partial_overlap=*/true);
   }
 }
 

@@ -103,7 +103,6 @@ BundleAdjustmentOptions GlobalMapperOptions::BundleAdjustment() const {
 IncrementalTriangulator::Options GlobalMapperOptions::Retriangulation(
     const class Reconstruction* reconstruction) const {
   IncrementalTriangulator::Options opts = retriangulation;
-  opts.num_threads = num_threads;
   const CameraParamBoundsMode mode = bundle_adjustment.camera_bounds.mode;
   const bool sync_bounds =
       mode == CameraParamBoundsMode::ON ||
