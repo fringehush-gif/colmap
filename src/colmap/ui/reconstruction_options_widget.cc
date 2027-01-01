@@ -40,7 +40,7 @@ class IncrementalMapperTriangulationOptionsWidget : public OptionsWidget {
     AddOptionDouble(&options->mapper->triangulation.continue_max_angle_error,
                     "continue_max_angle_error [deg]");
     AddOptionDouble(&options->mapper->triangulation.merge_max_reproj_error,
-                    "merge_max_reproj_error [px]");
+                    "merge_max_reproj_error [x keypoint scale]");
     AddOptionDouble(&options->mapper->triangulation.re_max_angle_error,
                     "re_max_angle_error [deg]");
     AddOptionDouble(&options->mapper->triangulation.re_min_ratio,
@@ -48,7 +48,7 @@ class IncrementalMapperTriangulationOptionsWidget : public OptionsWidget {
     AddOptionInt(&options->mapper->triangulation.re_max_trials,
                  "re_max_trials");
     AddOptionDouble(&options->mapper->triangulation.complete_max_reproj_error,
-                    "complete_max_reproj_error [px]");
+                    "complete_max_reproj_error [x keypoint scale]");
     AddOptionInt(&options->mapper->triangulation.complete_max_transitivity,
                  "complete_max_transitivity");
     AddOptionDouble(
@@ -213,7 +213,7 @@ class IncrementalMapperFilteringOptionsWidget : public OptionsWidget {
     AddOptionDouble(&options->mapper->max_extra_param, "max_extra_param");
 
     AddOptionDouble(&options->mapper->mapper.filter_max_reproj_error,
-                    "filter_max_reproj_error [px]");
+                    "filter_max_reproj_error [x keypoint scale]");
     AddOptionDouble(&options->mapper->mapper.filter_min_tri_angle,
                     "filter_min_tri_angle [deg]");
   }
@@ -288,7 +288,7 @@ class GlobalMapperGeneralOptionsWidget : public OptionsWidget {
         &options->global_mapper->mapper.max_angular_reproj_error_deg,
         "max_angular_reproj_error [deg]");
     AddOptionDouble(&options->global_mapper->mapper.max_reproj_error,
-                    "max_reproj_error [px]");
+                    "max_reproj_error [x keypoint scale]");
     AddOptionDouble(&options->global_mapper->mapper.min_tri_angle_deg,
                     "min_tri_angle [deg]",
                     0,
@@ -428,9 +428,9 @@ class GlobalMapperTriangulationOptionsWidget : public OptionsWidget {
                     1e-4,
                     6);
     AddOptionDouble(&retriangulation.complete_max_reproj_error,
-                    "complete_max_reproj_error [px]");
+                    "complete_max_reproj_error [x keypoint scale]");
     AddOptionDouble(&retriangulation.merge_max_reproj_error,
-                    "merge_max_reproj_error [px]");
+                    "merge_max_reproj_error [x keypoint scale]");
     AddOptionDouble(&retriangulation.min_angle, "min_angle [deg]", 0, 180);
   }
 };
