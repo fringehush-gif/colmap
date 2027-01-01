@@ -4,6 +4,7 @@
 
 #include "colmap/estimators/bundle_adjustment_caspar.h"
 #include "colmap/estimators/bundle_adjustment_ceres.h"
+#include "colmap/estimators/bundle_adjustment_cunls.h"
 #include "colmap/geometry/rigid3_matchers.h"
 #include "colmap/scene/database.h"
 #include "colmap/scene/reconstruction_matchers.h"
@@ -815,6 +816,14 @@ TEST(IncrementalPipelineOptions, PriorOptionsForwardedToGlobalBA) {
   EXPECT_EQ(global_ba.ceres->prior_position_loss_function_type,
             CeresLossFunctionType::CAUCHY);
   EXPECT_DOUBLE_EQ(global_ba.ceres->prior_position_loss_scale, 3.5);
+
+#ifdef COLMAP_CUNLS_ENABLED
+  options.ba_global_backend = BundleAdjustmentBackend::CUNLS;
+  const auto cunls_ba = options.GlobalBundleAdjustment();
+  EXPECT_EQ(cunls_ba.cunls->prior_position_loss_function_type,
+            CeresLossFunctionType::CAUCHY);
+  EXPECT_DOUBLE_EQ(cunls_ba.cunls->prior_position_loss_scale, 3.5);
+#endif
 
   const BundleAdjustmentOptions local_ba = options.LocalBundleAdjustment();
   EXPECT_FALSE(local_ba.pose_prior.use_position);

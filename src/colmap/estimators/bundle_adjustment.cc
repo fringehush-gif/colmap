@@ -367,6 +367,9 @@ std::vector<PosePrior> AlignReconstructionToPosePositionPriors(
       options.pose_prior.overwrite_position_covariance,
       pose_priors);
   if (pose_priors.size() < 3) {
+    LOG_IF(WARNING, !config.Images().empty())
+        << "Insufficient valid position priors for this adjustment; "
+           "ignoring position priors.";
     return {};
   }
 
@@ -380,11 +383,9 @@ std::vector<PosePrior> AlignReconstructionToPosePositionPriors(
                         reconstruction.Image(image_id).FrameId());
                   });
   if (!has_variable_rig_from_world) {
-    LOG_IF(WARNING,
-           options.refine_rig_from_world &&
-               options.constant_rig_from_world_rotation)
+    LOG(WARNING)
         << "Position priors require variable rig_from_world rotations; "
-           "ignoring position priors.";
+           "ignoring position priors for this adjustment.";
     return {};
   }
 

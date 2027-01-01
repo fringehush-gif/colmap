@@ -2,7 +2,7 @@
 
 #include "colmap/controllers/bundle_adjustment.h"
 
-#include "colmap/estimators/bundle_adjustment_ceres.h"
+#include "colmap/estimators/bundle_adjustment.h"
 #include "colmap/scene/database.h"
 #include "colmap/sfm/observation_manager.h"
 #include "colmap/util/file.h"
@@ -55,13 +55,6 @@ void BundleAdjustmentController::Run() {
   // Run bundle adjustment.
   std::unique_ptr<BundleAdjuster> bundle_adjuster = CreateDefaultBundleAdjuster(
       ba_options, ba_config, *reconstruction_, priors);
-  LOG_IF(WARNING,
-         ba_options.pose_prior.use_position &&
-             !dynamic_cast<const CeresBundleAdjuster&>(*bundle_adjuster)
-                  .NormalizedFromMetric()
-                  .has_value())
-      << "Position priors were enabled, but insufficient valid priors were "
-         "usable; running bundle adjustment without position priors.";
   bundle_adjuster->Solve();
   reconstruction_->UpdatePoint3DErrors();
 

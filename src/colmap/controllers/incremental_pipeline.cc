@@ -281,6 +281,10 @@ BundleAdjustmentOptions IncrementalPipelineOptions::GlobalBundleAdjustment()
   }
   if (options.cunls) {
     options.cunls->loss_function_type = CeresLossFunctionType::TRIVIAL;
+    options.cunls->prior_position_loss_function_type =
+        use_robust_loss_on_prior_position ? CeresLossFunctionType::CAUCHY
+                                          : CeresLossFunctionType::TRIVIAL;
+    options.cunls->prior_position_loss_scale = prior_position_loss_scale;
     options.cunls->max_num_iterations =
         (ba_global_max_num_iterations >= 0)
             ? ba_global_max_num_iterations
