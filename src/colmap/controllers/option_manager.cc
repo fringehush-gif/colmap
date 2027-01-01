@@ -9,10 +9,7 @@
 #include "colmap/controllers/image_reader.h"
 #include "colmap/controllers/incremental_pipeline.h"
 #include "colmap/controllers/pairing.h"
-#include "colmap/sensor/models.h"
-#ifdef CASPAR_ENABLED
 #include "colmap/estimators/bundle_adjustment_caspar.h"
-#endif
 #include "colmap/estimators/bundle_adjustment_ceres.h"
 #include "colmap/estimators/global_positioning.h"
 #include "colmap/estimators/gravity_refinement.h"
@@ -23,6 +20,7 @@
 #include "colmap/feature/flexglue.h"
 #include "colmap/feature/loma.h"
 #include "colmap/feature/sift.h"
+#include "colmap/sensor/models.h"
 #if defined(COLMAP_MVS_ENABLED)
 #include "colmap/mvs/advancing_front_meshing.h"
 #include "colmap/mvs/delaunay_meshing.h"
@@ -1402,19 +1400,44 @@ void OptionManager::Reset(bool reset_logging) {
 }
 
 void OptionManager::ResetOptions(const bool reset_paths) {
+  // Keep nested options referenced by persistent GUI controls alive.
+  const auto reset_shared_options = [](const auto& current, auto& defaults) {
+    if (current) {
+      *current = std::move(*defaults);
+      defaults = current;
+    }
+  };
   *image_reader = ImageReaderOptions();
   *single_view_calibration = SingleViewCalibrationOptions();
-  *feature_extraction = FeatureExtractionOptions();
-  *feature_matching = FeatureMatchingOptions();
+  FeatureExtractionOptions extraction_defaults;
+  reset_shared_options(feature_extraction->sift, extraction_defaults.sift);
+  reset_shared_options(feature_extraction->aliked, extraction_defaults.aliked);
+  reset_shared_options(feature_extraction->loma, extraction_defaults.loma);
+  *feature_extraction = std::move(extraction_defaults);
+  FeatureMatchingOptions matching_defaults;
+  reset_shared_options(feature_matching->sift, matching_defaults.sift);
+  reset_shared_options(feature_matching->aliked, matching_defaults.aliked);
+  reset_shared_options(feature_matching->loma, matching_defaults.loma);
+  reset_shared_options(feature_matching->flexglue, matching_defaults.flexglue);
+  *feature_matching = std::move(matching_defaults);
+  *two_view_geometry = TwoViewGeometryOptions();
   *exhaustive_pairing = ExhaustivePairingOptions();
   *sequential_pairing = SequentialPairingOptions();
   *vocab_tree_pairing = VocabTreePairingOptions();
   *spatial_pairing = SpatialPairingOptions();
   *transitive_pairing = TransitivePairingOptions();
   *imported_pairing = ImportedPairingOptions();
-  *bundle_adjustment = BundleAdjustmentOptions();
+  BundleAdjustmentOptions ba_defaults;
+  reset_shared_options(bundle_adjustment->ceres, ba_defaults.ceres);
+  reset_shared_options(bundle_adjustment->caspar, ba_defaults.caspar);
+  *bundle_adjustment = std::move(ba_defaults);
   *mapper = IncrementalPipelineOptions();
-  *global_mapper = GlobalPipelineOptions();
+  GlobalPipelineOptions global_defaults;
+  reset_shared_options(global_mapper->mapper.bundle_adjustment.ceres,
+                       global_defaults.mapper.bundle_adjustment.ceres);
+  reset_shared_options(global_mapper->mapper.bundle_adjustment.caspar,
+                       global_defaults.mapper.bundle_adjustment.caspar);
+  *global_mapper = std::move(global_defaults);
   *hierarchical_mapper = HierarchicalPipelineOptions();
   *gravity_refiner = GravityRefinerOptions();
   *reconstruction_clusterer = ReconstructionClusteringOptions();

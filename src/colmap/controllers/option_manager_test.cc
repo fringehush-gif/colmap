@@ -2,15 +2,22 @@
 
 #include "colmap/controllers/option_manager.h"
 
+#include "colmap/controllers/global_pipeline.h"
 #include "colmap/controllers/image_reader.h"
 #include "colmap/controllers/incremental_pipeline.h"
+#include "colmap/estimators/bundle_adjustment_caspar.h"
+#include "colmap/estimators/bundle_adjustment_ceres.h"
+#include "colmap/estimators/two_view_geometry.h"
+#include "colmap/feature/aliked.h"
 #include "colmap/feature/flexglue.h"
+#include "colmap/feature/loma.h"
 #include "colmap/feature/sift.h"
 #include "colmap/mvs/patch_match_options.h"
 #include "colmap/util/file.h"
 #include "colmap/util/testing.h"
 
 #include <fstream>
+#include <tuple>
 
 #include <gtest/gtest.h>
 
@@ -34,12 +41,48 @@ TEST(OptionManager, Reset) {
 
 TEST(OptionManager, ResetOptions) {
   OptionManager options;
+  const OptionManager defaults;
+  const auto backend_options = [&]() {
+    return std::make_tuple(
+        options.feature_extraction->sift,
+        options.feature_extraction->aliked,
+        options.feature_extraction->loma,
+        options.feature_matching->sift,
+        options.feature_matching->aliked,
+        options.feature_matching->loma,
+        options.feature_matching->flexglue,
+        options.bundle_adjustment->ceres,
+        options.bundle_adjustment->caspar,
+        options.global_mapper->mapper.bundle_adjustment.ceres,
+        options.global_mapper->mapper.bundle_adjustment.caspar);
+  };
+  const auto previous_backends = backend_options();
+  options.feature_extraction->sift->max_num_features = 123;
+  options.feature_matching->sift->max_ratio = 0.3;
+  options.bundle_adjustment->ceres->solver_options.max_num_iterations = 3;
+  options.global_mapper->mapper.bundle_adjustment.ceres->solver_options
+      .max_num_iterations = 4;
+  options.two_view_geometry->ransac_options.max_error = 0.5;
   *options.database_path = "/test/path";
   *options.image_path = "/test/images";
   const int original_num_threads = options.feature_extraction->num_threads;
   options.feature_extraction->num_threads = original_num_threads + 42;
 
   options.ResetOptions(/*reset_paths=*/true);
+  EXPECT_EQ(backend_options(), previous_backends);
+  EXPECT_EQ(options.feature_extraction->sift->max_num_features,
+            defaults.feature_extraction->sift->max_num_features);
+  EXPECT_EQ(options.feature_matching->sift->max_ratio,
+            defaults.feature_matching->sift->max_ratio);
+  EXPECT_EQ(
+      options.bundle_adjustment->ceres->solver_options.max_num_iterations,
+      defaults.bundle_adjustment->ceres->solver_options.max_num_iterations);
+  EXPECT_EQ(options.global_mapper->mapper.bundle_adjustment.ceres
+                ->solver_options.max_num_iterations,
+            defaults.global_mapper->mapper.bundle_adjustment.ceres
+                ->solver_options.max_num_iterations);
+  EXPECT_EQ(options.two_view_geometry->ransac_options.max_error,
+            defaults.two_view_geometry->ransac_options.max_error);
   EXPECT_EQ(*options.database_path, "");
   EXPECT_EQ(*options.image_path, "");
   EXPECT_EQ(options.feature_extraction->num_threads, original_num_threads);
@@ -51,6 +94,10 @@ TEST(OptionManager, ResetOptions) {
   EXPECT_EQ(*options.database_path, "/test/path");
   EXPECT_EQ(*options.image_path, "/test/images");
   EXPECT_EQ(options.feature_extraction->num_threads, original_num_threads);
+
+  options.feature_matching->sift.reset();
+  options.ResetOptions(/*reset_paths=*/false);
+  EXPECT_NE(options.feature_matching->sift, nullptr);
 }
 
 TEST(OptionManager, AddOptionsIdempotent) {
@@ -396,14 +443,17 @@ TEST(OptionManager, WriteAfterResetOptions) {
   CreateDirIfNotExists(test_dir / "images");
   *options.image_path = test_dir / "images";
 
-  // ResetOptions reassigns option structs, which reallocates sub-objects
-  // (e.g., feature_matching->sift, bundle_adjustment->ceres). This must not
-  // invalidate the raw pointers registered by AddAllOptions, otherwise
-  // Write() will dereference dangling pointers.
+  const auto sift = options.feature_matching->sift;
   options.ResetOptions(/*reset_paths=*/false);
 
+  sift->max_ratio = 0.55;
   EXPECT_NO_THROW(options.Write(config_path));
   EXPECT_TRUE(ExistsFile(config_path));
+
+  OptionManager loaded;
+  loaded.AddAllOptions();
+  ASSERT_TRUE(loaded.Read(config_path));
+  EXPECT_DOUBLE_EQ(loaded.feature_matching->sift->max_ratio, 0.55);
 }
 
 TEST(OptionManager, ImageReaderCameraModeAndLegacyAliases) {
