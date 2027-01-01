@@ -2,10 +2,13 @@
 
 #include "colmap/mvs/texture_mapping.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <utility>
 #include <vector>
 
+#include <Eigen/Core>
 #include <gtest/gtest.h>
 
 namespace colmap {
@@ -634,6 +637,85 @@ TEST(MeshTextureMapping, GlobalColorCorrectionNoSeams) {
       EXPECT_EQ(c1->g, c2->g);
       EXPECT_EQ(c1->b, c2->b);
     }
+  }
+}
+
+TEST(MeshTextureMapping, GlobalColorCorrectionRepeatedSeamVertex) {
+  PlyMesh mesh;
+  mesh.vertices = {PlyMeshVertex(0, 0, 0),
+                   PlyMeshVertex(1, 0, 0),
+                   PlyMeshVertex(0, 1, 0),
+                   PlyMeshVertex(0, 0, 1),
+                   PlyMeshVertex(0.5f, 0, 0)};
+  mesh.faces = {PlyMeshFace(0, 4, 2),
+                PlyMeshFace(4, 1, 2),
+                PlyMeshFace(4, 0, 3),
+                PlyMeshFace(1, 4, 3)};
+
+  const float K[9] = {64, 0, 32, 0, 64, 32, 0, 0, 1};
+  const float R_front[9] = {1, 0, 0, 0, -1, 0, 0, 0, -1};
+  const float R_side[9] = {1, 0, 0, 0, 0, 1, 0, -1, 0};
+  const float T_side[3] = {-0.5f, -0.5f, 5};
+  Image side("side.png", 64, 64, K, R_side, T_side);
+  Bitmap side_bitmap(64, 64, /*as_rgb=*/true);
+  side_bitmap.Fill(BitmapColor<uint8_t>(210, 60, 80));
+  side.SetBitmap(std::move(side_bitmap));
+
+  MeshTextureMappingOptions options;
+  options.min_cos_normal_angle = 0.5;
+  options.view_selection_smoothing_iterations = 0;
+  options.inpaint_radius = 0;
+  options.num_threads = 1;
+  options.color_correction_regularization = 2;
+  for (const bool missing_samples : {false, true}) {
+    SCOPED_TRACE(missing_samples);
+    const float T_front[3] = {-0.5f, missing_samples ? 2.48046875f : 0.5f, 5};
+    Image front("front.png", 64, 64, K, R_front, T_front);
+    Bitmap front_bitmap(64, 64, /*as_rgb=*/true);
+    front_bitmap.Fill(BitmapColor<uint8_t>(30, 100, 200));
+    front.SetBitmap(std::move(front_bitmap));
+    const std::vector<Image> images{front, side};
+
+    options.apply_color_correction = false;
+    const auto base = MeshTextureMapping(mesh, images, options);
+    ASSERT_EQ(base.face_view_ids, (std::vector<int>{0, 0, 1, 1}));
+    options.apply_color_correction = true;
+    const auto corrected = MeshTextureMapping(mesh, images, options);
+    ASSERT_EQ(corrected.face_uvs, base.face_uvs);
+    if (missing_samples) {
+      EXPECT_EQ(corrected.texture_atlas.RowMajorData(),
+                base.texture_atlas.RowMajorData());
+      continue;
+    }
+
+    std::array<Eigen::Vector2d, 3> vertices;
+    for (size_t i = 0; i < vertices.size(); ++i) {
+      vertices[i] = {base.face_uvs[2 * i] * base.atlas_width,
+                     (1 - base.face_uvs[2 * i + 1]) * base.atlas_height};
+    }
+    const Eigen::Vector2d target =
+        0.2 * vertices[0] + 0.6 * vertices[1] + 0.2 * vertices[2];
+    const int x = static_cast<int>(std::floor(target.x()));
+    const int y = static_cast<int>(std::floor(target.y()));
+    const Eigen::Vector2d a = vertices[1] - vertices[0];
+    const Eigen::Vector2d b = vertices[2] - vertices[0];
+    const Eigen::Vector2d q = Eigen::Vector2d(x + 0.5, y + 0.5) - vertices[0];
+    const auto cross = [](const Eigen::Vector2d& u, const Eigen::Vector2d& v) {
+      return u.x() * v.y() - u.y() * v.x();
+    };
+    const double w1 = cross(q, b) / cross(a, b);
+    const double w2 = cross(a, q) / cross(a, b);
+    const double w0 = 1 - w1 - w2;
+    ASSERT_GT(std::min({w0, w1, w2}), 0.05);
+    ASSERT_EQ(base.texture_atlas.GetPixel(x, y),
+              BitmapColor<uint8_t>(30, 100, 200));
+    const auto color = corrected.texture_atlas.GetPixel(x, y);
+    ASSERT_TRUE(color);
+    // At beta=2, seam endpoints get d/4 and the repeated midpoint gets d/3.
+    const double scale = w0 / 4 + w1 / 3;
+    EXPECT_NEAR(color->r, static_cast<int>(30 + 180 * scale), 1);
+    EXPECT_NEAR(color->g, static_cast<int>(100 - 40 * scale), 1);
+    EXPECT_NEAR(color->b, static_cast<int>(200 - 120 * scale), 1);
   }
 }
 

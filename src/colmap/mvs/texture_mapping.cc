@@ -816,10 +816,14 @@ void ApplyGlobalColorCorrection(
   // Assemble and factor the shared system once. Retain only the offsets
   // for rasterization.
   {
-    // Estimate triplet count: 4 per seam vertex pair + 1 per variable.
-    const size_t estimated_triplets = seam_edges.size() * 8 + total_vars;
+    // One lower entry per seam endpoint, plus one diagonal per variable.
+    const size_t estimated_triplets = seam_edges.size() * 2 + total_vars;
     std::vector<Eigen::Triplet<double>> triplets;
     triplets.reserve(estimated_triplets);
+    // Keep diagonal counts in the first total_vars entries.
+    for (size_t i = 0; i < total_vars; ++i) {
+      triplets.emplace_back(i, i, 0.0);
+    }
 
     for (const SeamEdge& se : seam_edges) {
       const int ri_l = face_to_region[se.face_l];
@@ -855,10 +859,12 @@ void ApplyGlobalColorCorrection(
           continue;
         }
 
-        triplets.emplace_back(var_l, var_l, 1.0);
-        triplets.emplace_back(var_r, var_r, 1.0);
-        triplets.emplace_back(var_l, var_r, -1.0);
-        triplets.emplace_back(var_r, var_l, -1.0);
+        triplets[var_l] =
+            Eigen::Triplet<double>(var_l, var_l, triplets[var_l].value() + 1.0);
+        triplets[var_r] =
+            Eigen::Triplet<double>(var_r, var_r, triplets[var_r].value() + 1.0);
+        triplets.emplace_back(
+            std::max(var_l, var_r), std::min(var_l, var_r), -1.0);
         const std::array<double, 3> left = {color_l->r, color_l->g, color_l->b};
         const std::array<double, 3> right = {
             color_r->r, color_r->g, color_r->b};
@@ -870,13 +876,13 @@ void ApplyGlobalColorCorrection(
     }
 
     for (size_t i = 0; i < total_vars; ++i) {
-      triplets.emplace_back(i, i, beta);
+      triplets[i] = Eigen::Triplet<double>(i, i, triplets[i].value() + beta);
     }
 
     Eigen::SparseMatrix<double> A(total_vars, total_vars);
     A.setFromTriplets(triplets.begin(), triplets.end());
 
-    Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
+    Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>, Eigen::Lower> solver;
     solver.compute(A);
     if (solver.info() != Eigen::Success) {
       LOG(WARNING) << "Color correction: failed to factorize system";
