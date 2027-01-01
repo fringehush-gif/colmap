@@ -10,6 +10,8 @@
 #include "colmap/ui/main_window.h"
 #include "colmap/util/controller_thread.h"
 
+#include <array>
+
 namespace colmap {
 
 BundleAdjustmentWidget::BundleAdjustmentWidget(MainWindow* main_window,
@@ -87,19 +89,10 @@ BundleAdjustmentWidget::BundleAdjustmentWidget(MainWindow* main_window,
                     0.01,
                     3);
   }
-  prior_position_loss_combo_ = new QComboBox(this);
-  for (const std::string_view name : CeresLossFunctionTypeStrings()) {
-    prior_position_loss_combo_->addItem(
-        QString::fromUtf8(name.data(), name.size()));
-  }
-  connect(
-      prior_position_loss_combo_,
-      QOverload<int>::of(&QComboBox::currentIndexChanged),
-      [options](int idx) {
-        options->bundle_adjustment->ceres->prior_position_loss_function_type =
-            static_cast<CeresLossFunctionType>(idx);
-      });
-  AddWidgetRow("prior_position_loss_function", prior_position_loss_combo_);
+  AddOptionEnum(
+      &options->bundle_adjustment->ceres->prior_position_loss_function_type,
+      "prior_position_loss_function",
+      CeresLossFunctionTypeStrings());
   AddOptionDouble(&options->bundle_adjustment->ceres->prior_position_loss_scale,
                   "prior_position_loss_scale",
                   1e-3,
@@ -107,23 +100,36 @@ BundleAdjustmentWidget::BundleAdjustmentWidget(MainWindow* main_window,
                   0.01,
                   3);
 
+#ifdef COLMAP_CUNLS_ENABLED
+  AddOptionEnum(
+      &options->bundle_adjustment->cunls->prior_position_loss_function_type,
+      "prior_position_loss_function",
+      CeresLossFunctionTypeStrings());
+  AddOptionDouble(&options->bundle_adjustment->cunls->prior_position_loss_scale,
+                  "prior_position_loss_scale",
+                  1e-3,
+                  1e7,
+                  0.01,
+                  3);
+#endif
+
 #if defined(CASPAR_ENABLED) || defined(COLMAP_CUNLS_ENABLED)
   AddSection("Bundle Adjustment Backend");
-  auto* backend_combo = new QComboBox(this);
-  backend_combo->addItem("CERES",
-                         static_cast<int>(BundleAdjustmentBackend::CERES));
+  backend_combo_ = new QComboBox(this);
+  backend_combo_->addItem("CERES",
+                          static_cast<int>(BundleAdjustmentBackend::CERES));
 #ifdef CASPAR_ENABLED
-  backend_combo->addItem("CASPAR",
-                         static_cast<int>(BundleAdjustmentBackend::CASPAR));
+  backend_combo_->addItem("CASPAR",
+                          static_cast<int>(BundleAdjustmentBackend::CASPAR));
 #endif
 #ifdef COLMAP_CUNLS_ENABLED
-  backend_combo->addItem("CUNLS",
-                         static_cast<int>(BundleAdjustmentBackend::CUNLS));
+  backend_combo_->addItem("CUNLS",
+                          static_cast<int>(BundleAdjustmentBackend::CUNLS));
 #endif
-  const int initial_idx = backend_combo->findData(
+  const int initial_idx = backend_combo_->findData(
       static_cast<int>(options->bundle_adjustment->backend));
-  backend_combo->setCurrentIndex(initial_idx >= 0 ? initial_idx : 0);
-  AddWidgetRow("backend", backend_combo);
+  backend_combo_->setCurrentIndex(initial_idx >= 0 ? initial_idx : 0);
+  AddWidgetRow("backend", backend_combo_);
 
 #ifdef CASPAR_ENABLED
   AddSection("Caspar Options");
@@ -139,10 +145,26 @@ BundleAdjustmentWidget::BundleAdjustmentWidget(MainWindow* main_window,
                1);
 #endif
 
-  const auto update_backend_options = [this, options, backend_combo](int idx) {
+  const auto update_backend_options = [this, options](int idx) {
     const auto backend = static_cast<BundleAdjustmentBackend>(
-        backend_combo->itemData(idx).toInt());
+        backend_combo_->itemData(idx).toInt());
     options->bundle_adjustment->backend = backend;
+    auto& ceres = *options->bundle_adjustment->ceres;
+    for (void* option : std::array<void*, 8>{
+             &ceres.solver_options.max_num_iterations,
+             &ceres.solver_options.max_linear_solver_iterations,
+             &ceres.solver_options.function_tolerance,
+             &ceres.solver_options.gradient_tolerance,
+             &ceres.solver_options.parameter_tolerance,
+             &ceres.solver_options.max_trust_region_radius,
+             &ceres.prior_position_loss_function_type,
+             &ceres.prior_position_loss_scale}) {
+      if (backend == BundleAdjustmentBackend::CERES) {
+        ShowOption(option);
+      } else {
+        HideOption(option);
+      }
+    }
 #ifdef CASPAR_ENABLED
     if (backend == BundleAdjustmentBackend::CASPAR) {
       ShowOption(&options->bundle_adjustment->caspar->gpu_index);
@@ -154,14 +176,20 @@ BundleAdjustmentWidget::BundleAdjustmentWidget(MainWindow* main_window,
     if (backend == BundleAdjustmentBackend::CUNLS) {
       ShowOption(&options->bundle_adjustment->cunls->gpu_index);
       ShowOption(&options->bundle_adjustment->cunls->max_num_iterations);
+      ShowOption(&options->bundle_adjustment->cunls
+                      ->prior_position_loss_function_type);
+      ShowOption(&options->bundle_adjustment->cunls->prior_position_loss_scale);
     } else {
       HideOption(&options->bundle_adjustment->cunls->gpu_index);
       HideOption(&options->bundle_adjustment->cunls->max_num_iterations);
+      HideOption(&options->bundle_adjustment->cunls
+                      ->prior_position_loss_function_type);
+      HideOption(&options->bundle_adjustment->cunls->prior_position_loss_scale);
     }
 #endif
   };
-  update_backend_options(backend_combo->currentIndex());
-  connect(backend_combo,
+  update_backend_options(backend_combo_->currentIndex());
+  connect(backend_combo_,
           QOverload<int>::of(&QComboBox::currentIndexChanged),
           update_backend_options);
 #endif
@@ -182,8 +210,15 @@ BundleAdjustmentWidget::BundleAdjustmentWidget(MainWindow* main_window,
 void BundleAdjustmentWidget::Show(
     std::shared_ptr<Reconstruction> reconstruction) {
   reconstruction_ = std::move(reconstruction);
-  prior_position_loss_combo_->setCurrentIndex(static_cast<int>(
-      options_->bundle_adjustment->ceres->prior_position_loss_function_type));
+  if (backend_combo_ != nullptr) {
+    int idx = backend_combo_->findData(
+        static_cast<int>(options_->bundle_adjustment->backend));
+    if (idx < 0) {
+      options_->bundle_adjustment->backend = BundleAdjustmentBackend::CERES;
+      idx = 0;
+    }
+    backend_combo_->setCurrentIndex(idx);
+  }
   show();
   raise();
 }

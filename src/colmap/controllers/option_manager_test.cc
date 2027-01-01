@@ -4,6 +4,9 @@
 
 #include "colmap/controllers/image_reader.h"
 #include "colmap/controllers/incremental_pipeline.h"
+#include "colmap/estimators/bundle_adjustment_caspar.h"
+#include "colmap/estimators/bundle_adjustment_ceres.h"
+#include "colmap/estimators/bundle_adjustment_cunls.h"
 #include "colmap/feature/flexglue.h"
 #include "colmap/feature/sift.h"
 #include "colmap/mvs/patch_match_options.h"
@@ -34,12 +37,27 @@ TEST(OptionManager, Reset) {
 
 TEST(OptionManager, ResetOptions) {
   OptionManager options;
+  const BundleAdjustmentOptions defaults;
+  const auto ceres = options.bundle_adjustment->ceres;
+  const auto caspar = options.bundle_adjustment->caspar;
+  const auto cunls = options.bundle_adjustment->cunls;
+  ceres->prior_position_loss_scale = 3.0;
+  caspar->gpu_index = "7";
+  cunls->prior_position_loss_scale = 4.0;
   *options.database_path = "/test/path";
   *options.image_path = "/test/images";
   const int original_num_threads = options.feature_extraction->num_threads;
   options.feature_extraction->num_threads = original_num_threads + 42;
 
   options.ResetOptions(/*reset_paths=*/true);
+  EXPECT_EQ(options.bundle_adjustment->ceres, ceres);
+  EXPECT_EQ(options.bundle_adjustment->caspar, caspar);
+  EXPECT_EQ(options.bundle_adjustment->cunls, cunls);
+  EXPECT_EQ(ceres->prior_position_loss_scale,
+            defaults.ceres->prior_position_loss_scale);
+  EXPECT_EQ(caspar->gpu_index, defaults.caspar->gpu_index);
+  EXPECT_EQ(cunls->prior_position_loss_scale,
+            defaults.cunls->prior_position_loss_scale);
   EXPECT_EQ(*options.database_path, "");
   EXPECT_EQ(*options.image_path, "");
   EXPECT_EQ(options.feature_extraction->num_threads, original_num_threads);
@@ -51,6 +69,14 @@ TEST(OptionManager, ResetOptions) {
   EXPECT_EQ(*options.database_path, "/test/path");
   EXPECT_EQ(*options.image_path, "/test/images");
   EXPECT_EQ(options.feature_extraction->num_threads, original_num_threads);
+
+  options.bundle_adjustment->ceres.reset();
+  options.bundle_adjustment->caspar.reset();
+  options.bundle_adjustment->cunls.reset();
+  options.ResetOptions(/*reset_paths=*/false);
+  EXPECT_NE(options.bundle_adjustment->ceres, nullptr);
+  EXPECT_NE(options.bundle_adjustment->caspar, nullptr);
+  EXPECT_NE(options.bundle_adjustment->cunls, nullptr);
 }
 
 TEST(OptionManager, AddOptionsIdempotent) {
@@ -397,7 +423,7 @@ TEST(OptionManager, WriteAfterResetOptions) {
   *options.image_path = test_dir / "images";
 
   // ResetOptions reassigns option structs, which reallocates sub-objects
-  // (e.g., feature_matching->sift, bundle_adjustment->ceres). This must not
+  // (e.g., feature_matching->sift). This must not
   // invalidate the raw pointers registered by AddAllOptions, otherwise
   // Write() will dereference dangling pointers.
   options.ResetOptions(/*reset_paths=*/false);

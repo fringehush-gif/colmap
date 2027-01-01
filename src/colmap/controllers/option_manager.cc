@@ -9,10 +9,7 @@
 #include "colmap/controllers/image_reader.h"
 #include "colmap/controllers/incremental_pipeline.h"
 #include "colmap/controllers/pairing.h"
-#include "colmap/sensor/models.h"
-#ifdef CASPAR_ENABLED
 #include "colmap/estimators/bundle_adjustment_caspar.h"
-#endif
 #include "colmap/estimators/bundle_adjustment_ceres.h"
 #include "colmap/estimators/bundle_adjustment_cunls.h"
 #include "colmap/estimators/global_positioning.h"
@@ -24,6 +21,7 @@
 #include "colmap/feature/flexglue.h"
 #include "colmap/feature/loma.h"
 #include "colmap/feature/sift.h"
+#include "colmap/sensor/models.h"
 #if defined(COLMAP_MVS_ENABLED)
 #include "colmap/mvs/advancing_front_meshing.h"
 #include "colmap/mvs/delaunay_meshing.h"
@@ -1461,7 +1459,18 @@ void OptionManager::ResetOptions(const bool reset_paths) {
   *spatial_pairing = SpatialPairingOptions();
   *transitive_pairing = TransitivePairingOptions();
   *imported_pairing = ImportedPairingOptions();
-  *bundle_adjustment = BundleAdjustmentOptions();
+  // Keep backend option addresses held by GUI controls stable.
+  BundleAdjustmentOptions bundle_adjustment_defaults;
+  const auto reset_backend = [](const auto& current, auto& defaults) {
+    if (current) {
+      *current = std::move(*defaults);
+      defaults = current;
+    }
+  };
+  reset_backend(bundle_adjustment->ceres, bundle_adjustment_defaults.ceres);
+  reset_backend(bundle_adjustment->caspar, bundle_adjustment_defaults.caspar);
+  reset_backend(bundle_adjustment->cunls, bundle_adjustment_defaults.cunls);
+  *bundle_adjustment = std::move(bundle_adjustment_defaults);
   *mapper = IncrementalPipelineOptions();
   *global_mapper = GlobalPipelineOptions();
   *hierarchical_mapper = HierarchicalPipelineOptions();
