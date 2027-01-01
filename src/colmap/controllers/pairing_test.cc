@@ -9,6 +9,7 @@
 #include "colmap/util/eigen_matchers.h"
 #include "colmap/util/testing.h"
 
+#include <algorithm>
 #include <fstream>
 
 #include <gmock/gmock.h>
@@ -122,66 +123,59 @@ TEST(VocabTreePairGenerator, Nominal) {
 }
 
 TEST(VocabTreePairGenerator, BatchesRespectCacheSizeAndMidStreamReset) {
-  constexpr int kNumImages = 12;
+  constexpr int kNumQueries = 6;
   auto database = Database::Open(kInMemorySqliteDatabasePath);
-  CreateSyntheticDatabase(kNumImages, *database);
+  CreateSyntheticDatabase(2 * kNumQueries, *database);
+  const auto images = database->ReadAllImages();
+  ASSERT_EQ(images.size(), 2 * kNumQueries);
+
+  std::vector<image_t> query_ids;
+  std::vector<std::pair<image_t, image_t>> expected_pairs;
+  FlatHashMap<image_t, image_t> target_by_query;
+  for (int i = 0; i < kNumQueries; ++i) {
+    const image_t query_id =
+        std::max(images[i].ImageId(), images[i + kNumQueries].ImageId());
+    const image_t target_id =
+        std::min(images[i].ImageId(), images[i + kNumQueries].ImageId());
+    query_ids.push_back(query_id);
+    expected_pairs.emplace_back(query_id, target_id);
+    target_by_query.emplace(query_id, target_id);
+  }
 
   VocabTreePairingOptions options;
-  options.num_images = 2;  // CacheSize() == 10 < kNumImages -> multiple batches
+  options.num_images = 1;  // Five cached images fit only two disjoint pairs.
   options.num_threads = 1;
   options.vocab_tree_path = CreateTestDir() / "vocab_tree.bin";
   // NOLINTNEXTLINE(clang-analyzer-optin.cplusplus.VirtualCall)
   CreateSyntheticVisualIndex()->Write(options.vocab_tree_path);
+  VocabTreePairGenerator generator(
+      options,
+      database,
+      query_ids,
+      [&target_by_query](const image_t id1, const image_t id2) {
+        return target_by_query.at(id1) == id2;
+      });
 
-  VocabTreePairGenerator generator(options, database);
-  size_t num_batches = 0;
-  FlatHashSet<image_pair_t> full_pairs;
+  std::vector<std::pair<image_t, image_t>> all_pairs;
   while (!generator.HasFinished()) {
     const auto batch = generator.Next();
-    ++num_batches;
-    FlatHashSet<image_t> batch_images;
-    for (const auto& [id1, id2] : batch) {
-      batch_images.insert(id1);
-      batch_images.insert(id2);
-      EXPECT_TRUE(full_pairs.insert(ImagePairToPairId(id1, id2)).second);
-    }
-    EXPECT_LE(batch_images.size(), options.CacheSize());
+    EXPECT_EQ(batch.size(), 2u);
+    all_pairs.insert(all_pairs.end(), batch.begin(), batch.end());
   }
-  EXPECT_GE(num_batches, 2u);
+  EXPECT_EQ(all_pairs, expected_pairs);
 
-  // Mid-stream Reset() drains in-flight work and reproduces the full pair set.
+  const std::vector<std::pair<image_t, image_t>> first_batch(
+      expected_pairs.begin(), expected_pairs.begin() + 2);
   generator.Reset();
-  EXPECT_FALSE(generator.Next().empty());
+  EXPECT_EQ(generator.Next(), first_batch);
   EXPECT_FALSE(generator.HasFinished());
+  // The third retrieval is pending, rather than limited by the five-query cap.
   generator.Reset();
-  FlatHashSet<image_pair_t> replayed_pairs;
-  for (const auto& [id1, id2] : generator.AllPairs()) {
-    replayed_pairs.insert(ImagePairToPairId(id1, id2));
-  }
-  EXPECT_EQ(replayed_pairs, full_pairs);
+  EXPECT_EQ(generator.AllPairs(), expected_pairs);
 
-  // Destroying a partially consumed generator tears down workers cleanly.
   generator.Reset();
-  EXPECT_FALSE(generator.Next().empty());
-
-  // Descending-ID query subset verifies multiple queries are merged into one
-  // batch while preserving query-first orientation (id1 is an eligible query).
-  const auto images = database->ReadAllImages();
-  const std::vector<image_t> desc_queries = {
-      images[11].ImageId(), images[10].ImageId(), images[9].ImageId()};
-  const FlatHashSet<image_t> query_set(desc_queries.begin(),
-                                       desc_queries.end());
-  options.num_images = 4;  // CacheSize() == 20 >= kNumImages -> single batch
-  VocabTreePairGenerator orient_gen(options, database, desc_queries);
-  const auto single_batch = orient_gen.Next();
-  EXPECT_TRUE(orient_gen.HasFinished());
-  FlatHashSet<image_t> seen_first_endpoints;
-  for (const auto& [id1, id2] : single_batch) {
-    EXPECT_TRUE(query_set.count(id1) > 0);
-    EXPECT_NE(id1, id2);
-    seen_first_endpoints.insert(id1);
-  }
-  EXPECT_GT(seen_first_endpoints.size(), 1u);
+  EXPECT_EQ(generator.Next(), first_batch);
+  // Destruction must safely discard pending and queued results.
 }
 
 TEST(VocabTreePairGenerator, SkipsImagesWithoutDescriptors) {

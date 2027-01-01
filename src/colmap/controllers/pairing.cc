@@ -283,6 +283,7 @@ VocabTreePairGenerator::~VocabTreePairGenerator() {
     thread_pool_.Stop();
   } catch (...) {
     // Prevent worker exceptions from escaping the destructor.
+    LOG(ERROR) << "Error while stopping vocabulary tree retrieval workers.";
   }
 }
 
