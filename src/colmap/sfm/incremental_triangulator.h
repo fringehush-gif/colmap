@@ -60,6 +60,9 @@ class IncrementalTriangulator {
     // PRNG seed for all stochastic methods during triangulation.
     int random_seed = -1;
 
+    // Maximum number of threads for estimating new tracks in an image.
+    int num_threads = 1;
+
     bool Check() const;
   };
 
@@ -150,6 +153,12 @@ class IncrementalTriangulator {
   // Try to create a new 3D point from the given correspondences.
   size_t Create(const Options& options,
                 const std::vector<CorrData>& corrs_data);
+
+  // Commit an estimated track and recursively triangulate its outliers.
+  size_t AddTrack(const Options& options,
+                  const std::vector<CorrData>& corrs_data,
+                  const std::vector<char>& inlier_mask,
+                  const Eigen::Vector3d& xyz);
 
   // Try to continue the 3D point with the given correspondences.
   size_t Continue(const Options& options,

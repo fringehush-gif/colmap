@@ -865,6 +865,8 @@ void IncrementalPipeline::TriangulateReconstruction(
   mapper.BeginReconstruction(reconstruction);
 
   LOG(INFO) << "Iterative triangulation";
+  auto tri_options = options_->Triangulation();
+  tri_options.num_threads = options_->num_threads;
   size_t image_idx = 0;
   for (const image_t image_id : reconstruction->RegImageIds()) {
     if (CheckIfStopped()) {
@@ -879,7 +881,7 @@ void IncrementalPipeline::TriangulateReconstruction(
               << mapper.ObservationManager().NumObservations(image_id)
               << " points";
 
-    mapper.TriangulateImage(options_->Triangulation(), image_id);
+    mapper.TriangulateImage(tri_options, image_id);
     VLOG(1) << "=> Triangulated "
             << (image.NumPoints3D() - num_existing_points3D) << " points";
   }

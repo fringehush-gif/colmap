@@ -77,6 +77,9 @@ void BindIncrementalTriangulator(py::module& m) {
           "random_seed",
           &Opts::random_seed,
           "PRNG seed for all stochastic methods during triangulation.")
+      .def_readwrite("num_threads",
+                     &Opts::num_threads,
+                     "Maximum number of threads for estimating new tracks.")
       .def("check", &Opts::Check);
   MakeDataclass(PyOpts);
 
