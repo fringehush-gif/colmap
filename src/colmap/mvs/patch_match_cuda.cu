@@ -1946,13 +1946,12 @@ Mat<float> PatchMatchCuda::GetSelProbMap() const {
   if (UsesCheckpointScratch(*sel_prob_map_, problem_.src_image_idxs.size())) {
     Mat<float> result(ref_width_, ref_height_, problem_.src_image_idxs.size());
     if (history_) {
-      std::memcpy(result.GetPtr(), history_.get(),
-                  result.GetData().size() * sizeof(float));
+      std::memcpy(result.GetPtr(), history_.get(), result.GetNumBytes());
       return result;
     }
     CUDA_SAFE_CALL(cudaMemcpy(result.GetPtr(),
                               prev_sel_prob_map_->GetPtr(),
-                              result.GetData().size() * sizeof(float),
+                              result.GetNumBytes(),
                               cudaMemcpyDeviceToHost));
     return result;
   }
@@ -2522,8 +2521,9 @@ void PatchMatchCuda::InitWorkspaceMemory() {
     int device = 0, can_map = 0;
     CUDA_SAFE_CALL(cudaGetDevice(&device));
     CUDA_SAFE_CALL(cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, device));
-    if (can_map && bytes <= (size_t{4} << 30) &&
-        !history_in_use.exchange(true)) {
+    const bool eligible = can_map && bytes <= (size_t{4} << 30);
+    const bool acquired = eligible && !history_in_use.exchange(true);
+    if (acquired) {
       float* raw = nullptr;
       const auto result = cudaHostAlloc(&raw, bytes, cudaHostAllocMapped);
       if (result != cudaSuccess) history_in_use.store(false);
@@ -2548,6 +2548,21 @@ void PatchMatchCuda::InitWorkspaceMemory() {
         CUDA_SAFE_CALL(result);
       }
     }
+    const char* storage = "mapped";
+    if (!history_) {
+      if (!can_map) {
+        storage = "device (mapping unsupported)";
+      } else if (!eligible) {
+        storage = "device (over 4 GiB)";
+      } else if (!acquired) {
+        storage = "device (mapping in use)";
+      } else {
+        storage = "device (mapping failed)";
+      }
+    }
+    VLOG(1) << "PatchMatch reference " << problem_.ref_image_idx << " GPU "
+            << device << " probability history: " << storage << ", " << bytes
+            << " dense bytes";
   }
 #endif
   if (!history_) {
