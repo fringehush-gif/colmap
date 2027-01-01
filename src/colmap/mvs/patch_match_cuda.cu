@@ -10,16 +10,17 @@
 #define _USE_MATH_DEFINES
 
 #include "colmap/mvs/patch_match_cuda.h"
-#include <cstdio>
-#include <atomic>
 #include "colmap/util/cuda.h"
 #include "colmap/util/cudacc.h"
 #include "colmap/util/logging.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <limits>
 #include <sstream>
 
@@ -1861,6 +1862,16 @@ void PatchMatchCuda::Run() {
       RunWithWindowSizeAndStep<11, 1>();
     } catch (...) {
       // Reject retries and probability export after a partial checkpoint sweep.
+#ifndef COLMAP_HIP_ENABLED
+      if (history_) {
+        // The rotation may still be reading mapped history after a copy error.
+        const auto status = cudaStreamSynchronize(nullptr);
+        if (status != cudaSuccess) {
+          std::fprintf(stderr, "Failed to drain mapped history: %s\n",
+                       cudaGetErrorString(status));
+        }
+      }
+#endif
       history_device_ = nullptr;
       history_.reset();
       prev_sel_prob_map_.reset();
@@ -1920,11 +1931,13 @@ void PatchMatchCuda::Run() {
 }
 
 DepthMap PatchMatchCuda::GetDepthMap() const {
+  THROW_CHECK(sel_prob_map_ != nullptr);
   return DepthMap(
       depth_map_->CopyToMat(), options_.depth_min, options_.depth_max);
 }
 
 NormalMap PatchMatchCuda::GetNormalMap() const {
+  THROW_CHECK(sel_prob_map_ != nullptr);
   return NormalMap(normal_map_->CopyToMat());
 }
 
@@ -1947,6 +1960,7 @@ Mat<float> PatchMatchCuda::GetSelProbMap() const {
 }
 
 std::vector<int> PatchMatchCuda::GetConsistentImageIdxs() const {
+  THROW_CHECK(sel_prob_map_ != nullptr);
   const Mat<uint8_t> mask = consistency_mask_->CopyToMat();
   std::vector<int> consistent_image_idxs;
   std::vector<int> pixel_consistent_image_idxs;
@@ -2518,8 +2532,8 @@ void PatchMatchCuda::InitWorkspaceMemory() {
         const auto mapping = cudaHostGetDevicePointer(&history_device_, raw, 0);
         if (mapping == cudaSuccess) {
           std::fill_n(raw, bytes / sizeof(float), 0.5f);
-          std::fprintf(stderr, "MAPPED_BYTES %zu\n", bytes);
-        } else if (mapping == cudaErrorNotSupported) {
+        } else if (mapping == cudaErrorMemoryAllocation ||
+                   mapping == cudaErrorNotSupported) {
           const auto status = cudaGetLastError();
           if (status != mapping) CUDA_SAFE_CALL(status);
           history_.reset();
@@ -2537,7 +2551,6 @@ void PatchMatchCuda::InitWorkspaceMemory() {
   }
 #endif
   if (!history_) {
-    if (scratch_height) std::fprintf(stderr, "DEVICE_HISTORY\n");
     prev_sel_prob_map_ =
         std::make_unique<GpuMat<float>>(ref_width_, ref_height_, sources);
   }
