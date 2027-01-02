@@ -100,8 +100,13 @@ class OptionsWidget : public QWidget {
 
   std::vector<std::pair<QSpinBox*, int*>> options_int_;
   std::vector<std::pair<QSpinBox*, int*>> options_int_unlimited_;
-  std::vector<std::pair<QDoubleSpinBox*, double*>> options_double_;
-  std::vector<std::pair<QDoubleSpinBox*, double*>> options_double_log_;
+  struct DoubleOption {
+    QDoubleSpinBox* spinbox;
+    double* value;
+    double displayed_value;
+  };
+  std::vector<DoubleOption> options_double_;
+  std::vector<DoubleOption> options_double_log_;
   std::vector<std::pair<QCheckBox*, bool*>> options_bool_;
   std::vector<std::pair<std::function<void()>, std::function<void()>>>
       options_enum_;

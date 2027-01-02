@@ -57,3 +57,9 @@ COLMAP_ADD_LIBRARY(
 if(MVS_ENABLED)
     target_link_libraries(colmap_ui PUBLIC colmap_mvs)
 endif()
+
+COLMAP_ADD_TEST(
+    NAME options_widget_test
+    SRCS options_widget_test.cc options_widget.cc
+    LINK_LIBS colmap_util Qt${QT_VERSION_MAJOR}::Widgets
+)
