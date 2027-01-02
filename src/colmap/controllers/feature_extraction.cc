@@ -4,6 +4,7 @@
 
 #include "colmap/feature/sift.h"
 #include "colmap/scene/database.h"
+#include "colmap/util/cancellation.h"
 #include "colmap/util/cuda.h"
 #include "colmap/util/file.h"
 #include "colmap/util/hash_containers.h"
@@ -251,10 +252,8 @@ class FeatureWriterThread : public Thread {
         if (!input_job.IsValid()) {
           break;
         }
-        if (IsStopped()) {
-          continue;
-        }
-
+        // The controller stops the queue on abort. Finish a result already
+        // popped even if a signal arrives before the database transaction.
         auto& image_data = input_job.Data();
 
         image_index += 1;
@@ -517,7 +516,12 @@ class FeatureExtractorController : public Thread {
     bool extractors_started = false;
     bool writer_started = false;
 
+    bool valid_setup = true;
     auto shutdown = [&](bool drain) {
+      // On interrupt, stop producing work but save completed extractions.
+      const bool finish_writes =
+          drain || (valid_setup && !first_exception &&
+                    ScopedSignalHandler::IsInterruptRequested());
       if (!drain) {
         if (readers_started) {
           read_queue->Clear();
@@ -529,9 +533,9 @@ class FeatureExtractorController : public Thread {
           extractor_queue_->Clear();
           extractor_queue_->Stop();
         }
-        if (writer_started) {
-          writer_queue_->Clear();
+        if (writer_started && !finish_writes) {
           writer_queue_->Stop();
+          writer_queue_->Clear();
         }
       }
       if (readers_started) {
@@ -556,7 +560,7 @@ class FeatureExtractorController : public Thread {
         extractors_started = false;
       }
       if (writer_started) {
-        if (drain) {
+        if (finish_writes) {
           writer_queue_->Wait();
           writer_queue_->Stop();
         }
@@ -565,7 +569,6 @@ class FeatureExtractorController : public Thread {
       }
     };
 
-    bool valid_setup = true;
     try {
       extractors_started = true;
       for (auto& extractor : extractors_) {
