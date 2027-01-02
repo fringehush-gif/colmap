@@ -401,11 +401,12 @@ class GlobalMapperBundleAdjustmentOptionsWidget : public OptionsWidget {
         &options->global_mapper->mapper.ba_skip_joint_optimization_stage,
         "skip_joint_optimization_stage");
 
+    AddOptionText(&options->global_mapper->mapper.ba_gpu_index, "gpu_index");
+
     if (bundle_adjustment.ceres) {
       AddSpacer();
       AddSection("Ceres");
       AddOptionBool(&bundle_adjustment.ceres->use_gpu, "use_gpu");
-      AddOptionText(&bundle_adjustment.ceres->gpu_index, "gpu_index");
       AddOptionDouble(&bundle_adjustment.ceres->loss_function_scale,
                       "loss_function_scale");
       AddOptionInt(&bundle_adjustment.ceres->solver_options.max_num_iterations,

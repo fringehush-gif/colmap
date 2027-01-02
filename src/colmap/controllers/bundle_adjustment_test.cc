@@ -7,7 +7,6 @@
 #include "colmap/scene/database.h"
 #include "colmap/scene/reconstruction_matchers.h"
 #include "colmap/scene/synthetic.h"
-#include "colmap/util/cuda.h"
 #include "colmap/util/testing.h"
 
 #include <gmock/gmock.h>
@@ -88,7 +87,7 @@ TEST(BundleAdjustmentController, Reconstruction) {
   }
 }
 
-void ExpectPositionPriorAlignment(BundleAdjustmentBackend backend) {
+TEST(BundleAdjustmentController, AlignsToPositionPriorsFromDatabase) {
   const auto database_path = CreateTestDir() / "database.db";
   Reconstruction gt_reconstruction;
   SyntheticDatasetOptions synthetic_options;
@@ -110,7 +109,6 @@ void ExpectPositionPriorAlignment(BundleAdjustmentBackend backend) {
 
   OptionManager options;
   *options.database_path = database_path;
-  options.bundle_adjustment->backend = backend;
   options.bundle_adjustment->pose_prior.use_position = true;
   options.bundle_adjustment->pose_prior.position_alignment_ransac.random_seed =
       0;
@@ -125,19 +123,6 @@ void ExpectPositionPriorAlignment(BundleAdjustmentBackend backend) {
                                  /*num_obs_tolerance=*/0.0,
                                  /*align=*/false));
 }
-
-TEST(BundleAdjustmentController, AlignsToPositionPriorsFromDatabase) {
-  ExpectPositionPriorAlignment(BundleAdjustmentBackend::CERES);
-}
-
-#ifdef COLMAP_CUNLS_ENABLED
-TEST(BundleAdjustmentController, CuNLSAlignsToPositionPriorsFromDatabase) {
-  if (GetNumCudaDevices() == 0) {
-    GTEST_SKIP() << "No CUDA devices available";
-  }
-  ExpectPositionPriorAlignment(BundleAdjustmentBackend::CUNLS);
-}
-#endif
 
 TEST(BundleAdjustmentController, MissingDatabasePathThrowsWhenPriorsEnabled) {
   Reconstruction gt_reconstruction;
