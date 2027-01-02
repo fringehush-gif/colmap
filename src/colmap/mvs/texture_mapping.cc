@@ -64,9 +64,10 @@ struct PackRect {
   size_t region_idx = 0;
 };
 
-// Per-region projected vertex positions and bounding box.
+using CameraProjection = std::array<float, 12>;
+
+// Per-region projected bounding box.
 struct RegionProjection {
-  std::vector<std::array<Eigen::Vector2f, 3>> face_projections;
   int bbox_x = 0;
   int bbox_y = 0;
   int bbox_width = 0;
@@ -424,73 +425,53 @@ std::vector<FaceRegion> ExtractFaceRegions(
   return regions;
 }
 
+std::array<Eigen::Vector2f, 3> ProjectFace(const PlyMesh& mesh,
+                                           const size_t face_idx,
+                                           const CameraProjection& camera,
+                                           const double scale) {
+  std::array<Eigen::Vector2f, 3> projected;
+  const auto indices = GetFaceIndices(mesh.faces[face_idx]);
+  for (size_t i = 0; i < projected.size(); ++i) {
+    projected[i] = ProjectPoint(camera.data(), GetVertex(mesh, indices[i]));
+  }
+  if (scale != 1.0) {
+    const float sf = static_cast<float>(scale);
+    for (auto& point : projected) {
+      point *= sf;
+    }
+  }
+  return projected;
+}
+
 std::vector<RegionProjection> ComputeRegionProjections(
     const PlyMesh& mesh,
     const std::vector<FaceRegion>& regions,
-    const std::vector<Image>& images) {
+    const std::vector<CameraProjection>& cameras,
+    const double scale) {
   std::vector<RegionProjection> projections(regions.size());
-
   for (size_t ri = 0; ri < regions.size(); ++ri) {
     const FaceRegion& region = regions[ri];
-    const Image& img = images[region.view_id];
     RegionProjection& rp = projections[ri];
-    rp.face_projections.resize(region.face_ids.size());
-
     float min_x = std::numeric_limits<float>::max();
     float min_y = std::numeric_limits<float>::max();
     float max_x = std::numeric_limits<float>::lowest();
     float max_y = std::numeric_limits<float>::lowest();
-
-    for (size_t i = 0; i < region.face_ids.size(); ++i) {
-      const size_t fi = region.face_ids[i];
-      const std::array<size_t, 3> idx = GetFaceIndices(mesh.faces[fi]);
-      for (int vi = 0; vi < 3; ++vi) {
-        const Eigen::Vector3f v = GetVertex(mesh, idx[vi]);
-        const Eigen::Vector2f p = ProjectPoint(img.GetP(), v);
-        rp.face_projections[i][vi] = p;
+    for (const size_t fi : region.face_ids) {
+      const auto projected =
+          ProjectFace(mesh, fi, cameras[region.view_id], scale);
+      for (const auto& p : projected) {
         min_x = std::min(min_x, p.x());
         min_y = std::min(min_y, p.y());
         max_x = std::max(max_x, p.x());
         max_y = std::max(max_y, p.y());
       }
     }
-
     rp.bbox_x = static_cast<int>(std::floor(min_x));
     rp.bbox_y = static_cast<int>(std::floor(min_y));
     rp.bbox_width = static_cast<int>(std::ceil(max_x)) - rp.bbox_x + 1;
     rp.bbox_height = static_cast<int>(std::ceil(max_y)) - rp.bbox_y + 1;
   }
-
   return projections;
-}
-
-void ScaleRegionProjections(std::vector<RegionProjection>& projections,
-                            const double scale) {
-  const float sf = static_cast<float>(scale);
-  for (auto& rp : projections) {
-    for (auto& fp : rp.face_projections) {
-      for (auto& p : fp) {
-        p *= sf;
-      }
-    }
-    // Recompute bounding box from scaled projections.
-    float min_x = std::numeric_limits<float>::max();
-    float min_y = std::numeric_limits<float>::max();
-    float max_x = std::numeric_limits<float>::lowest();
-    float max_y = std::numeric_limits<float>::lowest();
-    for (const auto& fp : rp.face_projections) {
-      for (const auto& p : fp) {
-        min_x = std::min(min_x, p.x());
-        min_y = std::min(min_y, p.y());
-        max_x = std::max(max_x, p.x());
-        max_y = std::max(max_y, p.y());
-      }
-    }
-    rp.bbox_x = static_cast<int>(std::floor(min_x));
-    rp.bbox_y = static_cast<int>(std::floor(min_y));
-    rp.bbox_width = static_cast<int>(std::ceil(max_x)) - rp.bbox_x + 1;
-    rp.bbox_height = static_cast<int>(std::ceil(max_y)) - rp.bbox_y + 1;
-  }
 }
 
 AtlasLayout PackAtlas(const std::vector<RegionProjection>& projections,
@@ -586,32 +567,42 @@ AtlasLayout PackAtlas(const std::vector<RegionProjection>& projections,
   return layout;
 }
 
+std::array<Eigen::Vector2f, 3> ComputeAtlasVerts(
+    const std::array<Eigen::Vector2f, 3>& projected,
+    const RegionProjection& rp,
+    const PackRect& placement) {
+  std::array<Eigen::Vector2f, 3> atlas_verts;
+  for (size_t i = 0; i < projected.size(); ++i) {
+    atlas_verts[i].x() = projected[i].x() - rp.bbox_x + placement.x;
+    atlas_verts[i].y() = projected[i].y() - rp.bbox_y + placement.y;
+  }
+  return atlas_verts;
+}
+
 std::vector<float> ComputeFaceUVs(
+    const PlyMesh& mesh,
     const std::vector<FaceRegion>& regions,
     const std::vector<RegionProjection>& projections,
     const AtlasLayout& layout,
-    const size_t num_faces) {
-  std::vector<float> uvs(num_faces * 6, 0.0f);
+    const std::vector<CameraProjection>& cameras,
+    const double scale) {
+  std::vector<float> uvs(mesh.faces.size() * 6, 0.0f);
   const float inv_atlas_width = 1.0f / static_cast<float>(layout.atlas_width);
   const float inv_atlas_height = 1.0f / static_cast<float>(layout.atlas_height);
-
   for (size_t ri = 0; ri < regions.size(); ++ri) {
     const FaceRegion& region = regions[ri];
-    const RegionProjection& rp = projections[ri];
-    const PackRect& placement = layout.placements[ri];
-
-    for (size_t i = 0; i < region.face_ids.size(); ++i) {
-      const size_t fi = region.face_ids[i];
-      for (int vi = 0; vi < 3; ++vi) {
-        const Eigen::Vector2f& proj = rp.face_projections[i][vi];
-        const float atlas_x = proj.x() - rp.bbox_x + placement.x;
-        const float atlas_y = proj.y() - rp.bbox_y + placement.y;
-        uvs[fi * 6 + vi * 2 + 0] = atlas_x * inv_atlas_width;
-        uvs[fi * 6 + vi * 2 + 1] = 1.0f - atlas_y * inv_atlas_height;
+    for (const size_t fi : region.face_ids) {
+      const auto projected =
+          ProjectFace(mesh, fi, cameras[region.view_id], scale);
+      const auto atlas_verts =
+          ComputeAtlasVerts(projected, projections[ri], layout.placements[ri]);
+      for (size_t vi = 0; vi < atlas_verts.size(); ++vi) {
+        uvs[fi * 6 + vi * 2 + 0] = atlas_verts[vi].x() * inv_atlas_width;
+        uvs[fi * 6 + vi * 2 + 1] =
+            1.0f - atlas_verts[vi].y() * inv_atlas_height;
       }
     }
   }
-
   return uvs;
 }
 
@@ -638,19 +629,6 @@ Eigen::Vector3f Barycentric(const Eigen::Vector2f& P,
   return Eigen::Vector3f(u, v, w);
 }
 
-// Compute atlas-space vertex positions for a face within a region.
-std::array<Eigen::Vector2f, 3> ComputeAtlasVerts(const RegionProjection& rp,
-                                                 const PackRect& placement,
-                                                 const size_t face_in_region) {
-  std::array<Eigen::Vector2f, 3> atlas_verts;
-  for (int vi = 0; vi < 3; ++vi) {
-    const Eigen::Vector2f& proj = rp.face_projections[face_in_region][vi];
-    atlas_verts[vi].x() = proj.x() - rp.bbox_x + placement.x;
-    atlas_verts[vi].y() = proj.y() - rp.bbox_y + placement.y;
-  }
-  return atlas_verts;
-}
-
 struct ColorCorrection {
   std::vector<NodeHashMap<size_t, size_t>> region_vert_maps;
   std::array<Eigen::VectorXd, 3> offsets;
@@ -663,6 +641,7 @@ void BakeTexture(Bitmap* atlas,
                  const std::vector<RegionProjection>& projections,
                  const AtlasLayout& layout,
                  const std::vector<Image>& images,
+                 const std::vector<CameraProjection>& cameras,
                  const MeshTextureMappingOptions& options,
                  const ColorCorrection* correction) {
   const int aw = layout.atlas_width;
@@ -689,8 +668,12 @@ void BakeTexture(Bitmap* atlas,
           }
         }
       }
+      const auto face_projection = ProjectFace(mesh,
+                                               region.face_ids[i],
+                                               cameras[region.view_id],
+                                               options.texture_scale_factor);
       const std::array<Eigen::Vector2f, 3> atlas_verts =
-          ComputeAtlasVerts(rp, placement, i);
+          ComputeAtlasVerts(face_projection, rp, placement);
 
       // Bounding box with 1-pixel border for seam coverage.
       const int min_px = std::max(
@@ -727,9 +710,8 @@ void BakeTexture(Bitmap* atlas,
           if (min_bary < -1e-4f) continue;
 
           const Eigen::Vector2f img_pos =
-              (bary.x() * rp.face_projections[i][0] +
-               bary.y() * rp.face_projections[i][1] +
-               bary.z() * rp.face_projections[i][2]) *
+              (bary.x() * face_projection[0] + bary.y() * face_projection[1] +
+               bary.z() * face_projection[2]) *
               texture_inv_scale_factor;
 
           // Projections are in continuous coordinates (pixel centers at
@@ -1116,15 +1098,15 @@ MeshTextureMappingResult MeshTextureMappingImpl(
         mesh, regions, images, adjacency, view_per_face, options);
   }
 
-  LOG(INFO) << "Computing region projections...";
-  std::vector<RegionProjection> projections =
-      ComputeRegionProjections(mesh, regions, images);
-
-  if (options.texture_scale_factor != 1.0) {
-    LOG(INFO) << "Scaling region projections by factor "
-              << options.texture_scale_factor << "...";
-    ScaleRegionProjections(projections, options.texture_scale_factor);
+  // Keep only camera metadata after owned image pixels are released.
+  std::vector<CameraProjection> cameras(images.size());
+  for (size_t i = 0; i < images.size(); ++i) {
+    std::copy_n(images[i].GetP(), cameras[i].size(), cameras[i].data());
   }
+
+  LOG(INFO) << "Computing region projections...";
+  std::vector<RegionProjection> projections = ComputeRegionProjections(
+      mesh, regions, cameras, options.texture_scale_factor);
 
   LOG(INFO) << "Packing texture atlas...";
   const AtlasLayout layout =
@@ -1133,10 +1115,6 @@ MeshTextureMappingResult MeshTextureMappingImpl(
   result.atlas_height = layout.atlas_height;
   LOG(INFO) << "Atlas size: " << layout.atlas_width << " x "
             << layout.atlas_height;
-
-  LOG(INFO) << "Computing face UVs...";
-  result.face_uvs =
-      ComputeFaceUVs(regions, projections, layout, mesh.faces.size());
 
   std::vector<bool> baked_mask;
   LOG(INFO) << "Baking texture...";
@@ -1150,6 +1128,7 @@ MeshTextureMappingResult MeshTextureMappingImpl(
               projections,
               layout,
               images,
+              cameras,
               options,
               correction ? &*correction : nullptr);
   correction.reset();
@@ -1160,6 +1139,14 @@ MeshTextureMappingResult MeshTextureMappingImpl(
     LOG(INFO) << "Inpainting atlas...";
     InpaintAtlas(&result.texture_atlas, baked_mask, options.inpaint_radius);
   }
+
+  LOG(INFO) << "Computing face UVs...";
+  result.face_uvs = ComputeFaceUVs(mesh,
+                                   regions,
+                                   projections,
+                                   layout,
+                                   cameras,
+                                   options.texture_scale_factor);
 
   LOG(INFO) << "Surface texture mapping complete";
   return result;
