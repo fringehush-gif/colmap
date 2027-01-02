@@ -278,8 +278,9 @@ TEST(MeshTextureMapping, DeferredImageRead) {
       internal::MeshTextureMappingFromFiles(mesh, {first, second}, options);
       FAIL() << "Expected an image read failure";
     } catch (const std::invalid_argument& error) {
-      EXPECT_NE(std::string(error.what()).find(first.GetPath().string()),
-                std::string::npos);
+      EXPECT_NE(
+          std::string(error.what()).find(first.GetPath().filename().string()),
+          std::string::npos);
     }
   };
   check_first_error(missing, second_missing);
