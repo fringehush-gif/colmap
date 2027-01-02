@@ -1466,6 +1466,7 @@ void OptionManager::ResetOptions(const bool reset_paths) {
   BundleAdjustmentOptions ba_defaults;
   reset_shared_options(bundle_adjustment->ceres, ba_defaults.ceres);
   reset_shared_options(bundle_adjustment->caspar, ba_defaults.caspar);
+  reset_shared_options(bundle_adjustment->cunls, ba_defaults.cunls);
   *bundle_adjustment = std::move(ba_defaults);
   *mapper = IncrementalPipelineOptions();
   GlobalPipelineOptions global_defaults;
@@ -1473,6 +1474,8 @@ void OptionManager::ResetOptions(const bool reset_paths) {
                        global_defaults.mapper.bundle_adjustment.ceres);
   reset_shared_options(global_mapper->mapper.bundle_adjustment.caspar,
                        global_defaults.mapper.bundle_adjustment.caspar);
+  reset_shared_options(global_mapper->mapper.bundle_adjustment.cunls,
+                       global_defaults.mapper.bundle_adjustment.cunls);
   *global_mapper = std::move(global_defaults);
   *hierarchical_mapper = HierarchicalPipelineOptions();
   *gravity_refiner = GravityRefinerOptions();

@@ -7,6 +7,7 @@
 #include "colmap/controllers/incremental_pipeline.h"
 #include "colmap/estimators/bundle_adjustment_caspar.h"
 #include "colmap/estimators/bundle_adjustment_ceres.h"
+#include "colmap/estimators/bundle_adjustment_cunls.h"
 #include "colmap/estimators/two_view_geometry.h"
 #include "colmap/feature/aliked.h"
 #include "colmap/feature/flexglue.h"
@@ -53,15 +54,19 @@ TEST(OptionManager, ResetOptions) {
         options.feature_matching->flexglue,
         options.bundle_adjustment->ceres,
         options.bundle_adjustment->caspar,
+        options.bundle_adjustment->cunls,
         options.global_mapper->mapper.bundle_adjustment.ceres,
-        options.global_mapper->mapper.bundle_adjustment.caspar);
+        options.global_mapper->mapper.bundle_adjustment.caspar,
+        options.global_mapper->mapper.bundle_adjustment.cunls);
   };
   const auto previous_backends = backend_options();
   options.feature_extraction->sift->max_num_features = 123;
   options.feature_matching->sift->max_ratio = 0.3;
   options.bundle_adjustment->ceres->solver_options.max_num_iterations = 3;
+  options.bundle_adjustment->cunls->max_num_iterations = 7;
   options.global_mapper->mapper.bundle_adjustment.ceres->solver_options
       .max_num_iterations = 4;
+  options.global_mapper->mapper.bundle_adjustment.cunls->max_num_iterations = 9;
   options.two_view_geometry->ransac_options.max_error = 0.5;
   *options.database_path = "/test/path";
   *options.image_path = "/test/images";
@@ -81,6 +86,12 @@ TEST(OptionManager, ResetOptions) {
                 ->solver_options.max_num_iterations,
             defaults.global_mapper->mapper.bundle_adjustment.ceres
                 ->solver_options.max_num_iterations);
+  EXPECT_EQ(options.bundle_adjustment->cunls->max_num_iterations,
+            defaults.bundle_adjustment->cunls->max_num_iterations);
+  EXPECT_EQ(
+      options.global_mapper->mapper.bundle_adjustment.cunls->max_num_iterations,
+      defaults.global_mapper->mapper.bundle_adjustment.cunls
+          ->max_num_iterations);
   EXPECT_EQ(options.two_view_geometry->ransac_options.max_error,
             defaults.two_view_geometry->ransac_options.max_error);
   EXPECT_EQ(*options.database_path, "");
@@ -96,8 +107,12 @@ TEST(OptionManager, ResetOptions) {
   EXPECT_EQ(options.feature_extraction->num_threads, original_num_threads);
 
   options.feature_matching->sift.reset();
+  options.bundle_adjustment->cunls.reset();
+  options.global_mapper->mapper.bundle_adjustment.cunls.reset();
   options.ResetOptions(/*reset_paths=*/false);
   EXPECT_NE(options.feature_matching->sift, nullptr);
+  EXPECT_NE(options.bundle_adjustment->cunls, nullptr);
+  EXPECT_NE(options.global_mapper->mapper.bundle_adjustment.cunls, nullptr);
 }
 
 TEST(OptionManager, AddOptionsIdempotent) {
