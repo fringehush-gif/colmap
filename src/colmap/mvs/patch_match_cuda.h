@@ -78,7 +78,7 @@ class PatchMatchCuda {
   // where n is the number of source images and:
   //
   //    S(i) = [K_i(0, 0), K_i(0, 2), K_i(1, 1), K_i(1, 2), R_i(:), T_i(:)
-  //            C_i(:), P(:), P^-1(:)]
+  //            C_i(:), P(:), P^-1(:), depth_transposed]
   //
   // where i denotes the index of the source image and K is its calibration.
   // R, T, C, P, P^-1 denote the relative rotation, translation, camera

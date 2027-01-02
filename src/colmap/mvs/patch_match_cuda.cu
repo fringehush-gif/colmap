@@ -47,23 +47,24 @@ struct RefCamera {
   float inv_K[4];  // 1/fx, -cx/fx, 1/fy, -cy/fy
 };
 
-// All layers share a texture extent. Only smaller sources need zero padding.
+// All layers share a texture extent. A source returned in scratch must
+// already fill that extent, so padding cannot invalidate its pointer.
 template <typename T, typename GetSource>
 void UploadSourceLayers(CudaArrayLayeredTexture<T>& texture,
-                        const GetSource& get_source) {
+                        const GetSource& get_source,
+                        std::vector<T>& scratch) {
   const size_t width = texture.GetWidth();
   const size_t height = texture.GetHeight();
-  std::vector<T> padded;
   for (size_t i = 0; i < texture.GetDepth(); ++i) {
     auto [w, h, data] = get_source(i);
     if (w != width || h != height) {
       THROW_CHECK_LE(w, width);
       THROW_CHECK_LE(h, height);
-      padded.assign(width * height, T{});
+      scratch.assign(width * height, T{});
       for (size_t row = 0; row < h; ++row) {
-        std::copy_n(data + row * w, w, padded.data() + row * width);
+        std::copy_n(data + row * w, w, scratch.data() + row * width);
       }
-      data = padded.data();
+      data = scratch.data();
     }
     texture.CopyHostLayer(i, data);
   }
@@ -655,8 +656,12 @@ __device__ inline float ComputeGeomConsistencyCost(
                        P[6] * forward_point[2] + P[7]);
 
   // Extract depth in source image.
-  const float src_depth = tex2DLayered<float>(
-      src_depth_maps_texture, src_col + 0.5f, src_row + 0.5f, image_idx);
+  const bool transposed = tex2D<float>(poses_texture, 43, image_idx) != 0;
+  const float src_depth =
+      tex2DLayered<float>(src_depth_maps_texture,
+                          (transposed ? src_row : src_col) + 0.5f,
+                          (transposed ? src_col : src_row) + 0.5f,
+                          image_idx);
 
   // Projection outside of source image.
   if (src_depth == 0.0f) {
@@ -1636,8 +1641,11 @@ void PatchMatchCuda::InitSourceImages() {
   // Determine maximum image size.
   size_t max_width = 0;
   size_t max_height = 0;
+  size_t max_short_side = 0;
   for (const auto image_idx : problem_.src_image_idxs) {
     const Image& image = problem_.images->at(image_idx);
+    max_short_side =
+        std::max(max_short_side, std::min(image.GetWidth(), image.GetHeight()));
     if (image.GetWidth() > max_width) {
       max_width = image.GetWidth();
     }
@@ -1674,16 +1682,25 @@ void PatchMatchCuda::InitSourceImages() {
     texture_desc.normalizedCoords = false;
     src_images_texture_ = std::make_unique<CudaArrayLayeredTexture<uint8_t>>(
         texture_desc, max_width, max_height, problem_.src_image_idxs.size());
-    UploadSourceLayers(*src_images_texture_, [&](size_t i) {
-      const auto& image = problem_.images->at(problem_.src_image_idxs[i]);
-      return std::make_tuple(image.GetWidth(),
-                             image.GetHeight(),
-                             image.GetBitmap().RowMajorData().data());
-    });
+    std::vector<uint8_t> padded;
+    UploadSourceLayers(
+        *src_images_texture_,
+        [&](size_t i) {
+          const auto& image = problem_.images->at(problem_.src_image_idxs[i]);
+          return std::make_tuple(image.GetWidth(),
+                                 image.GetHeight(),
+                                 image.GetBitmap().RowMajorData().data());
+        },
+        padded);
   }
 
   // Upload source depth maps to device.
   if (options_.geom_consistency) {
+    if (max_width >= max_height) {
+      max_height = max_short_side;
+    } else {
+      max_width = max_short_side;
+    }
     // Create source depth maps texture.
     cudaTextureDesc texture_desc;
     memset(&texture_desc, 0, sizeof(texture_desc));
@@ -1695,11 +1712,31 @@ void PatchMatchCuda::InitSourceImages() {
     texture_desc.normalizedCoords = false;
     src_depth_maps_texture_ = std::make_unique<CudaArrayLayeredTexture<float>>(
         texture_desc, max_width, max_height, problem_.src_image_idxs.size());
-    UploadSourceLayers(*src_depth_maps_texture_, [&](size_t i) {
-      const auto& depth = problem_.depth_maps->at(problem_.src_image_idxs[i]);
-      return std::make_tuple(
-          depth.GetWidth(), depth.GetHeight(), depth.GetPtr());
-    });
+    std::vector<float> scratch;
+    UploadSourceLayers(
+        *src_depth_maps_texture_,
+        [&](size_t i) {
+          const auto& depth =
+              problem_.depth_maps->at(problem_.src_image_idxs[i]);
+          if (depth.GetWidth() > max_width || depth.GetHeight() > max_height) {
+            scratch.assign(max_width * max_height, 0.0f);
+            constexpr size_t kTile = 32;
+            for (size_t y = 0; y < depth.GetHeight(); y += kTile) {
+              const size_t end = std::min(y + kTile, depth.GetHeight());
+              for (size_t x = 0; x < depth.GetWidth(); ++x) {
+                for (size_t r = y; r < end; ++r) {
+                  scratch[x * max_width + r] = depth.Get(r, x);
+                }
+              }
+            }
+            return std::make_tuple(max_width,
+                                   max_height,
+                                   static_cast<const float*>(scratch.data()));
+          }
+          return std::make_tuple(
+              depth.GetWidth(), depth.GetHeight(), depth.GetPtr());
+        },
+        scratch);
   }
 }
 
@@ -1762,7 +1799,7 @@ void PatchMatchCuda::InitTransforms() {
   texture_desc.normalizedCoords = false;
 
   for (size_t i = 0; i < 4; ++i) {
-    const size_t kNumTformParams = 4 + 9 + 3 + 3 + 12 + 12;
+    const size_t kNumTformParams = 4 + 9 + 3 + 3 + 12 + 12 + 1;
     std::vector<float> poses_host_data(kNumTformParams *
                                        problem_.src_image_idxs.size());
     int offset = 0;
@@ -1801,6 +1838,10 @@ void PatchMatchCuda::InitTransforms() {
       ComposeInverseProjectionMatrix(src_K, rel_R, rel_T, inv_P);
       memcpy(poses_host_data.data() + offset, inv_P, 12 * sizeof(float));
       offset += 12;
+      poses_host_data[offset++] =
+          src_depth_maps_texture_ &&
+          (image.GetWidth() > src_depth_maps_texture_->GetWidth() ||
+           image.GetHeight() > src_depth_maps_texture_->GetHeight());
     }
 
     poses_texture_[i] = CudaArrayLayeredTexture<float>::FromHostArray(
