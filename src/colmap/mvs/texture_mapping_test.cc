@@ -4,12 +4,16 @@
 
 #include "colmap/util/testing.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <Eigen/Core>
 #include <gtest/gtest.h>
 
 namespace colmap {
@@ -567,19 +571,61 @@ TEST(MeshTextureMapping, SharedEdgeIncidence) {
 
 TEST(MeshTextureMapping, UVRange) {
   const PlyMesh mesh = MakeTriangleMesh();
-  std::vector<Image> images;
-  images.push_back(MakeTestImage(256, 256, BitmapColor<uint8_t>(128)));
+  std::vector<Image> images{MakeTestImage(64, 64, BitmapColor<uint8_t>(128))};
+  Bitmap gradient(64, 64, /*as_rgb=*/true);
+  for (int y = 0; y < 64; ++y) {
+    for (int x = 0; x < 64; ++x) {
+      gradient.SetPixel(x, y, BitmapColor<uint8_t>(x, y, x + y));
+    }
+  }
+  images[0].SetBitmap(std::move(gradient));
 
   MeshTextureMappingOptions options;
   options.apply_color_correction = false;
   options.view_selection_smoothing_iterations = 0;
   options.inpaint_radius = 0;
 
-  const auto result = MeshTextureMapping(mesh, images, options);
+  for (const double scale : {1.0, 0.37}) {
+    SCOPED_TRACE(scale);
+    options.texture_scale_factor = scale;
+    const auto result = MeshTextureMapping(mesh, images, options);
+    ASSERT_EQ(result.face_view_ids, (std::vector<int>{0, 0}));
+    const auto owned = internal::MeshTextureMappingOwned(mesh, images, options);
+    EXPECT_EQ(owned.face_uvs, result.face_uvs);
+    EXPECT_EQ(owned.texture_atlas.RowMajorData(),
+              result.texture_atlas.RowMajorData());
 
-  for (size_t i = 0; i < result.face_uvs.size(); ++i) {
-    EXPECT_GE(result.face_uvs[i], 0.0f) << "UV index " << i;
-    EXPECT_LE(result.face_uvs[i], 1.0f) << "UV index " << i;
+    std::array<Eigen::Vector2f, 4> projected;
+    const Eigen::Map<const Eigen::Matrix<float, 3, 4, Eigen::RowMajor>> camera(
+        images[0].GetP());
+    float min_x = std::numeric_limits<float>::max();
+    float min_y = std::numeric_limits<float>::max();
+    for (size_t i = 0; i < projected.size(); ++i) {
+      const auto& v = mesh.vertices[i];
+      const Eigen::Vector3f p = camera * Eigen::Vector4f(v.x, v.y, v.z, 1);
+      projected[i] = p.head<2>() / p.z();
+      projected[i] *= static_cast<float>(scale);
+      min_x = std::min(min_x, projected[i].x());
+      min_y = std::min(min_y, projected[i].y());
+    }
+    const float inv_width = 1.0f / result.atlas_width;
+    const float inv_height = 1.0f / result.atlas_height;
+    for (size_t fi = 0; fi < mesh.faces.size(); ++fi) {
+      const auto& face = mesh.faces[fi];
+      const std::array<size_t, 3> indices{
+          face.vertex_idx1, face.vertex_idx2, face.vertex_idx3};
+      for (size_t vi = 0; vi < indices.size(); ++vi) {
+        const auto& p = projected[indices[vi]];
+        const float x = p.x() - std::floor(min_x) + options.atlas_patch_padding;
+        const float y = p.y() - std::floor(min_y) + options.atlas_patch_padding;
+        EXPECT_EQ(result.face_uvs[fi * 6 + vi * 2], x * inv_width);
+        EXPECT_EQ(result.face_uvs[fi * 6 + vi * 2 + 1], 1.0f - y * inv_height);
+      }
+    }
+    for (const float uv : result.face_uvs) {
+      EXPECT_GE(uv, 0.0f);
+      EXPECT_LE(uv, 1.0f);
+    }
   }
 }
 
