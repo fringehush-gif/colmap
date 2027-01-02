@@ -5,11 +5,13 @@
 #include "colmap/util/hash_containers.h"
 #include "colmap/util/logging.h"
 #include "colmap/util/misc.h"
+#include "colmap/util/threading.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <queue>
 #include <variant>
@@ -1012,9 +1014,9 @@ void MeshTextureMappingOptions::Print() const {
 
 namespace {
 
-void ReadTextureImages(std::vector<Image>& images) {
+void ReadTextureImages(std::vector<Image>& images, const int num_threads) {
   LOG(INFO) << "Loading " << images.size() << " images...";
-  for (auto& image : images) {
+  const auto read_image = [](Image& image) {
     Bitmap bitmap;
     THROW_CHECK(bitmap.Read(image.GetPath(), /*as_rgb=*/true))
         << "Failed to read image: " << image.GetPath();
@@ -1024,6 +1026,33 @@ void ReadTextureImages(std::vector<Image>& images) {
                      static_cast<int>(image.GetHeight()));
     }
     image.SetBitmap(std::move(bitmap));
+  };
+  const size_t workers =
+      std::min<size_t>(images.size(), GetEffectiveNumThreads(num_threads));
+  if (workers <= 1) {
+    for (auto& image : images) {
+      read_image(image);
+    }
+    return;
+  }
+
+  // Preserve the first failure in input order and its original exception type.
+  std::vector<std::exception_ptr> errors(images.size());
+  ThreadPool pool(static_cast<int>(workers));
+  for (size_t i = 0; i < images.size(); ++i) {
+    pool.AddTask([&, i]() {
+      try {
+        read_image(images[i]);
+      } catch (...) {
+        errors[i] = std::current_exception();
+      }
+    });
+  }
+  pool.Wait();
+  for (const auto& error : errors) {
+    if (error) {
+      std::rethrow_exception(error);
+    }
   }
 }
 
@@ -1044,7 +1073,7 @@ MeshTextureMappingResult MeshTextureMappingImpl(
   MeshTextureMappingResult result;
 
   if (mesh.faces.empty() || mesh.vertices.empty()) {
-    if (read_from_files) ReadTextureImages(*owned_images);
+    if (read_from_files) ReadTextureImages(*owned_images, options.num_threads);
     result.face_view_ids.assign(mesh.faces.size(), -1);
     result.face_uvs.assign(mesh.faces.size() * 6, 0.0f);
     return result;
@@ -1066,7 +1095,7 @@ MeshTextureMappingResult MeshTextureMappingImpl(
                                             view_per_face.end(),
                                             [](const int v) { return v >= 0; });
   if (num_assigned == 0) {
-    if (read_from_files) ReadTextureImages(*owned_images);
+    if (read_from_files) ReadTextureImages(*owned_images, options.num_threads);
     LOG(WARNING) << "No faces were assigned to any view";
     result.face_uvs.assign(mesh.faces.size() * 6, 0.0f);
     return result;
@@ -1079,7 +1108,7 @@ MeshTextureMappingResult MeshTextureMappingImpl(
       ExtractFaceRegions(view_per_face, adjacency, mesh.faces.size());
   LOG(INFO) << "Found " << regions.size() << " regions";
 
-  if (read_from_files) ReadTextureImages(*owned_images);
+  if (read_from_files) ReadTextureImages(*owned_images, options.num_threads);
   std::optional<ColorCorrection> correction;
   if (options.apply_color_correction) {
     LOG(INFO) << "Computing global color correction...";
