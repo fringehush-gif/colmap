@@ -126,7 +126,7 @@ QDoubleSpinBox* OptionsWidget::AddOptionDouble(double* option,
 
   AddOptionRow(label_text, spinbox, option);
 
-  options_double_.emplace_back(spinbox, option);
+  options_double_.push_back({spinbox, option, spinbox->value()});
 
   return spinbox;
 }
@@ -142,11 +142,11 @@ QDoubleSpinBox* OptionsWidget::AddOptionDoubleLog(double* option,
   spinbox->setMaximum(max);
   spinbox->setSingleStep(step);
   spinbox->setDecimals(decimals);
-  spinbox->setValue(*option);
+  spinbox->setValue(*option > 0 ? std::log10(*option) : min);
 
   AddOptionRow(label_text, spinbox, option);
 
-  options_double_log_.emplace_back(spinbox, option);
+  options_double_log_.push_back({spinbox, option, spinbox->value()});
 
   return spinbox;
 }
@@ -235,11 +235,14 @@ void OptionsWidget::ReadOptions() {
   }
 
   for (auto& option : options_double_) {
-    option.first->setValue(*option.second);
+    option.spinbox->setValue(*option.value);
+    option.displayed_value = option.spinbox->value();
   }
 
   for (auto& option : options_double_log_) {
-    option.first->setValue(std::log10(*option.second));
+    option.spinbox->setValue(*option.value > 0 ? std::log10(*option.value)
+                                               : option.spinbox->minimum());
+    option.displayed_value = option.spinbox->value();
   }
 
   for (auto& option : options_bool_) {
@@ -269,11 +272,17 @@ void OptionsWidget::WriteOptions() {
   }
 
   for (auto& option : options_double_) {
-    *option.second = option.first->value();
+    if (option.spinbox->value() != option.displayed_value) {
+      *option.value = option.spinbox->value();
+      option.displayed_value = option.spinbox->value();
+    }
   }
 
   for (auto& option : options_double_log_) {
-    *option.second = std::pow(10, option.first->value());
+    if (option.spinbox->value() != option.displayed_value) {
+      *option.value = std::pow(10, option.spinbox->value());
+      option.displayed_value = option.spinbox->value();
+    }
   }
 
   for (auto& option : options_bool_) {
