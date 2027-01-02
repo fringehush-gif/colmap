@@ -43,8 +43,16 @@ TEST(PatchMatchCuda, OverlappingProbabilityHistory) {
   }
   PatchMatch::Problem problem;
   problem.ref_image_idx = 0;
-  problem.src_image_idxs = {2, 1};
+  problem.src_image_idxs = {1, 2};
   problem.images = &images;
+
+  // A default solver must leave the mapping slot available.
+  ASSERT_FALSE(options.use_mapped_probability_history);
+  PatchMatchCuda device(options, problem);
+  device.Run();
+
+  options.use_mapped_probability_history = true;
+  problem.src_image_idxs = {2, 1};
 
   // Keep the first history alive while the second solver runs. On a
   // mapping-capable device the second must fall back to device storage.
@@ -59,6 +67,7 @@ TEST(PatchMatchCuda, OverlappingProbabilityHistory) {
   problem.src_image_idxs = {1, 2};
   PatchMatchCuda second(options, problem);
   second.Run();
+  EXPECT_EQ(device.GetSelProbMap().GetData(), second.GetSelProbMap().GetData());
   EXPECT_NE(probabilities.GetData(), second.GetSelProbMap().GetData());
   EXPECT_EQ(probabilities.GetData(), first->GetSelProbMap().GetData());
 

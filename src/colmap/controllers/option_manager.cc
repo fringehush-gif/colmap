@@ -1155,6 +1155,10 @@ void OptionManager::AddPatchMatchStereoOptions() {
                    &patch_match_stereo->write_consistency_graph);
   AddDefaultOption("PatchMatchStereo.num_threads",
                    &patch_match_stereo->num_threads);
+  AddDefaultOption("PatchMatchStereo.use_mapped_probability_history",
+                   &patch_match_stereo->use_mapped_probability_history,
+                   "Allow eligible CUDA checkpoints to use mapped host RAM "
+                   "for probability history.");
 }
 
 void OptionManager::AddStereoFusionOptions() {

@@ -94,6 +94,11 @@ struct PatchMatchOptions {
   // Whether to write the consistency graph.
   bool write_consistency_graph = false;
 
+  // Allow one eligible CUDA checkpoint solver per process to keep up to
+  // 4 GiB of probability history in mapped host RAM instead of device memory.
+  // This can reduce VRAM use at the expense of host memory and speed.
+  bool use_mapped_probability_history = false;
+
   void Print() const;
   bool Check() const;
 };

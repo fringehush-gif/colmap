@@ -39,6 +39,7 @@ void PatchMatchOptions::Print() const {
   PrintOption(write_consistency_graph);
   PrintOption(allow_missing_files);
   PrintOption(num_threads);
+  PrintOption(use_mapped_probability_history);
 }
 
 bool PatchMatchOptions::Check() const {
