@@ -270,17 +270,17 @@ int CameraModelExpectedNumParams(const CameraModel model) {
     case CameraModel::kEquirectangular:
       return 2;
     case CameraModel::kSimplePinhole:
+    case CameraModel::kSimpleFisheye:
       return 3;
     case CameraModel::kPinhole:
     case CameraModel::kSimpleRadial:
     case CameraModel::kSimpleRadialFisheye:
     case CameraModel::kSimpleDivision:
-    case CameraModel::kSimpleFisheye:
+    case CameraModel::kFisheye:
       return 4;
     case CameraModel::kRadial:
     case CameraModel::kRadialFisheye:
     case CameraModel::kDivision:
-    case CameraModel::kFisheye:
     case CameraModel::kFOV:
     case CameraModel::kSkewedPinhole:
       return 5;
@@ -824,6 +824,7 @@ bool LaunchReprojectionKernel(const CameraModel model,
             default:
               return false;
           }
+          break;
         }
         return false;
     }
