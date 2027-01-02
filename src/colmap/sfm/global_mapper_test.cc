@@ -2,6 +2,7 @@
 
 #include "colmap/sfm/global_mapper.h"
 
+#include "colmap/estimators/bundle_adjustment_cunls.h"
 #include "colmap/scene/database_cache.h"
 #include "colmap/scene/database_sqlite.h"
 #include "colmap/scene/reconstruction_matchers.h"
@@ -197,6 +198,16 @@ TEST(GlobalMapper, WithGivenPoseGraph) {
   EXPECT_FALSE(reconstruction->ExistsImage(kIsolatedImageId));
   EXPECT_EQ(reconstruction->NumRegImages(),
             gt_reconstruction.NumRegImages() - 1);
+}
+
+TEST(GlobalMapperOptions, BaGpuIndexPropagatesToCuNLS) {
+  GlobalMapperOptions options;
+  options.bundle_adjustment.cunls->gpu_index = "7";
+  for (const std::string gpu_index : {"-1", "0", "1"}) {
+    options.ba_gpu_index = gpu_index;
+    EXPECT_EQ(options.BundleAdjustment().cunls->gpu_index, gpu_index);
+    EXPECT_EQ(options.bundle_adjustment.cunls->gpu_index, "7");
+  }
 }
 
 TEST(GlobalMapperOptions, RefineSensorFromRigPropagatesToSubOptions) {
