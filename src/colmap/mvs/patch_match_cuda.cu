@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <sstream>
+#include <tuple>
 
 // The number of threads per Cuda thread block. Warning: Do not change this
 // value, since the templated window sizes rely on this value.
@@ -45,6 +46,29 @@ struct RefCamera {
   float K[4];      // fx, cx, fy, cy
   float inv_K[4];  // 1/fx, -cx/fx, 1/fy, -cy/fy
 };
+
+// All layers share a texture extent. A source returned in scratch must
+// already fill that extent, so padding cannot invalidate its pointer.
+template <typename T, typename GetSource>
+void UploadSourceLayers(CudaArrayLayeredTexture<T>& texture,
+                        const GetSource& get_source,
+                        std::vector<T>& scratch) {
+  const size_t width = texture.GetWidth();
+  const size_t height = texture.GetHeight();
+  for (size_t i = 0; i < texture.GetDepth(); ++i) {
+    auto [w, h, data] = get_source(i);
+    if (w != width || h != height) {
+      THROW_CHECK_LE(w, width);
+      THROW_CHECK_LE(h, height);
+      scratch.assign(width * height, T{});
+      for (size_t row = 0; row < h; ++row) {
+        std::copy_n(data + row * w, w, scratch.data() + row * width);
+      }
+      data = scratch.data();
+    }
+    texture.CopyHostLayer(i, data);
+  }
+}
 
 }  // namespace
 
@@ -1620,8 +1644,8 @@ void PatchMatchCuda::InitSourceImages() {
   size_t max_short_side = 0;
   for (const auto image_idx : problem_.src_image_idxs) {
     const Image& image = problem_.images->at(image_idx);
-    max_short_side = std::max(max_short_side,
-                              std::min(image.GetWidth(), image.GetHeight()));
+    max_short_side =
+        std::max(max_short_side, std::min(image.GetWidth(), image.GetHeight()));
     if (image.GetWidth() > max_width) {
       max_width = image.GetWidth();
     }
@@ -1632,30 +1656,6 @@ void PatchMatchCuda::InitSourceImages() {
 
   // Upload source images to device.
   {
-    // Copy source images to contiguous memory block.
-    const uint8_t kDefaultValue = 0;
-    std::vector<uint8_t> src_images_host_data(
-        static_cast<size_t>(max_width * max_height *
-                            problem_.src_image_idxs.size()),
-        kDefaultValue);
-    for (size_t i = 0; i < problem_.src_image_idxs.size(); ++i) {
-      const Image& image = problem_.images->at(problem_.src_image_idxs[i]);
-      const Bitmap& bitmap = image.GetBitmap();
-      // The texture reads each layer with a row stride of max_width, while
-      // the bitmap rows are packed with the image's own width. Images
-      // narrower than max_width must therefore be copied row by row - a
-      // single contiguous copy would displace row r by r * (max_width -
-      // width) pixels. Example for a 2x2 image in a 3-wide layer:
-      //   bitmap [a b; c d] -> contiguous copy [a b c; d 0 0] (wrong)
-      //                        row-wise copy   [a b 0; c d 0] (correct)
-      const uint8_t* src = bitmap.RowMajorData().data();
-      uint8_t* dest = src_images_host_data.data() + max_width * max_height * i;
-      for (size_t r = 0; r < image.GetHeight(); ++r) {
-        memcpy(dest, src + r * image.GetWidth(), image.GetWidth());
-        dest += max_width;
-      }
-    }
-
     // Create source images texture.
     cudaTextureDesc texture_desc;
     memset(&texture_desc, 0, sizeof(texture_desc));
@@ -1680,54 +1680,27 @@ void PatchMatchCuda::InitSourceImages() {
 #endif
     texture_desc.readMode = cudaReadModeNormalizedFloat;
     texture_desc.normalizedCoords = false;
-    src_images_texture_ = CudaArrayLayeredTexture<uint8_t>::FromHostArray(
-        texture_desc,
-        max_width,
-        max_height,
-        problem_.src_image_idxs.size(),
-        src_images_host_data.data());
+    src_images_texture_ = std::make_unique<CudaArrayLayeredTexture<uint8_t>>(
+        texture_desc, max_width, max_height, problem_.src_image_idxs.size());
+    std::vector<uint8_t> padded;
+    UploadSourceLayers(
+        *src_images_texture_,
+        [&](size_t i) {
+          const auto& image = problem_.images->at(problem_.src_image_idxs[i]);
+          return std::make_tuple(image.GetWidth(),
+                                 image.GetHeight(),
+                                 image.GetBitmap().RowMajorData().data());
+        },
+        padded);
   }
 
   // Upload source depth maps to device.
   if (options_.geom_consistency) {
-    // Keep the longer extent. Only layers that exceed the new shorter
-    // extent need transposing. Point sampling preserves the exact texel.
     if (max_width >= max_height) {
       max_height = max_short_side;
     } else {
       max_width = max_short_side;
     }
-    const float kDefaultValue = 0.0f;
-    std::vector<float> src_depth_maps_host_data(
-        static_cast<size_t>(max_width * max_height *
-                            problem_.src_image_idxs.size()),
-        kDefaultValue);
-    for (size_t i = 0; i < problem_.src_image_idxs.size(); ++i) {
-      const DepthMap& depth_map =
-          problem_.depth_maps->at(problem_.src_image_idxs[i]);
-      float* dest =
-          src_depth_maps_host_data.data() + max_width * max_height * i;
-      if (depth_map.GetWidth() > max_width ||
-          depth_map.GetHeight() > max_height) {
-        constexpr size_t kTile = 32;
-        for (size_t y = 0; y < depth_map.GetHeight(); y += kTile) {
-          const size_t end = std::min(y + kTile, depth_map.GetHeight());
-          for (size_t x = 0; x < depth_map.GetWidth(); ++x) {
-            for (size_t r = y; r < end; ++r) {
-              dest[x * max_width + r] = depth_map.Get(r, x);
-            }
-          }
-        }
-        continue;
-      }
-      for (size_t r = 0; r < depth_map.GetHeight(); ++r) {
-        memcpy(dest,
-               depth_map.GetPtr() + r * depth_map.GetWidth(),
-               depth_map.GetWidth() * sizeof(float));
-        dest += max_width;
-      }
-    }
-
     // Create source depth maps texture.
     cudaTextureDesc texture_desc;
     memset(&texture_desc, 0, sizeof(texture_desc));
@@ -1737,12 +1710,33 @@ void PatchMatchCuda::InitSourceImages() {
     texture_desc.filterMode = cudaFilterModePoint;
     texture_desc.readMode = cudaReadModeElementType;
     texture_desc.normalizedCoords = false;
-    src_depth_maps_texture_ = CudaArrayLayeredTexture<float>::FromHostArray(
-        texture_desc,
-        max_width,
-        max_height,
-        problem_.src_image_idxs.size(),
-        src_depth_maps_host_data.data());
+    src_depth_maps_texture_ = std::make_unique<CudaArrayLayeredTexture<float>>(
+        texture_desc, max_width, max_height, problem_.src_image_idxs.size());
+    std::vector<float> scratch;
+    UploadSourceLayers(
+        *src_depth_maps_texture_,
+        [&](size_t i) {
+          const auto& depth =
+              problem_.depth_maps->at(problem_.src_image_idxs[i]);
+          if (depth.GetWidth() > max_width || depth.GetHeight() > max_height) {
+            scratch.assign(max_width * max_height, 0.0f);
+            constexpr size_t kTile = 32;
+            for (size_t y = 0; y < depth.GetHeight(); y += kTile) {
+              const size_t end = std::min(y + kTile, depth.GetHeight());
+              for (size_t x = 0; x < depth.GetWidth(); ++x) {
+                for (size_t r = y; r < end; ++r) {
+                  scratch[x * max_width + r] = depth.Get(r, x);
+                }
+              }
+            }
+            return std::make_tuple(max_width,
+                                   max_height,
+                                   static_cast<const float*>(scratch.data()));
+          }
+          return std::make_tuple(
+              depth.GetWidth(), depth.GetHeight(), depth.GetPtr());
+        },
+        scratch);
   }
 }
 
