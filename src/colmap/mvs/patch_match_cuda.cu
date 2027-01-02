@@ -2516,7 +2516,7 @@ void PatchMatchCuda::InitWorkspaceMemory() {
     }
   }
 #ifndef COLMAP_HIP_ENABLED
-  if (scratch_height) {
+  if (scratch_height && options_.use_mapped_probability_history) {
     const size_t bytes = pitch * ref_height_ * sources;
     int device = 0, can_map = 0;
     CUDA_SAFE_CALL(cudaGetDevice(&device));

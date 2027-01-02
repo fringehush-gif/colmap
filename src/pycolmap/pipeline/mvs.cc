@@ -170,6 +170,11 @@ void BindMVS(py::module& m) {
                          &PMOpts::num_threads,
                          "Number of threads for processing. "
                          "-1 uses all available threads.")
+          .def_readwrite("use_mapped_probability_history",
+                         &PMOpts::use_mapped_probability_history,
+                         "Allow eligible CUDA checkpoints to store probability "
+                         "history in mapped host RAM (one solver per process, "
+                         "up to 4 GiB).")
           .def("check", &PMOpts::Check);
   MakeDataclass(PyPatchMatchOptions);
 
